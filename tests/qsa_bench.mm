@@ -51,9 +51,23 @@ int main() { @autoreleasepool {
                     unsigned k=((unsigned*)b.contents)[r*512+j];
                     if (k>=n || seen[k]) {printf("bad index %u\n",k);return 1;} seen[k]=true;actual.push_back(scores[k]);
                 }
-                std::partial_sort(scores.begin(),scores.begin()+512,scores.end(),std::greater<>());
+                std::nth_element(scores.begin(),scores.begin()+511,scores.end(),std::greater<>());
+                unsigned threshold=scores[511];
+                std::sort(scores.begin(),scores.begin()+512,std::greater<>());
                 std::sort(actual.begin(),actual.end(),std::greater<>());
                 if (!std::equal(actual.begin(),actual.end(),scores.begin())) return 2;
+                // Every index must match the deterministic lane order, even
+                // if thousands of blocks tie for the last few positions.
+                unsigned cursor=0;
+                for (bool ties : {false,true})
+                    for (unsigned lane=0;lane<512 && cursor<512;++lane)
+                        for (unsigned j=lane;j<n && cursor<512;j+=512) {
+                            unsigned v=packed[r*width+j];
+                            if (ties ? v==threshold : v>threshold) {
+                                if (((unsigned*)b.contents)[r*512+cursor++]!=j) return 3;
+                            }
+                        }
+                if (cursor!=512) return 4;
             }
         }
     }

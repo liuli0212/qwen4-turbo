@@ -41,6 +41,9 @@ def console(s):
     print(
         f"完成 {s['completed']}（含停止词 {s['stopped']}）    取消 {s['cancelled']}    排队 {s['queued']}    让出 GPU {s['yields']}    异常 {s['errors']}    无效工具组 {s['invalid_calls']}"
     )
+    if s.get("slot_limits"):
+        limits = " / ".join(f"{n:,}" for n in s["slot_limits"])
+        print(f"会话上限    主会话 / 辅助会话 / 短请求    {limits} token（含输出预算）")
     caches, drive = s["writes"]["cache"], s["writes"]["ssd"]
     print(f"缓存写入    今日 {amount(caches['today_bytes'])}    本月 {amount(caches['month_bytes'])}"
           f"    今日保存 {caches['today_commits']} 次    缓存错误 {s['store'].get('errors', 0)}"

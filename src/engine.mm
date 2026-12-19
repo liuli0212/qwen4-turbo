@@ -376,6 +376,7 @@ struct Qwen4Engine::Impl {
     // A short, unrelated title/summary must not evict a long agent session.
     // Swap the QSA buffers, then reconstruct other state from the selected point.
     int active_limit = 0;
+    int secondary_limit = 32768;
     PageStore store;
     bool approximate=false;
     int saved_pos=0;
@@ -470,7 +471,7 @@ struct Qwen4Engine::Impl {
             if (reserved>=0) throw std::logic_error("Cannot reserve text slot for image");
             return;
         }
-        const int limits[] = {capacity, std::min(capacity,32768), std::min(capacity,16384)};
+        const int limits[] = {capacity, std::min(capacity,secondary_limit), std::min(capacity,16384)};
         int selected = -1, best = 0;
         for (int i = 0; i < 3; ++i) {
             const auto& seq = active == i ? prefix : parked[i].prefix;
@@ -485,8 +486,18 @@ struct Qwen4Engine::Impl {
         }
         if (selected < 0) {
             const auto& main = active == 0 ? prefix : parked[0].prefix;
-            if (ids.size() <= 1024 && needed <= limits[2]) selected = 2;
-            else selected = (needed <= limits[1] && main.size() >= ids.size()) ? 1 : 0;
+            const auto& secondary = active == 1 ? prefix : parked[1].prefix;
+            // Keep two independent long conversations even when the newer
+            // one is longer. Prefer an empty bank before evicting a prefix.
+            if (needed <= limits[2] && (ids.size() <= 1024 ||
+                (main.size() > size_t(limits[2]) && secondary.size() > size_t(limits[2])))) {
+                selected = 2;
+            } else if (needed <= limits[1] && !main.empty() &&
+                       (secondary.empty() || main.size() >= ids.size())) {
+                selected = 1;
+            } else {
+                selected = 0;
+            }
         }
         if (reserved>=0) {
             if (reserved>2 || needed>limits[reserved]) throw std::invalid_argument("Invalid reserved slot");
@@ -1071,6 +1082,7 @@ struct Qwen4Engine::Impl {
         [enc setBuffer:lc.v_cache offset:0 atIndex:6]; [enc setBuffer:qsa_IQ_buf offset:0 atIndex:7];
         [enc setBuffer:lc.ik_cache offset:0 atIndex:8]; [enc setBytes:&past_len length:4 atIndex:9];
         [enc setBuffer:page_table offset:0 atIndex:10]; [enc setBuffer:positions offset:0 atIndex:12]; [enc setBytes:&eps length:4 atIndex:11];
+        [enc setBytes:&T length:4 atIndex:13];
         [enc dispatchThreadgroups:MTLSizeMake(23, T, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
         bar(enc);
 
@@ -1407,6 +1419,8 @@ int Qwen4Engine::current_pos() const { return impl_->cur_pos; }
 void Qwen4Engine::load(const std::string& model_dir, const std::string& shader_path, int max_seq_len) {
     @autoreleasepool {
         cfg_.max_seq_len = impl_->active_limit = max_seq_len;
+        if (const char* value = std::getenv("Q4_SECONDARY_LIMIT"))
+            impl_->secondary_limit = std::clamp(std::atoi(value), 32768, 524288);
         namespace fs = std::filesystem;
         std::string signature = fs::canonical(model_dir).string();
         std::vector<std::string> shards;
@@ -2273,6 +2287,7 @@ ProfileBreakdown Qwen4Engine::profile_batch(const std::vector<int>& tokens, bool
                     [enc setBuffer:lc.v_cache offset:0 atIndex:6]; [enc setBuffer:impl_->qsa_IQ_buf offset:0 atIndex:7];
                     [enc setBuffer:lc.ik_cache offset:0 atIndex:8]; [enc setBytes:&past_len length:4 atIndex:9];
                     [enc setBuffer:impl_->page_table offset:0 atIndex:10]; [enc setBuffer:impl_->positions offset:0 atIndex:12]; [enc setBytes:&eps length:4 atIndex:11];
+                    [enc setBytes:&T length:4 atIndex:13];
                     [enc dispatchThreadgroups:MTLSizeMake(23, T, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
                     impl_->bar(enc);
                     uint32_t total_blocks = (past_len + T) / 4u;

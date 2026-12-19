@@ -15,7 +15,19 @@ import time
 
 ROOT = Path(__file__).resolve().parent
 LIMIT = 524288
-CAPACITY = (LIMIT, 32768, 16384)
+
+
+def secondary_limit():
+    # KV pages grow on demand. Keep the smaller default on low-memory hosts.
+    try:
+        ram = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+    except (ValueError, OSError):
+        ram = 0
+    default = 262144 if ram >= 96 * 2**30 else 32768
+    return min(LIMIT, max(32768, int(os.environ.get("Q4_SECONDARY_LIMIT", default))))
+
+
+CAPACITY = (LIMIT, secondary_limit(), 16384)
 CLOCK = time.monotonic
 
 
@@ -107,13 +119,23 @@ class Queue:
                 self.cv.notify_all()
                 raise
 
-    def yield_to_waiter(self, job, slot):
+    def yield_to_waiter(self, job, slot, elapsed=1.0):
         with self.cv:
             if not self.waiting or self.active is not job:
                 return False
             other = self.choose(slot)
             if other is None:
                 return False
+            # A fresh interactive request need not wait a full time slice.
+            # Resumed or long requests retain the normal fairness interval.
+            if elapsed < 1.0:
+                if other.slices or other.length > 1024:
+                    return False
+                # Only the first decode slice can yield this quickly. After
+                # resuming, leave enough time to amortize a cache switch.
+                minimum = 0.10 if job.generated and job.slices == 1 else 0.25
+                if elapsed < minimum:
+                    return False
             self.next = other
             return True
 
@@ -198,6 +220,7 @@ class Worker:
                 loaded=proc is not None and proc.poll() is None,
                 active=isinstance(running, Job),
                 queued=len(self.queue.waiting),
+                slot_limits=list(CAPACITY),
                 yields=self.queue.yields,
                 completed=self.completed,
                 stopped=self.stops,
@@ -267,6 +290,7 @@ class Worker:
         if self.proc:
             self.stop()
         env = dict(os.environ)
+        env["Q4_SECONDARY_LIMIT"] = str(CAPACITY[1])
         if self.enabled:
             env["Q4_CACHE_DIR"] = str(self.cache)
             env["Q4_CACHE_MIN"] = str(self.minimum)
@@ -326,9 +350,10 @@ class Worker:
                     nonlocal paused
                     if job.cancelled or job.stopped or paused or job.visual or not job.greedy:
                         return
-                    if job.slot is None or CLOCK() - started < 1.0:
+                    elapsed = CLOCK() - started
+                    if job.slot is None or elapsed < 0.10:
                         return
-                    if self.queue.yield_to_waiter(job, job.slot):
+                    if self.queue.yield_to_waiter(job, job.slot, elapsed):
                         paused = True
                         self.interrupt(pause=True)
 

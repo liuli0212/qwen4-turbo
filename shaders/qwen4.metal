@@ -1535,6 +1535,7 @@ kernel void qsa_prep_qkv_rope(
     device const uint* page_table [[buffer(10)]],
     constant float& eps [[buffer(11)]],
     device const int4* pos3_cache [[buffer(12)]],
+    constant uint& T [[buffer(13)]],
     uint tid [[thread_index_in_threadgroup]],
     uint2 tg_pos [[threadgroup_position_in_grid]]
 ) {
@@ -1608,8 +1609,14 @@ kernel void qsa_prep_qkv_rope(
             buf[tid + 32u] = x1 * c + x0 * s;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        device float* dst = IQ_out + (t * 4u + h) * 128u;
-        for (uint i = tid; i < 128u; i += 64u) dst[i] = buf[i];
+        // Matrix scoring already rounds these values to bfloat. Convert
+        // once per query instead of once per key tile. Single-token
+        // scoring uses the original float vector.
+        uint start = (t * 4u + h) * 128u;
+        for (uint i = tid; i < 128u; i += 64u) {
+            if (T == 1u) IQ_out[start+i] = buf[i];
+            else ((device bfloat*)IQ_out)[start+i] = bfloat(buf[i]);
+        }
     } else {
         device const float* src = qkvi + base + 9728u;
         device bfloat* dst = IK_cache + qsa_ik_bf(page_table, pos, 0u);
@@ -1713,25 +1720,26 @@ kernel void qsa_indexer_topk512(
     device const ushort* sc = scores + t * num_blocks;
     device int* out = selected + t * 512u;
     if (n <= 512u) { out[tid] = tid < n ? int(tid) : -1; return; }
-    threadgroup atomic_uint hist[16][256];
+    threadgroup atomic_uint hist[256][4];
     threadgroup uint sums[8];
     threadgroup uint chosen, rank;
     threadgroup uint2 totals[16];
     uint key = 0, wanted = 512;
     for (int shift = 8; shift >= 0; shift -= 8) {
-        for (uint j=0; j<8; ++j)
-            atomic_store_explicit(&hist[tid/256 + j*2][tid%256],0u,memory_order_relaxed);
+        for (uint j=0; j<2; ++j)
+            atomic_store_explicit(&hist[tid%256][tid/256 + j*2],0u,memory_order_relaxed);
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll 4
         for (uint b=tid; b<n; b+=512) {
             uint v = sc[b];
             if (shift != 0 || (v & 0xff00u) == key)
-                atomic_fetch_add_explicit(&hist[tid%16][(v >> shift) & 255u],1u,memory_order_relaxed);
+                atomic_fetch_add_explicit(&hist[(v >> shift) & 255u][tid%4],1u,memory_order_relaxed);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         uint count=0, bucket=255u-(tid%256u), prev=0;
         if (tid<256) {
-            for (uint i=0; i<16; ++i)
-                count += atomic_load_explicit(&hist[i][bucket],memory_order_relaxed);
+            for (uint i=0; i<4; ++i)
+                count += atomic_load_explicit(&hist[bucket][i],memory_order_relaxed);
             prev = simd_prefix_exclusive_sum(count);
             if ((tid & 31u)==31u) sums[tid/32] = prev + count;
         }
@@ -1750,6 +1758,7 @@ kernel void qsa_indexer_topk512(
     // Prefix sums assign disjoint slots in a fixed lane order. Equal
     // scores cannot race for the last slots or change the reduction order.
     uint2 counts=0;
+    #pragma unroll 4
     for (uint b=tid; b<n; b+=512u) {
         uint v = sc[b];
         counts += uint2(v > key, v == key);
@@ -1759,6 +1768,7 @@ kernel void qsa_indexer_topk512(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     indices.y += 512u-wanted;
     for (uint i=0;i<tid/32;++i) indices += totals[i];
+    #pragma unroll 4
     for (uint b=tid;b<n;b+=512u) {
         uint v = sc[b];
         if (v > key) { if (indices.x < 512u) out[indices.x++] = int(b); }
@@ -5570,7 +5580,7 @@ kernel void qsa_attn_gqa8_mma(
 //     Grid: ((num_blocks + 63)/64, (T + 7)/8, 1), TG: (128, 1, 1)
 // ============================================================================
 kernel void qsa_indexer_score_mma(
-    device const float* IQ [[buffer(0)]],          // [T, 4, 128]
+    device const bfloat* IQ [[buffer(0)]],          // [T, 4, 128]
     device const uint4* block_keys [[buffer(1)]],  // [cap_pages*64, 16] uint4 (128 bfloat)
     device ushort* scores [[buffer(2)]],            // [T, num_blocks]
     constant uint& past_len [[buffer(3)]],
@@ -5579,96 +5589,85 @@ kernel void qsa_indexer_score_mma(
     device const uint* page_table [[buffer(6)]],
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
-    uint2 tg [[threadgroup_position_in_grid]]      // x: b_tile (64 blocks), y: t_tile (8 tokens)
+    uint2 tg [[threadgroup_position_in_grid]]      // x: 64 blocks, y: 8 queries
 ) {
-    uint b0 = tg.x * 64u;
-    uint t0 = tg.y * 8u;
-    if (b0 >= num_blocks || t0 >= T) return;
-
-    // Causal early-out: topk512 strictly reads b < ((past_len + t + 1) >> 2)!
-    uint max_t = min(t0 + 8u, T) - 1u;
-    uint max_complete = (past_len + max_t + 1u) >> 2;
-    if (b0 >= max_complete) return;
-
-    threadgroup bfloat As[32][32]; // 2 KB (8 tokens x 4 heads x 32 dims)
-    threadgroup bfloat Bs[64][32]; // 4 KB (64 blocks x 32 dims)
-
-    simdgroup_float8x8 acc[4][2];
+    constexpr uint M = 32, N = 64, stride = 32;
+    constexpr uint lanes = 128, sub_m = 32, sub_n = 16;
+    uint b0 = tg.x * N;
+    uint t0 = tg.y * (M / 4);
+    if (b0 >= num_blocks || t0 >= T || b0 >= ((past_len + min(T,t0 + M/4)) >> 2)) return;
+    // A group never crosses a logical 64-block page.
+    uint physical = qsa_blk_bf(page_table, b0, 0);
+    uint sm = sg / 4, sn = sg % 4;
+    threadgroup union {
+        struct { bfloat a[M][stride]; bfloat b[N][stride]; } in;
+        float scores[32][N];
+    } tile;
+    simdgroup_float8x8 acc[sub_m/8][sub_n/8];
     #pragma unroll
-    for (uint i = 0u; i < 4u; ++i) {
-        acc[i][0] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-        acc[i][1] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    }
-
-    uint ar = tid >> 2;          // 0..31 (token = ar>>2, head = ar&3)
-    uint ac = (tid & 3u) << 3;   // 0, 8, 16, 24
-    uint at = t0 + (ar >> 2);
-    uint ah = ar & 3u;
-
-    uint br = tid >> 1;          // 0..63
-    uint bc = (tid & 1u) << 4;   // 0, 16
-    uint gb = b0 + br;
-
-    #pragma unroll
-    for (uint k0 = 0u; k0 < 128u; k0 += 32u) {
-        if (at < T) {
-            device const float4* qp = (device const float4*)(IQ + (at * 4u + ah) * 128u + k0 + ac);
-            *(threadgroup bfloat4*)(&As[ar][ac + 0]) = bfloat4(qp[0]);
-            *(threadgroup bfloat4*)(&As[ar][ac + 4]) = bfloat4(qp[1]);
-        } else {
-            *(threadgroup uint4*)(&As[ar][ac]) = uint4(0u);
-        }
-        if (gb < num_blocks) {
-            uint u4_off = qsa_blk_u4(page_table, gb, (k0 + bc) >> 3);
-            *(threadgroup uint4*)(&Bs[br][bc + 0]) = block_keys[u4_off];
-            *(threadgroup uint4*)(&Bs[br][bc + 8]) = block_keys[u4_off + 1u];
-        } else {
-            *(threadgroup uint4*)(&Bs[br][bc + 0]) = uint4(0u);
-            *(threadgroup uint4*)(&Bs[br][bc + 8]) = uint4(0u);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
+    for (uint i=0; i<sub_m/8; ++i)
         #pragma unroll
-        for (uint ks = 0u; ks < 32u; ks += 8u) {
-            simdgroup_bfloat8x8 a[4], b0_m, b1_m;
+        for (uint j=0; j<sub_n/8; ++j)
+            acc[i][j] = make_filled_simdgroup_matrix<float,8,8>(0.0f);
+    #pragma unroll
+    for (uint k=0; k<128; k+=32) {
+        #pragma unroll
+        for (uint p=tid; p<M*4; p+=lanes) {
+            uint r = p / 4, col = (p % 4) * 8;
+            uint row = t0 * 4 + r;
+            *(threadgroup uint4*)&tile.in.a[r][col] = row < T*4
+                ? *(device const uint4*)(IQ + row*128 + k + col) : uint4(0u);
+        }
+        #pragma unroll
+        for (uint p=tid; p<N*4; p+=lanes) {
+            uint r = p / 4, col = (p % 4) * 8;
+            *(threadgroup uint4*)&tile.in.b[r][col] = b0 + r < num_blocks
+                ? block_keys[(physical + r*128 + k + col) / 8] : uint4(0u);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint ks=0; ks<32; ks+=8) {
+            simdgroup_bfloat8x8 a[sub_m/8], b[sub_n/8];
             #pragma unroll
-            for (uint i = 0u; i < 4u; ++i) simdgroup_load(a[i], &As[i * 8u][ks], 32);
-            simdgroup_load(b0_m, &Bs[sg * 16u + 0u][ks], 32, ulong2(0, 0), true);
-            simdgroup_load(b1_m, &Bs[sg * 16u + 8u][ks], 32, ulong2(0, 0), true);
+            for (uint i=0; i<sub_m/8; ++i)
+                simdgroup_load(a[i], &tile.in.a[sm*sub_m+i*8][ks], stride);
             #pragma unroll
-            for (uint i = 0u; i < 4u; ++i) {
-                simdgroup_multiply_accumulate(acc[i][0], a[i], b0_m, acc[i][0]);
-                simdgroup_multiply_accumulate(acc[i][1], a[i], b1_m, acc[i][1]);
-            }
+            for (uint j=0; j<sub_n/8; ++j)
+                simdgroup_load(b[j], &tile.in.b[sn*sub_n+j*8][ks], stride, ulong2(0,0), true);
+            #pragma unroll
+            for (uint i=0; i<sub_m/8; ++i)
+                #pragma unroll
+                for (uint j=0; j<sub_n/8; ++j)
+                    simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    threadgroup float Cs[32][64]; // 8 KB
-    #pragma unroll
-    for (uint i = 0u; i < 4u; ++i) {
-        simdgroup_store(acc[i][0], &Cs[i * 8u][sg * 16u + 0u], 64);
-        simdgroup_store(acc[i][1], &Cs[i * 8u][sg * 16u + 8u], 64);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
+    // Reuse the input tile for contiguous stores of the four head scores.
     constexpr float inv_sqrt128 = 0.08838834764831845f;
     #pragma unroll
-    for (uint idx = tid; idx < 512u; idx += 128u) {
-        uint ti = idx >> 6;
-        uint c  = idx & 63u;
-        uint t  = t0 + ti;
-        uint b  = b0 + c;
-        if (t < T && b < num_blocks) {
-            uint complete_blocks = (past_len + t + 1u) >> 2;
-            if (b < complete_blocks) {
-                float s = max(Cs[ti * 4u + 0u][c], 0.0f) + max(Cs[ti * 4u + 1u][c], 0.0f) +
-                          max(Cs[ti * 4u + 2u][c], 0.0f) + max(Cs[ti * 4u + 3u][c], 0.0f);
-                scores[t * num_blocks + b] = qsa_rank_key(s * inv_sqrt128);
-            } else {
-                scores[t * num_blocks + b] = 0;
+    for (uint slice=0; slice<M/32; ++slice) {
+        #pragma unroll
+        for (uint i=0; i<sub_m/8; ++i) {
+            uint r = sm*sub_m + i*8;
+            if (r/32 == slice) {
+                #pragma unroll
+                for (uint j=0; j<sub_n/8; ++j)
+                    simdgroup_store(acc[i][j], &tile.scores[r%32][sn*sub_n+j*8], N);
             }
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint p=tid; p<8*N; p+=lanes) {
+            uint r = (p/N)*4, c = p%N;
+            uint t = t0 + slice*8 + p/N, b = b0 + c;
+            if (t<T && b<num_blocks) {
+                float s = max(tile.scores[r][c],0.0f) + max(tile.scores[r+1][c],0.0f) +
+                          max(tile.scores[r+2][c],0.0f) + max(tile.scores[r+3][c],0.0f);
+                scores[t*num_blocks+b] = b < ((past_len+t+1)>>2) ? qsa_rank_key(s*inv_sqrt128) : 0;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 

@@ -20,6 +20,7 @@ i.extra{background:#6998ed}.legend{color:#6ae6c4}.blue{color:#89b4ff}footer{font
 </style>
 <header><div><small>LOCAL INFERENCE　/　HERMES</small><h1>Qwen4 Turbo</h1></div><span id="state">正在连接</span></header>
 <div id="cards"></div>
+<footer id="limits"></footer>
 <div class="box">
 <section><h2>写入量</h2><label id="sample"></label></section>
 <div class="write-grid">
@@ -57,6 +58,7 @@ try{
  const s=await (await fetch(location.pathname+'/metrics')).json(),data=s.recent;
  el('state').textContent=s.active?'● 正在推理':s.loaded?'● 模型就绪':'○ 已释放模型';
  renderWrites(s.writes);
+ el('limits').textContent=s.slot_limits?'主会话 / 辅助会话 / 短请求上限　'+s.slot_limits.map(n=>fmt(n)).join(' / ')+' token（含输出预算）':'';
  const p=s.policy;
  el('policy').textContent=(!p.persist||s.store.enabled===false)?'磁盘缓存关闭':'保存间隔 '+fmt(p.stride)+' token　·　空闲 '+(p.save_seconds/60).toFixed(0)+' 分钟后补存至少 '+fmt(p.idle_stride)+' 个新增 token';
  const cards=[['引擎内存',s.footprint_gib+' GiB'],['磁盘缓存',s.disk_gib+' GiB'],['等待请求',s.queued],['处理完成',s.completed],['让出 GPU',s.yields]];
