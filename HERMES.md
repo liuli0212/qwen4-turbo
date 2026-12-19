@@ -1,0 +1,120 @@
+# Qwen4 Turbo 接入 Hermes
+
+这台 Mac 上运行的本地模型是 Qwen4-35B-A3B-oQ6e-mtp 标准版，使用 DFlash2 和 Metal。Hermes 已注册提供商 `custom:qwen_turbo`。专用命令只影响当前会话，普通 `hermes` 与现有聊天网关继续使用原设置。
+
+[查看本机验收结果与历史 oMLX 对照](HERMES_RESULTS.md)
+
+## 使用
+
+```bash
+hermes-turbo
+hermes-turbo -Q -q '请解释当前项目的构建方式'
+hermes-turbo --resume SESSION_ID
+```
+
+启动命令默认关闭思考，适合工具往返。直接指定提供商时可以使用下面的命令。
+
+```bash
+hermes chat --provider custom:qwen_turbo -m Qwen4-35B-A3B-oQ6e-mtp --reasoning none
+```
+
+如果要从其他本机客户端接入，使用 `http://127.0.0.1:8317/v1`，读取 `~/.hermes/qwen-turbo.key` 作为 Bearer 密钥。请勿将密钥复制到聊天或代码仓库。
+
+## 接口与限制
+
+- 提供 `GET /v1/models`、`POST /v1/chat/completions` 和无需认证的 `GET /health`。支持 SSE、非流式回复、工具调用、停止词、温度、top-p、top-k 和独立的推理内容。接口只产生调用参数，由 Hermes 决定是否执行。指定函数或 required 时会限制工具列表并引导模型，模型仍可能没有发出合格的调用。遇到调用失败请检查错误信息或结束原因。
+- 服务最多同时接纳 16 个生成请求。普通贪心文本任务可在预填充块和解码步之间暂停，为其他任务让出 GPU。队列优先短请求，等待时间会提高优先级。主缓存、辅助缓存、短缓存的容量分别为 524288、32768、16384 个 token。图片、非零温度请求及无法同时容纳的超长任务仍可能串行。分时调度不等于单次 GPU 批量执行多个请求。工具调用需通过函数名和 JSON Schema 校验，不加载网络引用。未对外输出时遇到不合格调用可重试一次，参数不完整时不会执行。工具选择和一次性重试指令放在主对话之后，缓存保留临时指令前的共同位置。修改工具列表、顺序或聊天模板会改变实际前缀。
+- 输入加输出上限为 524,288 个 token。接口会把输出预算限制在剩余空间。长历史首次导入可能要几分钟，尽量保留稳定的系统提示和工具列表。窗口容量不能保证模型能检索任意位置的内容。
+- 图片通过本机视觉编码器处理，接收内嵌 base64 PNG、JPEG、WebP。单次至多 8 张，总计至多 8,192 个视觉分块。拒绝外部链接和文件路径。客户端若独立配置了其他视觉或辅助模型，仍遵循其自身设置。
+- 首次请求加载权重，默认空闲 2 小时卸载。健康检查中 `loaded=false` 表示模型还没有常驻。缓存有三个位置，分别用于主会话、中等长度会话和标题等短请求。会话长大后可迁移到容量更大的位置，可能替换原有会话。缓存按实际 token 比较，图片、位置或尺寸改变时仅重置独立图像分支。处理图片时会额外保留文本分支的内存，切回文本时释放图像分支的 KV。
+- 默认保持原始精度。引擎最近报告的占用超过 64 GiB 且空闲满 30 分钟时，清理运行缓存并尽量保留权重。64 GiB 是空闲回收阈值，运行中的请求允许超过它。空闲 2 小时卸载模型。系统内存紧张时会提前释放，可能跳过补存。
+- 文本请求达到 16,384 个 token 后，将 KV、模型状态与 token 写入本机私有目录 `~/.cache/qwen4-turbo/pages/`。文件没有单独加密，可能还原对话内容。不要分享、同步或加入代码仓库。图片请求不写磁盘缓存。日志只记耗时、长度等诊断信息，Hermes 仍会单独保存会话。
+- 每 1,024 个 token 共用一段数据。默认每新增至少 16,384 个稳定输入 token 后在请求结束时提交恢复点，后台写入成功后才可跨进程使用。空闲满 5 分钟、有至少 4,096 个新增 token 的分支再补存一次。服务每 10 秒检查。正常清理和卸载沿用补存门槛，不重复保存相同位置。首次导入期间可分段写入，直到提交索引才可用于恢复。首次长输入仍需完整计算。缓存按模型与版本隔离，每个命名空间默认上限为 32 GiB，提交后按时间回收旧索引和孤立数据。恢复会校验文件和整个前缀，失败后重算。模板、工具列表及系统消息变更会影响命中。
+- 调度暂停保留未提交分段，真正取消会异步清理未被其他分支或有效索引引用的分段。遇到相同内容时先校验，正确文件不再重写。释放磁盘空间无法撤回已发生的写入。命中停止词正常完成，可按原策略保存稳定输入。
+- 当前缓存目录名以 v7- 开头，依据权重路径、分片名称和修改时间、目标着色器及格式版本生成。之前版本的分段无法直接复用。保留旧目录以备回滚，目录上限各自独立。
+- 修改后的代码不保证与旧版本逐 token 相同。建议对涉及写文件、终端或对外发送的操作继续使用 Hermes 的权限确认。
+
+## 日常监控
+
+```bash
+qwen-turbo-status
+qwen-turbo-status --json
+qwen-turbo-status --watch
+qwen-turbo-status --dashboard
+```
+
+面板只在本机临时端口运行，按 Ctrl+C 关闭。统计最近 40 个请求，重启接口服务后清零。首 token 计时包含排队，可能先产生推理或工具参数。内存显示引擎最近一次报告的物理占用。磁盘占用由服务按实际缓存目录统计各版本分段、状态、索引与临时文件的逻辑大小。完成数包含命中停止词的请求，停止词与取消分开显示。一次工具重试对应两次模型生成。
+
+### SSD 写入量
+
+命令行与面板均显示两组数据。接口 `/v1/metrics` 的 `writes.cache` 和 `writes.ssd` 返回字节，`policy` 返回当前服务参数。统计以本机日期为准，显示的 MB、GB、TB 按十进制换算。
+
+- Turbo 统计缓存分段、状态与索引的实际写入字节，包含重试和未提交的数据。另列今日成功提交的恢复点次数。运行目录外的 `~/.local/state/qwen4-turbo/writes-YYYY-MM-DD.log` 仅追加字节数和提交次数。异常退出可能遗漏尚未记账的一小段。模型卸载和服务重启不清零。面板不统计 Hermes 自身的日志和会话库。
+- 整机内置 SSD 每 60 秒只读采样一次 SMART 主机写入量，包含系统和其他应用。累计值来自控制器。今日、本月的增量从各自周期首次实际采样起算，面板显示起点。换日时可能有不到一个采样周期的空档，服务停止期间跨日开机会从新一天首次采样起算。基线文件为同目录的 `smart-start.json`。寿命消耗是设备估算。读取失败显示暂无采样。
+- 应用写入与主机写入的统计层次和时间不同，不能相加或据此推断 NAND 实际磨损。使用自定义 Q4_CACHE_DIR 时，统计文件放在对应目录的 .monitor 子目录，便于独立测试。
+
+
+```bash
+qwen-turbo-status --save
+qwen-turbo-status --flush
+qwen-turbo-status --trim
+qwen-turbo-status --unload
+```
+
+四条命令依次用于手动立即保存、等待已排队的后台写入、清理内存缓存并保留权重、卸载权重。`--save` 可跳过新增量门槛，仍要求已有符合首次保存条件的纯文本输入。它等到写入完成才返回，没有变化则跳过。只缓存稳定输入，最近一轮生成在成为下轮输入前不会被当作稳定前缀。可以在重启前用这条命令。服务忙时拒绝维护操作。卸载或清内存不会清除磁盘文件。需要关闭持久化时，在 LaunchAgent 的 EnvironmentVariables 中将 Q4_PERSIST 设为字符串 0 并在空闲时重新加载。关闭后已有文件仍会保留。若需清除，可先卸载模型、停服，再移走上述 pages 目录。
+
+## 服务与维护
+
+```bash
+curl -sS http://127.0.0.1:8317/health
+tail -n 15 ~/.hermes/logs/qwen-turbo.log
+launchctl print gui/$(id -u)/local.qwen4.turbo
+```
+
+服务由当前用户的 LaunchAgent 管理，登录时启动。经过测试的运行副本位于 `~/.local/share/qwen4-turbo/20261219-123156/`。Antigravity 工程改动不会实时替换它。升级时需要一起发布二进制、Python 接口和全部着色器，避免参数布局不匹配。重启会中断正在运行的任务并清空内存缓存，空闲时可执行 `launchctl kickstart -k gui/$(id -u)/local.qwen4.turbo`。
+
+切回原模型直接使用 `hermes`。要停用本地服务，可在没有任务时执行下列第一行。第二行可恢复启动。
+
+```bash
+launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/local.qwen4.turbo.plist
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.qwen4.turbo.plist
+```
+
+Hermes 原配置备份为 `~/.hermes/config.pre-qwen-turbo-20261218-164508.yaml`。合并前的 Gemini 工程及启动配置备份在 `../qwen4-turbo-gemini-20261218-220715/`。该备份包含尚未修复的着色器，供比对源码使用。前一轮缓存升级前的工程与服务配置位于 `../qwen4-turbo-before-branches-20261218-221732/`。12 月 19 日首次发布的备份在相邻目录 `../qwen4-turbo-before-daily-20261219-070629/`。上次持久化升级前的工程、启动配置和状态命令备份位于 `../qwen4-turbo-before-balanced-20261219-075228/`。评审修复前的工程、启动配置和状态命令位于 `../qwen4-turbo-before-reviewed-20261219-123156/`。不要直接覆盖后续的 Hermes 配置更改。
+
+## 在工程目录内复测
+
+```bash
+make
+python3 tests/metal_smoke.py
+~/.hermes/hermes-agent/venv/bin/python tests/test_agent.py --metal
+~/.hermes/hermes-agent/venv/bin/python tests/api_regression.py
+~/.hermes/hermes-agent/venv/bin/python tests/disconnect.py
+python3 tests/hermes_smoke.py
+python3 tests/hermes_smoke.py --default-tools
+python3 tests/hermes_copy.py
+python3 tests/hermes_workflows.py
+python3 tests/test_stability.py
+python3 tests/page_store.py
+python3 tests/balanced_cache.py
+python3 tests/write_monitor_test.py
+~/.hermes/hermes-agent/venv/bin/python tests/review_cache.py
+~/.hermes/hermes-agent/venv/bin/python tests/review_api.py
+~/.hermes/hermes-agent/venv/bin/python tests/retry_api.py
+clang++ -std=c++20 tests/stage_lease.cpp -o /tmp/q4-stage-lease && /tmp/q4-stage-lease
+~/.hermes/hermes-agent/venv/bin/python tests/idle_api.py
+~/.hermes/hermes-agent/venv/bin/python tests/idle_policy.py
+~/.hermes/hermes-agent/venv/bin/python tests/protocol_extended.py
+~/.hermes/hermes-agent/venv/bin/python tests/scheduler.py
+~/.hermes/hermes-agent/venv/bin/python tests/decode_queue.py
+~/.hermes/hermes-agent/venv/bin/python tests/parallel_clients.py
+```
+
+review_cache 验证恢复点和中断，review_api 验证图像切换及停止词，retry_api 在临时本机服务中模拟首次校验失败并检验下一轮工具结果复用。balanced_cache 和 idle_api 在临时目录另启引擎测试保存与重启，idle_api 还检查本机 SMART 采样。Metal、test_agent、test_stability 和 page_store 测试会另启引擎，protocol_extended 只测试协议，idle_policy 用模拟时钟验证回收策略。接口和 Hermes 测试访问正在运行的服务。scheduler 会清理运行缓存，建议在独立测试服务上运行。断流测试会中止一条流式回复并核对后续请求。Hermes 测试在临时目录用随机值验证真实读文件和恢复会话，默认只加载文件工具，加入 --default-tools 后使用日常工具集。`hermes_copy.py` 在临时目录验证读取源文件、写入副本和复读核对。可选的 `tests/long_api.py` 用本机 Hermes 虚拟环境运行，首次处理可能用时数分钟。它分别记录首轮、追加和重放的结果，用于检验容量与缓存。
+
+
+## 实验选项
+
+- 服务启动时可设置 Q4_IDLE_INT8=1 对大于等于 16K 的空闲缓存启用分组 8 位压缩，最近至少 8,192 个 token 保持 BF16。恢复时需要解压，模型输出可能改变。默认关闭。压缩后的状态不会覆盖精确磁盘缓存。
+- Q4_ADAPTIVE=1 额外按近期草稿命中率调整验证长度。默认按当前草稿置信度决定。Q4_CHUNK 可设为 2048 至 8192，默认 4096。
+- Q4_CACHE_DIR、Q4_CACHE_MIN、Q4_CACHE_STRIDE 和 Q4_CACHE_MAX_GB 分别指定磁盘目录、最低长度、保存间距和每模型版本容量。用私有目录。Q4_IDLE_STRIDE 和 Q4_SAVE_SECONDS 控制补存门槛和等待秒数。Q4_TRIM_GIB、Q4_TRIM_SECONDS 和 Q4_UNLOAD_SECONDS 控制内存阈值和空闲时间。若更改缓存目录，面板仍按默认路径计算磁盘占用。

@@ -1,0 +1,318 @@
+#pragma once
+#include <CommonCrypto/CommonDigest.h>
+#include <condition_variable>
+#include <mutex>
+#include <unordered_set>
+#include <sys/stat.h>
+#include <sys/file.h>
+#include <fcntl.h>
+#include <array>
+#include <functional>
+#include <filesystem>
+#include <fstream>
+#include <thread>
+#include <deque>
+#include <vector>
+#include <atomic>
+#include <ctime>
+#include <memory>
+#include <algorithm>
+#include <unistd.h>
+
+namespace q4t {
+namespace fs = std::filesystem;
+// One process owns a namespace. Only the writer publishes new files. Readers
+// verify every component before trusting it. Manifests are committed last.
+struct PageStore {
+    using Bytes = std::vector<unsigned char>;
+    using Digest = std::array<unsigned char,32>;
+    struct Header {
+        uint32_t magic, pos;
+        int32_t next;
+        uint32_t count;
+        Digest state;
+    };
+    static constexpr uint32_t magic = 0x34504751;
+    static constexpr int group = 1024;
+    static Digest hash(const void* data, size_t n) {
+        Digest d;
+        CC_SHA256(data, CC_LONG(n), d.data());
+        return d;
+    }
+    static std::string hex(const Digest& d) {
+        static const char chars[]="0123456789abcdef";
+        std::string s;
+        for (auto b:d) { s+=chars[b>>4]; s+=chars[b&15]; }
+        return s;
+    }
+    static void append(Bytes& b, const void* p, size_t n) {
+        auto src = static_cast<const unsigned char*>(p);
+        b.insert(b.end(),src,src+n);
+    }
+    fs::path dir;
+    int lock_fd=-1;
+    uint64_t cap=32ULL<<30;
+    uint32_t minimum=256, stride=1;
+    bool enabled=false;
+    std::atomic<uint64_t> written{0}, restored{0}, faults{0};
+    // Writer-thread-only accounting. Keep only daily byte increments and
+    // successful manifest counts, never paths, tokens or request identifiers.
+    fs::path ledger;
+    uint64_t unreported=0, commits=0;
+    std::string day;
+    uint32_t idle_stride=4096;
+    void record(bool force=false) {
+        if (ledger.empty() || (!unreported && !commits) ||
+            (!force && unreported < (256ULL<<20))) return;
+        const auto file=ledger/("writes-"+day+".log");
+        int fd=::open(file.c_str(), O_CREAT|O_APPEND|O_WRONLY|O_NOFOLLOW,0600);
+        if (fd<0) { ++faults; return; }
+        auto line=std::to_string(unreported)+" "+std::to_string(commits)+"\n";
+        ssize_t size=::write(fd,line.data(),line.size());
+        close(fd);
+        if (size==ssize_t(line.size())) unreported=commits=0;
+        else ++faults;
+    }
+    void account(size_t amount) {
+        written+=amount;
+        if (ledger.empty()) return;
+        std::time_t now=std::time(nullptr);
+        std::tm local{};
+        localtime_r(&now,&local);
+        char today[16];
+        std::strftime(today,sizeof(today),"%Y-%m-%d",&local);
+        if (day!=today) { record(true); day=today; }
+        unreported+=amount;
+        record();
+    }
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<std::function<void()>> jobs;
+    std::thread io;
+    bool exit=false, working=false;
+    void open(const std::string& name) {
+        if (name.empty()) return;
+        dir=name;
+        std::error_code ec;
+        fs::create_directories(dir,ec);
+        if (ec || fs::is_symlink(dir,ec) || chmod(dir.c_str(),0700)) return;
+        lock_fd=::open((dir/".lock").c_str(),O_CREAT|O_RDWR|O_NOFOLLOW,0600);
+        if (lock_fd<0) return;
+        if (flock(lock_fd,LOCK_EX|LOCK_NB)) {
+            close(lock_fd); lock_fd=-1;
+            return;
+        }
+        if (auto v=getenv("Q4_CACHE_MAX_GB")) cap=uint64_t(std::clamp(atoi(v),1,512))<<30;
+        if (auto v=getenv("Q4_CACHE_MIN")) minimum=std::clamp(atoi(v),256,524288);
+        if (auto v=getenv("Q4_CACHE_STRIDE")) stride=std::clamp(atoi(v),1,65536);
+        if (auto v=getenv("Q4_IDLE_STRIDE")) idle_stride=std::clamp(atoi(v),1,65536);
+        if (auto v=getenv("Q4_WRITE_LEDGER"); v && *v) ledger=v;
+        enabled=true;
+        io=std::thread([this] {
+            std::unique_lock<std::mutex> lk(mu);
+            for (;;) {
+                cv.wait(lk,[&]{return exit || !jobs.empty();});
+                if (jobs.empty()) break;
+                auto job=std::move(jobs.front()); jobs.pop_front(); working=true;
+                lk.unlock();
+                try { job(); } catch (...) { ++faults; }
+                lk.lock();
+                if (jobs.empty()) {
+                    lk.unlock();
+                    try { record(true); } catch (...) { ++faults; }
+                    lk.lock();
+                }
+                working=false; cv.notify_all();
+            }
+        });
+        schedule([this]{collect();});
+    }
+    ~PageStore() {
+        { std::lock_guard<std::mutex> lk(mu); exit=true; }
+        cv.notify_all();
+        if (io.joinable()) io.join();
+        if (lock_fd>=0) close(lock_fd);
+    }
+    void schedule(std::function<void()> f) {
+        // Limit in-flight copies. Never give background I/O live Metal buffers.
+        std::unique_lock<std::mutex> lk(mu);
+        cv.wait(lk,[&]{return jobs.size()<5;});
+        jobs.push_back(std::move(f)); cv.notify_all();
+    }
+    void flush() {
+        std::unique_lock<std::mutex> lk(mu);
+        cv.wait(lk,[&]{return jobs.empty() && !working;});
+    }
+    bool put(const fs::path& file, const Bytes& bytes) {
+        auto tmp=file.string()+".tmp";
+        int fd=::open(tmp.c_str(),O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW,0600);
+        if (fd<0) { ++faults; return false; }
+        size_t offset=0;
+        while (offset<bytes.size()) {
+            auto n=write(fd, bytes.data()+offset,bytes.size()-offset);
+            if (n<=0) break;
+            offset+=n;
+        }
+        account(offset);
+        if (close(fd) || offset!=bytes.size() || rename(tmp.c_str(),file.c_str())) {
+            unlink(tmp.c_str()); ++faults; return false;
+        }
+        return true;
+    }
+    bool read_checked(const fs::path& file, size_t n, Bytes& b,const Digest* expected=nullptr) {
+        std::error_code ec;
+        if (fs::is_symlink(file,ec) || fs::file_size(file,ec)!=n || ec) return false;
+        b.resize(n);
+        std::ifstream in(file,std::ios::binary);
+        if (!in.read(reinterpret_cast<char*>(b.data()),n)) return false;
+        if (expected) return hash(b.data(),n)==*expected;
+        if (n<32) return false;
+        auto got=hash(b.data(),n-32);
+        return !memcmp(got.data(),b.data()+n-32,32);
+    }
+    bool room(size_t bytes) {
+        std::error_code ec;
+        auto space=fs::space(dir,ec);
+        return !ec && bytes<=cap && space.available>bytes+(4ULL<<30);
+    }
+    fs::path page(const Digest& d) const { return dir/(hex(d)+".kv"); }
+    fs::path state(const Digest& d) const { return dir/(hex(d)+".state"); }
+    bool exists(const Digest& d) {
+        std::error_code ec;
+        return fs::is_regular_file(page(d),ec);
+    }
+    // A suspended prompt may have uncommitted groups on disk. Only the
+    // writer touches these sets. Expired leases can be swept immediately.
+    using GroupSet=std::unordered_set<std::string>;
+    using Lease=std::shared_ptr<GroupSet>;
+    std::vector<std::weak_ptr<GroupSet>> staging;
+    Lease begin_stage() {
+        auto lease=std::make_shared<GroupSet>();
+        schedule([this,lease]{staging.push_back(lease);});
+        return lease;
+    }
+    void abandon(Lease& lease) {
+        if (!lease) return;
+        lease.reset();
+        schedule([this]{collect();});
+    }
+    bool put_blob(const fs::path& path,const Digest& d,const Bytes& b) {
+        // A rewind can reproduce the same page or state. Never reuse a
+        // damaged file just because its name matches the expected digest.
+        std::error_code ec;
+        if (fs::is_regular_file(path,ec)) {
+            Bytes check;
+            if (read_checked(path,b.size(),check,&d)) return true;
+        }
+        if (!room(b.size())) { ++faults; return false; }
+        return put(path,b);
+    }
+    Digest stage(Bytes&& b, Lease lease={}) {
+        auto d=hash(b.data(),b.size());
+        schedule([this,d,lease,b=std::move(b)] {
+            if (lease) lease->insert(page(d).string());
+            put_blob(page(d),d,b);
+        });
+        return d;
+    }
+    static size_t index_size(uint32_t pos) {
+        return sizeof(Header)+pos*4+((pos+group-1)/group+1)*32;
+    }
+    fs::path index(const int* ids,int pos) const {
+        return dir/(std::to_string(pos)+"-"+hex(hash(ids,pos*4))+".idx");
+    }
+    // A queued write is not a committed recovery point. Resolve its ticket
+    // only after atomically publishing its index on the writer thread.
+    using Ticket=std::shared_ptr<std::atomic<int>>;
+    Ticket publish(const std::vector<int>& ids, int pos, int next, std::vector<Digest> pages, Bytes&& data, Lease lease={}) {
+        auto dest=index(ids.data(),pos);
+        std::vector<int> prompt(ids.begin(),ids.begin()+pos);
+        auto ticket=std::make_shared<std::atomic<int>>(0);
+        schedule([this,ticket,pos,next,dest,lease=std::move(lease),pages=std::move(pages),prompt=std::move(prompt),buf=std::move(data)]() mutable {
+            // Prior writer jobs have finished. This writer cannot run a
+            // collection concurrently with publication.
+            lease.reset();
+            for (const auto& d:pages) if (!exists(d)) { ++faults; collect(); return; }
+            Header h{magic,uint32_t(pos),next,uint32_t(pages.size()),hash(buf.data(),buf.size())};
+            if (!room(buf.size()+index_size(pos))) { ++faults; collect(); return; }
+            if (!put_blob(state(h.state),h.state,buf)) { collect(); return; }
+            Bytes m;
+            append(m,&h,sizeof(h));
+            append(m,prompt.data(),prompt.size()*4);
+            append(m,pages.data(),pages.size()*32);
+            auto sig=hash(m.data(),m.size());
+            append(m,sig.data(),32);
+            if (!put(dest,m)) { collect(); return; }
+            ++commits;
+            record(true);
+            ticket->store(pos);
+            collect();
+        });
+        return ticket;
+    }
+    struct Manifest { Header h; std::vector<Digest> pages; };
+    bool manifest(const fs::path& file, int pos, Manifest& out,const int* ids=nullptr) {
+        if (pos<256 || pos>524288) return false;
+        Bytes b;
+        if (!read_checked(file,index_size(pos),b)) return false;
+        auto& h=out.h;
+        memcpy(&h,b.data(),sizeof(h));
+        if (h.magic!=magic || h.pos!=uint32_t(pos) || h.count!=(h.pos+group-1)/group ||
+            h.next<0 || h.next>=248320) return false;
+        if (ids && memcmp(ids,b.data()+sizeof(h),pos*4)) return false;
+        out.pages.resize(h.count);
+        memcpy(out.pages.data(),b.data()+sizeof(h)+pos*4,h.count*32);
+        return true;
+    }
+    std::vector<int> candidates(int low,int high) {
+        std::vector<int> positions;
+        std::error_code ec;
+        for (auto& e:fs::directory_iterator(dir,ec)) {
+            if (e.path().extension()!=".idx") continue;
+            long p=strtol(e.path().filename().c_str(),nullptr,10);
+            if (p>low && p<=high && p<=524288) positions.push_back(int(p));
+        }
+        std::sort(positions.begin(),positions.end(),std::greater<int>());
+        positions.erase(std::unique(positions.begin(),positions.end()),positions.end());
+        return positions;
+    }
+    // Run only on the writer. Reference-count by walking committed manifests
+    // newest first. Unpublished/torn checkpoints are never needed on restart.
+    void collect() {
+        std::error_code ec;
+        std::vector<std::pair<fs::file_time_type,fs::path>> manifests;
+        for (auto& e:fs::directory_iterator(dir,ec)) {
+            if (e.path().extension()==".idx") manifests.emplace_back(e.last_write_time(ec),e.path());
+            if (e.path().extension()==".tmp" && e.is_regular_file(ec)) fs::remove(e.path(),ec);
+        }
+        std::sort(manifests.rbegin(),manifests.rend());
+        uint64_t used=0;
+        std::unordered_set<std::string> keep;
+        for (const auto& item:manifests) {
+            const auto& file=item.second;
+            Manifest m;
+            int pos=atoi(file.filename().c_str());
+            if (!manifest(file,pos,m)) {fs::remove(file,ec);continue;}
+            std::vector<fs::path> files{state(m.h.state)};
+            for (auto& d:m.pages) files.push_back(page(d));
+            uint64_t extra=index_size(pos);
+            for (auto& f:files) if (!keep.count(f.string())) {
+                auto n=fs::file_size(f,ec);
+                if (ec || n>cap) {extra=cap+1; break;}
+                extra+=n;
+            }
+            if (used+extra>cap) {fs::remove(file,ec);continue;}
+            for (auto& f:files) keep.insert(f.string());
+            used+=extra;
+        }
+        for (auto it=staging.begin();it!=staging.end();) {
+            if (auto live=it->lock()) { keep.insert(live->begin(),live->end()); ++it; }
+            else it=staging.erase(it);
+        }
+        for (auto& e:fs::directory_iterator(dir,ec)) {
+            auto ext=e.path().extension();
+            if ((ext==".state" || ext==".kv") && !keep.count(e.path().string())) fs::remove(e.path(),ec);
+        }
+    }
+};
+} // namespace q4t

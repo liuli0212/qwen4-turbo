@@ -1,0 +1,108 @@
+"""Real Metal worker, isolated cache. Exercise idle trim, restart and bit rot."""
+
+from pathlib import Path
+import os, subprocess, tempfile, time
+
+root = Path(__file__).resolve().parents[1]
+tokens = list(
+    map(int, (root / "bench/prompts/code_python_16384.txt").read_text().split())
+)
+
+
+def worker(d):
+    proc = subprocess.Popen(
+        [root / "qwen4_turbo", "--agent", "--max-seq", "65536"],
+        text=True,
+        stdin=-1,
+        stdout=-1,
+        env=dict(
+            os.environ,
+            Q4_CACHE_DIR=d,
+            Q4_CACHE_MIN="256",
+            Q4_CACHE_STRIDE="1024",
+            Q4_CACHE_MAX_GB="1",
+        ),
+    )
+    for line in proc.stdout:
+        if line.strip() == "READY":
+            return proc
+    raise RuntimeError(proc.wait())
+
+
+def call(p, ids):
+    t = time.monotonic()
+    if isinstance(ids, str):
+        print(ids, file=p.stdin, flush=True)
+    else:
+        print(1, 1, *ids, file=p.stdin, flush=True)
+    token = None
+    for line in p.stdout:
+        fields = line.split()
+        if fields[0] == "STORE":
+            stats = list(map(int, fields[1:]))
+        if fields[0] == "TOK":
+            token = int(fields[1])
+        if fields[0] in ("DONE", "IDLE"):
+            print(
+                fields[0],
+                str(ids) if isinstance(ids, str) else len(ids),
+                fields[1:],
+                "store",
+                stats,
+                "seconds",
+                round(time.monotonic() - t, 3),
+                flush=True,
+            )
+            return token, int(fields[1]) if fields[0] == "DONE" else stats[1], stats
+    raise RuntimeError(p.wait())
+
+
+def main():
+    with tempfile.TemporaryDirectory() as d:
+        with worker(d) as p:
+            a, c, _ = call(p, tokens[:8192])
+            assert c == 0
+            _, w, _ = call(p, "FLUSH")
+            b, c, _ = call(p, tokens[:9216])
+            assert c == 8192
+            _, w2, _ = call(p, "FLUSH")
+            assert 0 < w2 - w < w * 0.65
+            assert len(list(Path(d).rglob("*.kv"))) == 9
+            call(p, "TRIM")
+            x, c, stats = call(p, tokens[:9216])
+            assert (x, c) == (b, 9216) and stats[2] == 9216
+            p.stdin.close()
+        with worker(d) as p:
+            x, c, stats = call(p, tokens[:9216])
+            assert (x, c) == (b, 9216) and stats[2] == 9216
+            p.stdin.close()
+        # Damage a shared group so neither index can be used. Damage to
+        # only the newest group is covered by balanced_cache.py.
+        index = next(Path(d).rglob("8192-*.idx"))
+        path = index.with_name(index.read_bytes()[-64:-32].hex() + ".kv")
+        with path.open("r+b") as f:
+            old = f.read(1)
+            f.seek(0)
+            f.write(bytes([old[0] ^ 1]))
+        with worker(d) as p:
+            x, c, stats = call(p, tokens[:9216])
+            assert c == 0 and stats[3] and x is not None
+            call(p, "FLUSH")
+            p.stdin.close()
+        with worker(d) as p:
+            t, c, stats = call(p, tokens[:9216])
+            assert c == 9216 and t == x
+            call(p, tokens)
+            call(p, "FLUSH")
+            assert (
+                sum(f.stat().st_size for f in Path(d).rglob("*") if f.is_file())
+                <= 1024**3
+            )
+            p.stdin.close()
+        print(
+            "Incremental persistence, quota, trim, restart, corruption recovery passed"
+        )
+
+
+if __name__ == "__main__":
+    main()

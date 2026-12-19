@@ -1,0 +1,64 @@
+#pragma once
+#include "engine.hpp"
+#include <atomic>
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace q4t {
+
+struct SpeculativeStats {
+    int cached_tokens = 0;
+    int total_generated = 0;
+    int total_verified = 0;
+    int total_steps = 0;
+    double avg_accept_len = 0.0;
+    double prefill_wall_ms = 0.0;
+    double prefill_gpu_ms = 0.0;
+    double total_wall_ms = 0.0;
+    double total_draft_gpu_ms = 0.0;
+    double total_verify_gpu_ms = 0.0;
+    double total_rollback_gpu_ms = 0.0;
+    double tok_per_sec = 0.0;
+};
+
+class DFlash2Engine {
+public:
+    DFlash2Engine();
+    ~DFlash2Engine();
+    DFlash2Engine(const DFlash2Engine&) = delete;
+    DFlash2Engine& operator=(const DFlash2Engine&) = delete;
+
+    void load(const std::string& draft_dir, const std::string& shader_path, Qwen4Engine& target);
+    void reset_cache();
+
+    // Runs 1 DFlash2 draft step using the `num_new_ctx` newly captured hidden states in target.dflash_cap_buf()
+    // and `anchor_token`, producing 7 draft tokens in `out_draft7`. Returns GPU time in ms.
+    double draft_step(int anchor_token, int num_new_ctx, std::vector<int>& out_draft7, bool is_causal = false);
+
+    // Each proposal must match the batched target. FP rounding can differ from T=1.
+    SpeculativeStats generate_greedy(Qwen4Engine& target,
+                                     const std::vector<int>& prompt_ids,
+                                     int max_new_tokens,
+                                     std::vector<int>& out_tokens,
+                                     bool stop_on_eos = true,
+                                     bool is_causal = false,
+                                     std::function<void(int)> on_token = nullptr, bool reuse = false);
+
+    SpeculativeStats generate(Qwen4Engine& target,
+                              const std::vector<int>& prompt_ids,
+                              int max_new_tokens,
+                              std::vector<int>& out_tokens,
+                              const SamplingParams& sampling,
+                              bool stop_on_eos = true,
+                              bool is_causal = false,
+                              std::function<void(int)> on_token = nullptr,
+                              bool reuse = false,
+                              const std::atomic<bool>* cancel = nullptr);
+
+private:
+    struct Impl;
+    Impl* impl_ = nullptr;
+};
+
+} // namespace q4t

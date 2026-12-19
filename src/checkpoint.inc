@@ -1,0 +1,131 @@
+    // Called only for committed states, never for speculative KV rows.
+    static constexpr size_t bytes_per_page = 10*(2*K_PAGE_BYTES+IK_PAGE_BYTES+IBLK_PAGE_BYTES);
+    static constexpr size_t state_floats = 30*(3*8192+32*128*128)+9*8192;
+    bool cacheable(int n) const {
+        return store.enabled && image_key.empty() && n>=int(store.minimum);
+    }
+    bool settle_save() {
+        if (!ticket) return true;
+        if (!ticket->load()) store.flush();
+        int committed=ticket->load();
+        ticket.reset();
+        if (committed) saved_pos=committed;
+        return committed!=0;
+    }
+    // Stage full immutable groups while prefill is running. Only a complete
+    // input boundary may publish the recurrent state and index.
+    bool save_ssd_checkpoint(const Snapshot& s, int spacing=0, bool stage_only=false) {
+        settle_save();
+        int n=s.pos;
+        if (approximate || !cacheable(n) || n>int(prefix.size()) || n<=saved_pos) return true;
+        if (!spacing) spacing=int(store.stride);
+        if (saved_pos>0 && n-saved_pos<spacing) return true;
+        size_t num_pages=(n+255)/256;
+        if (num_pages*bytes_per_page+(192ULL<<20)>store.cap || !store.room(192ULL<<20)) {
+            if (!stage_only) ++store.faults;
+            return false;
+        }
+        if (stage_only && !lease) lease=store.begin_stage();
+        const int groups=(n+PageStore::group-1)/PageStore::group;
+        // Only full groups preceding the common prefix are immutable.
+        disk_groups.resize(std::min(disk_groups.size(),size_t(n/PageStore::group)));
+        for (int g=0;g<groups;++g) {
+            if (size_t(g)<disk_groups.size() && store.exists(disk_groups[g])) continue;
+            size_t first=g*(PageStore::group/256);
+            size_t count=std::min(size_t(PageStore::group/256),num_pages-first);
+            PageStore::Bytes data;
+            data.reserve(count*bytes_per_page);
+            auto copy=[&](id<MTLBuffer> buf,size_t stride) {
+                size_t off=first*stride;
+                // Never persist uncommitted rows from the last (partial) page.
+                size_t rows=std::min(count*256,size_t(n)-first*256);
+                auto src=(const uint8_t*)buf.contents+off;
+                if (stride==K_PAGE_BYTES && rows%256) {
+                    // Layout is [page][kv_head][token][256], not token-major.
+                    // Zero the uncommitted tail of BOTH K/V heads separately.
+                    const size_t full=(count-1)*stride;
+                    const size_t head=stride/2;
+                    size_t start=data.size();
+                    data.resize(start+count*stride,0);
+                    auto dst=data.data()+start;
+                    memcpy(dst,src,full);
+                    for (size_t h=0;h<2;++h)
+                        memcpy(dst+full+h*head,src+full+h*head,(rows%256)*(head/256));
+                } else {
+                    size_t len=(stride==IBLK_PAGE_BYTES ? (rows/4)*(stride/64) : rows*(stride/256));
+                    PageStore::append(data,src,len);
+                    data.resize(data.size()+count*stride-len,0);
+                }
+            };
+            for (auto& lc:caches) if (!lc.is_linear) {
+                copy(lc.k_cache,K_PAGE_BYTES); copy(lc.v_cache,K_PAGE_BYTES);
+                copy(lc.ik_cache,IK_PAGE_BYTES); copy(lc.iblk_cache,IBLK_PAGE_BYTES);
+            }
+            auto digest=store.stage(std::move(data),lease);
+            if (size_t(g)<disk_groups.size()) disk_groups[g]=digest;
+            else disk_groups.push_back(digest);
+        }
+        if (stage_only) return true;
+        PageStore::Bytes buf;
+        buf.reserve(sizeof(s.hidden)+(s.states.size()+s.tail.size())*4);
+        PageStore::append(buf,s.hidden,sizeof(s.hidden));
+        PageStore::append(buf,s.states.data(),s.states.size()*4);
+        PageStore::append(buf,s.tail.data(),s.tail.size()*4);
+        ticket=store.publish(prefix,n,s.next,disk_groups,std::move(buf),std::move(lease));
+        if (n%PageStore::group) disk_groups.pop_back();
+        return true;
+    }
+    bool load_ssd_checkpoint(const std::vector<int>& tokens,int min_pos) {
+        if (!cacheable(int(tokens.size())) || min_pos>=int(tokens.size())) return false;
+        for (int n:store.candidates(min_pos,int(tokens.size()))) {
+            auto file=store.index(tokens.data(),n);
+            PageStore::Manifest m;
+            if (!store.manifest(file,n,m,tokens.data())) continue;
+            Snapshot s{};
+            s.pos=n; s.next=m.h.next;
+            s.hist[0]=tokens[n-2]; s.hist[1]=tokens[n-1];
+            size_t tail=std::min(2047,n)*row;
+            PageStore::Bytes buf;
+            auto state=store.state(m.h.state);
+            if (!store.read_checked(state,sizeof(s.hidden)+(state_floats+tail)*4,buf,&m.h.state)) {
+                ++store.faults; continue;
+            }
+            memcpy(s.hidden,buf.data(),sizeof(s.hidden));
+            s.states.resize(state_floats); s.tail.resize(tail);
+            memcpy(s.states.data(),buf.data()+sizeof(s.hidden),state_floats*4);
+            memcpy(s.tail.data(),buf.data()+sizeof(s.hidden)+state_floats*4,tail*4);
+            PageStore::Bytes().swap(buf);
+            ensure_kv_pages(n);
+            bool valid=true;
+            for (size_t g=0;g<m.pages.size();++g) {
+                size_t first=g*(PageStore::group/256);
+                size_t count=std::min(size_t(PageStore::group/256),size_t((n+255)/256)-first);
+                auto& d=m.pages[g];
+                if (!store.read_checked(store.page(d),bytes_per_page*count,buf,&d)) {
+                    // Live buffers may already contain a partially restored prefix.
+                    ++store.faults; points.clear(); pending.clear(); prefix.clear();
+                    disk_groups.clear(); saved_pos=cur_pos=0;
+                    valid=false; break;
+                }
+                size_t off=0;
+                auto copy=[&](id<MTLBuffer> dst,size_t stride) {
+                    memcpy((uint8_t*)dst.contents+first*stride,buf.data()+off,count*stride);
+                    off+=count*stride;
+                };
+                for (auto& lc:caches) if (!lc.is_linear) {
+                    copy(lc.k_cache,K_PAGE_BYTES); copy(lc.v_cache,K_PAGE_BYTES);
+                    copy(lc.ik_cache,IK_PAGE_BYTES); copy(lc.iblk_cache,IBLK_PAGE_BYTES);
+                }
+            }
+            if (!valid) continue;
+            points.clear(); pending.clear();
+            prefix.assign(tokens.begin(),tokens.begin()+n);
+            transfer(s,false); approximate=false; cur_pos=saved_pos=n; next_id=s.next;
+            disk_groups=std::move(m.pages);
+            if (n%PageStore::group) disk_groups.pop_back();
+            points.push_back(std::move(s));
+            store.restored+=n;
+            return true;
+        }
+        return false;
+    }

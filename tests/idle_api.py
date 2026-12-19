@@ -1,0 +1,93 @@
+"""Launch a private service, exercise the real idle timer and restart twice."""
+from pathlib import Path
+import os, socket, subprocess, sys, time, tempfile
+from contextlib import contextmanager
+import httpx
+
+root = Path(__file__).resolve().parents[1]
+with socket.socket() as s:
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+url = f"http://127.0.0.1:{port}"
+key = (Path.home()/".hermes/qwen-turbo.key").read_text().strip()
+client = httpx.Client(base_url=url, headers={"Authorization":"Bearer "+key},
+                      trust_env=False,timeout=120)
+
+
+@contextmanager
+def service(tmp):
+    proc = subprocess.Popen([sys.executable, root / "agent_api.py"],
+                            env=dict(os.environ, Q4_CACHE_DIR=tmp,
+                                     Q4_PORT=str(port), Q4_SAVE_SECONDS="5"))
+    try:
+        for _ in range(60):
+            assert proc.poll() is None
+            try:
+                if client.get("/health").is_success and stats()["writes"]["ssd"]:
+                    break
+            except httpx.TransportError:
+                pass
+            time.sleep(0.2)
+        else:
+            raise RuntimeError("Service or SMART unavailable")
+        yield
+    finally:
+        proc.terminate()
+        proc.wait(timeout=20)
+
+
+def stats():
+    return client.get("/v1/metrics").raise_for_status().json()
+
+
+def post(action):
+    return client.post("/v1/cache/"+action).raise_for_status().json()
+
+
+def run(n):
+    # Append real chat turns. Editing the previous user message in place
+    # would invalidate its last KV page and the stable prompt boundary.
+    messages = [dict(role="user", content=" s"*17000+" End.")]
+    for start, end in ((17000,21500), (21500,21800)):
+        if n >= end:
+            messages += [dict(role="assistant", content="OK"),
+                         dict(role="user",content=" s"*(end-start)+" End.")]
+    result=client.post("/v1/chat/completions", json=dict(
+        model="Qwen4-35B-A3B-oQ6e-mtp", temperature=0, max_tokens=1,
+        messages=messages)).raise_for_status().json()
+    return result["usage"]["prompt_tokens_details"]["cached_tokens"]
+
+
+def main():
+    with tempfile.TemporaryDirectory() as tmp:
+        with service(tmp):
+            assert run(17000)==0
+            a=post("flush")["writes"]
+            assert a["cache"]["today_commits"]==1
+            assert run(21500)>=17000
+            assert post("flush")["writes"]["cache"]==a["cache"]
+            for _ in range(23):
+                if stats()["writes"]["cache"]["today_commits"]==2:
+                    break
+                time.sleep(1)
+            b=post("flush")
+            print("Automatic top-up", b["writes"]["cache"], flush=True)
+            assert b["writes"]["cache"]["today_commits"]==2
+            assert b["store"]["written_bytes"]==b["writes"]["cache"]["today_bytes"]
+            run(21800)
+            assert post("unload")["writes"]["cache"]==b["writes"]["cache"]
+        with service(tmp):
+            assert stats()["writes"]["ssd"]["today_since"]==a["ssd"]["today_since"]
+            reused=run(21800)
+            assert 21500<=reused<21800
+            c=post("save")["writes"]["cache"]
+            assert c["today_commits"]==3 and c==post("save")["writes"]["cache"]
+            assert post("trim")["writes"]["cache"]==c
+        with service(tmp):
+            assert run(21800)>=21800
+            assert post("unload")["writes"]["cache"]==c
+            print("Scheduled save, forced save, unloading, restart and SMART baseline passed")
+
+
+if __name__=="__main__":
+    main()
