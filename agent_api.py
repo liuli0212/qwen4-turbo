@@ -23,6 +23,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from collections import OrderedDict
+from functools import lru_cache
 from tokenizers import Tokenizer
 from tokenizers.decoders import DecodeStream
 
@@ -247,6 +248,21 @@ def _coerce_param(val, schema_prop):
                     return False
             raise
     return val
+
+
+@lru_cache(maxsize=256)
+def _check_cached_schema(encoded):
+    # Only successful definition checks are memoized. parse_call still
+    # validates every set of arguments against the current request.
+    Draft202012Validator.check_schema(json.loads(encoded))
+
+
+def check_tool_schema(params):
+    encoded = json.dumps(params, separators=(",", ":"))
+    if len(encoded) <= 16384:
+        _check_cached_schema(encoded)
+    else:
+        Draft202012Validator.check_schema(params)
 
 
 def parse_call(body, schemas):
@@ -589,7 +605,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(params, dict):
                     return self.error(400, "Invalid tool parameter schema")
                 try:
-                    Draft202012Validator.check_schema(params)
+                    check_tool_schema(params)
                 except SchemaError:
                     return self.error(400, "Invalid tool parameter JSON Schema")
         stops = req.get("stop")

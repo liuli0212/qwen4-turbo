@@ -31,7 +31,13 @@ def main():
         assert f"step 1 ctx={n if n <= 4096 else 2048} " in group
     print("Cache, chunk and generation boundaries passed")
     invalid = run(BIN, "--stream-ids", stdin="-1\n", success=False)
-    assert "Invalid draft token" in invalid.stderr
+    assert "Token outside vocabulary" in invalid.stderr
+    assert "TOK " not in invalid.stdout
+    # A complete request with an invalid id must not kill the agent stream.
+    resumed = run(BIN, "--agent", "--max-seq", "4096", stdin="1 0 248320\n1 0 1 2 3\n")
+    assert "ERR Token outside vocabulary" in resumed.stdout
+    assert resumed.stdout.count("TOK ") == 1 and resumed.stdout.count("DONE ") == 1
+    print("Invalid IDs rejected, agent recovered")
     cli = run(sys.executable, str(ROOT / "qwen4_cli.py"), "-i", "--max-tokens", "32",
               stdin="请简单介绍一下你自己。\nWhat is 2+2?\n/exit\n")
     assert cli.stderr.count("[qwen4-turbo] prompt=") == 2

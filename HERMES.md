@@ -71,7 +71,7 @@ tail -n 15 ~/.hermes/logs/qwen-turbo.log
 launchctl print gui/$(id -u)/local.qwen4.turbo
 ```
 
-服务由当前用户的 LaunchAgent 管理，登录时启动。经过测试的运行副本位于 `~/.local/share/qwen4-turbo/20261219-123156/`。Antigravity 工程改动不会实时替换它。升级时需要一起发布二进制、Python 接口和全部着色器，避免参数布局不匹配。重启会中断正在运行的任务并清空内存缓存，空闲时可执行 `launchctl kickstart -k gui/$(id -u)/local.qwen4.turbo`。
+服务由当前用户的 LaunchAgent 管理，登录时启动。经过测试的运行副本位于 `~/.local/share/qwen4-turbo/20261219-193408/`。Antigravity 工程改动不会实时替换它。升级时需要一起发布二进制、Python 接口和全部着色器，避免参数布局不匹配。重启会中断正在运行的任务并清空内存缓存，空闲时可执行 `launchctl kickstart -k gui/$(id -u)/local.qwen4.turbo`。
 
 切回原模型直接使用 `hermes`。要停用本地服务，可在没有任务时执行下列第一行。第二行可恢复启动。
 
@@ -80,7 +80,7 @@ launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/local.qwen4.turbo.plist
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.qwen4.turbo.plist
 ```
 
-Hermes 原配置备份为 `~/.hermes/config.pre-qwen-turbo-20261218-164508.yaml`。合并前的 Gemini 工程及启动配置备份在 `../qwen4-turbo-gemini-20261218-220715/`。该备份包含尚未修复的着色器，供比对源码使用。前一轮缓存升级前的工程与服务配置位于 `../qwen4-turbo-before-branches-20261218-221732/`。12 月 19 日首次发布的备份在相邻目录 `../qwen4-turbo-before-daily-20261219-070629/`。上次持久化升级前的工程、启动配置和状态命令备份位于 `../qwen4-turbo-before-balanced-20261219-075228/`。评审修复前的工程、启动配置和状态命令位于 `../qwen4-turbo-before-reviewed-20261219-123156/`。不要直接覆盖后续的 Hermes 配置更改。
+Hermes 原配置备份为 `~/.hermes/config.pre-qwen-turbo-20261218-164508.yaml`。合并前的 Gemini 工程及启动配置备份在 `../qwen4-turbo-gemini-20261218-220715/`。该备份包含尚未修复的着色器，供比对源码使用。前一轮缓存升级前的工程与服务配置位于 `../qwen4-turbo-before-branches-20261218-221732/`。12 月 19 日首次发布的备份在相邻目录 `../qwen4-turbo-before-daily-20261219-070629/`。上次持久化升级前的工程、启动配置和状态命令备份位于 `../qwen4-turbo-before-balanced-20261219-075228/`。评审修复前的工程、启动配置和状态命令位于 `../qwen4-turbo-before-reviewed-20261219-123156/`。本轮提速前的工程和启动配置备份位于 `../qwen4-turbo-before-speed-20261219-193408/`，其中包含 Gemini 的改动。上一版运行副本仍在 `~/.local/share/qwen4-turbo/20261219-123156/`。不要直接覆盖后续的 Hermes 配置更改。
 
 ## 在工程目录内复测
 

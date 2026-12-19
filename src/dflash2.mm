@@ -2,9 +2,13 @@
 #import <Metal/Metal.h>
 
 #include "dflash2.hpp"
+#include "tool_draft.hpp"
 #include "safetensors.hpp"
 
 #include <algorithm>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -742,8 +746,20 @@ static void build_probs(const float* logits, int vocab, const SamplingParams& sp
                         std::vector<std::pair<int, float>>& out_probs) {
     out_probs.clear();
     float max_l = -std::numeric_limits<float>::infinity();
-    for (int i = 0; i < vocab; ++i) {
-        if (std::isfinite(logits[i]) && logits[i] > max_l) max_l = logits[i];
+    int first = 0;
+#if defined(__aarch64__)
+    // Ignore NaN and both infinities, exactly as in the scalar tail.
+    float32x4_t peak = vdupq_n_f32(max_l);
+    const auto finite_limit = vdupq_n_f32(std::numeric_limits<float>::max());
+    for (; first + 4 <= vocab; first += 4) {
+        auto v = vld1q_f32(logits + first);
+        auto valid = vcleq_f32(vabsq_f32(v), finite_limit);
+        peak = vmaxq_f32(peak, vbslq_f32(valid, v, peak));
+    }
+    max_l = vmaxvq_f32(peak);
+#endif
+    for (; first < vocab; ++first) {
+        if (std::isfinite(logits[first]) && logits[first] > max_l) max_l = logits[first];
     }
     if (!std::isfinite(max_l)) {
         out_probs.assign(1, {0, 1.0f});
@@ -752,11 +768,23 @@ static void build_probs(const float* logits, int vocab, const SamplingParams& sp
     float temp = std::max(sp.temperature, 1e-5f);
     float inv_t = 1.0f / temp;
     float cutoff = max_l - 14.0f * temp; // exp(-14) < 1e-6
-    for (int i = 0; i < vocab; ++i) {
-        if (std::isfinite(logits[i]) && logits[i] >= cutoff) {
+    auto include = [&](int i) {
+        if (std::isfinite(logits[i]) && logits[i] >= cutoff)
             out_probs.emplace_back(i, logits[i]);
-        }
+    };
+    int i = 0;
+#if defined(__aarch64__)
+    // Keep candidate order stable for seeded sampling. Most groups are
+    // entirely below the cutoff and need no scalar comparisons.
+    for (; i + 16 <= vocab; i += 16) {
+        auto v = vld1q_f32_x4(logits + i);
+        auto a = vmaxnmq_f32(v.val[0], v.val[1]);
+        auto b = vmaxnmq_f32(v.val[2], v.val[3]);
+        if (vmaxnmvq_f32(vmaxnmq_f32(a, b)) < cutoff) continue;
+        for (int j = 0; j < 16; ++j) include(i + j);
     }
+#endif
+    for (; i < vocab; ++i) include(i);
     const bool need_top_k = (sp.top_k > 0 && (int)out_probs.size() > sp.top_k);
     const bool need_top_p = (sp.top_p > 0.0f && sp.top_p < 1.0f && out_probs.size() > 1);
     if (need_top_k || need_top_p) {
@@ -881,30 +909,36 @@ SpeculativeStats DFlash2Engine::generate(Qwen4Engine& target,
     }
 
     auto wall0 = std::chrono::steady_clock::now();
-    impl_->init_rows(prompt_ids);
-
     int ctx_len = 0;
     int cap_row_offset = 0;
-    if (reuse) {
-        int slot = target.active_slot();
-        impl_->active_bank = (slot >= 0 && slot < 3) ? slot : 3;
-        auto& bank = impl_->banks[impl_->active_bank];
-        uint64_t uid = target.branch_uid();
-        int P = (int)prompt_ids.size();
-        int need_lo = std::max(0, P - 2047);
-        int sync_pos = std::min((int)bank.valid_hi, target.dflash_valid_pos());
-        int delta = P - sync_pos;
-        bool can_incremental = (slot >= 0 && slot < 3) &&
-                               bank.branch_uid == uid &&
-                               sync_pos > 0 &&
-                               (int)bank.valid_lo <= need_lo &&
-                               sync_pos >= need_lo &&
-                               delta >= 0 && delta <= 2047;
-        if (can_incremental) {
-            ctx_len = target.load_dflash_tail(delta, cap_row_offset);
-            if (ctx_len == delta) {
-                bank.valid_hi = (uint32_t)sync_pos;
-                impl_->kv_offset = sync_pos;
+    auto prepare_draft = [&]() {
+        impl_->init_rows(prompt_ids);
+        if (reuse) {
+            int slot = target.active_slot();
+            impl_->active_bank = (slot >= 0 && slot < 3) ? slot : 3;
+            auto& bank = impl_->banks[impl_->active_bank];
+            uint64_t uid = target.branch_uid();
+            int P = target.current_pos();
+            int need_lo = std::max(0, P - 2047);
+            int sync_pos = std::min((int)bank.valid_hi, target.dflash_valid_pos());
+            int delta = P - sync_pos;
+            bool can_incremental = (slot >= 0 && slot < 3) &&
+                                   bank.branch_uid == uid &&
+                                   sync_pos > 0 &&
+                                   (int)bank.valid_lo <= need_lo &&
+                                   sync_pos >= need_lo &&
+                                   delta >= 0 && delta <= 2047;
+            if (can_incremental) {
+                ctx_len = target.load_dflash_tail(delta, cap_row_offset);
+                if (ctx_len == delta) {
+                    bank.valid_hi = (uint32_t)sync_pos;
+                    impl_->kv_offset = sync_pos;
+                } else {
+                    reset_cache();
+                    bank.branch_uid = uid;
+                    ctx_len = target.load_dflash_tail(2047, cap_row_offset);
+                    impl_->kv_offset = P - ctx_len;
+                }
             } else {
                 reset_cache();
                 bank.branch_uid = uid;
@@ -912,20 +946,21 @@ SpeculativeStats DFlash2Engine::generate(Qwen4Engine& target,
                 impl_->kv_offset = P - ctx_len;
             }
         } else {
+            impl_->active_bank = 3;
             reset_cache();
-            bank.branch_uid = uid;
-            ctx_len = target.load_dflash_tail(2047, cap_row_offset);
-            impl_->kv_offset = P - ctx_len;
+            ctx_len = target.dflash_cap_len();
+            int skipped_prefix = (int)prompt_ids.size() - ctx_len;
+            if (skipped_prefix > 0) impl_->kv_offset += skipped_prefix;
         }
-    } else {
-        impl_->active_bank = 3;
-        reset_cache();
-        ctx_len = target.dflash_cap_len();
-        int skipped_prefix = (int)prompt_ids.size() - ctx_len;
-        if (skipped_prefix > 0) impl_->kv_offset += skipped_prefix;
-    }
 
-    std::vector<int> draft7, cand8(8), pred8;
+    };
+
+    // Use lookup only for a contiguous tool prefix. Align per-branch
+    // draft KV once on fallback, even if several target calls have committed.
+    ToolDraft tool_draft(prompt_ids);
+    bool lookup = reuse && !do_sample && stop_on_eos;
+    bool prepared = false;
+    std::vector<int> draft7(7), cand8(8), pred8;
 
     const char* budget = std::getenv("Q4_BUDGET");
     float limit = budget ? std::atof(budget) : 1.4f;
@@ -953,25 +988,33 @@ SpeculativeStats DFlash2Engine::generate(Qwen4Engine& target,
         }
 
         auto t0 = std::chrono::steady_clock::now();
-        impl_->observe_bonus(bonus);
-        st.total_draft_gpu_ms += draft_step(bonus, ctx_len, draft7, is_causal, cap_row_offset);
-        cap_row_offset = 0;
-        if (reuse) target.set_dflash_valid_pos((int)impl_->banks[impl_->active_bank].valid_hi);
-
-        auto t1 = std::chrono::steady_clock::now();
-        // The target still scores the full vocabulary. Stop extending a
-        // proposal once its cumulative confidence is too low to justify
-        // fetching more experts. The first input is always the bonus.
-        float costs[7];
-        std::memcpy(costs, (const int*)impl_->out_draft.contents + 8, sizeof(costs));
-        float cost = 0;
-        int block = 1;
         const int cap = std::min({8, rem, target.config().max_seq_len - target.current_pos()});
-        while (block < cap) {
-            cost += costs[block - 1];
-            if (limit > 0 && cost > limit && block >= 2) break;
-            ++block;
+        const int proposed = lookup ? tool_draft.propose(out_tokens, draft7, cap) : 0;
+        float costs[7] = {};
+        int block = 1;
+        if (proposed) {
+            // The target verifies every position, including arguments and EOS.
+            block += proposed;
+        } else {
+            lookup = false;
+            if (!prepared) {
+                prepare_draft();
+                prepared = true;
+            }
+            impl_->observe_bonus(bonus);
+            st.total_draft_gpu_ms += draft_step(bonus, ctx_len, draft7, is_causal, cap_row_offset);
+            cap_row_offset = 0;
+            if (reuse) target.set_dflash_valid_pos((int)impl_->banks[impl_->active_bank].valid_hi);
+
+            std::memcpy(costs, (const int*)impl_->out_draft.contents + 8, sizeof(costs));
+            float cost = 0;
+            while (block < cap) {
+                cost += costs[block - 1];
+                if (limit > 0 && cost > limit && block >= 2) break;
+                ++block;
+            }
         }
+        auto t1 = std::chrono::steady_clock::now();
         cand8.resize(block);
         cand8[0] = bonus;
         std::copy_n(draft7.begin(), block - 1, cand8.begin() + 1);

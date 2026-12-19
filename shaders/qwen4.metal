@@ -3151,7 +3151,10 @@ kernel void moe_gu_grouped_q6(
     uint row0 = tg.x * 8u;
     uint r_glob0 = exp_id * 512u + row0;
 
-    if (tc == 1u) {
+    // An expert with nine routes gets tiles of eight and one. Atomic
+    // grouping may put any token last. Use the same MMA precision for
+    // both tiles and reserve the scalar path for true singleton experts.
+    if (cnt == 1u) {
         uint ts = sorted_ts[off + m0];
         uint tok = ts >> 3;
         device const float* xt = X + tok * 2048u;
@@ -3247,7 +3250,10 @@ kernel void moe_down_grouped_q6(
     uint tc = min(8u, cnt - m0);
     uint n0 = tg.x * 16u;
 
-    if (tc == 1u) {
+    // An expert with nine routes gets tiles of eight and one. Atomic
+    // grouping may put any token last. Use the same MMA precision for
+    // both tiles and reserve the scalar path for true singleton experts.
+    if (cnt == 1u) {
         uint ts = sorted_ts[off + m0];
         uint tok = ts >> 3;
         float sw = topk_w[ts];
@@ -3331,6 +3337,8 @@ kernel void lm_head_q8_g64_m8_argmax_stage1(
     constant uint& V [[buffer(6)]],
     constant uint& num_tgs [[buffer(7)]],
     constant uint& T_out [[buffer(8)]],         // 1..8
+    device float* logits [[buffer(9)]],
+    constant uint& write_logits [[buffer(10)]],
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint tg_x [[threadgroup_position_in_grid]]
@@ -3393,9 +3401,13 @@ kernel void lm_head_q8_g64_m8_argmax_stage1(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint i = tid; i < 128u; i += 64u) {
             uint r = i >> 4, c = i & 15u;
-            if (r < T_out && (n0 + c) < V && Cs[r][c] > best_v[r][c]) {
-                best_v[r][c] = Cs[r][c];
-                best_i[r][c] = int(n0 + c);
+            if (r < T_out && (n0 + c) < V) {
+                float value = Cs[r][c];
+                if (write_logits) logits[r * V + n0 + c] = value;
+                if (value > best_v[r][c]) {
+                    best_v[r][c] = value;
+                    best_i[r][c] = int(n0 + c);
+                }
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);

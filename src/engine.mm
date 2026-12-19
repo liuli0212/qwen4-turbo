@@ -1330,7 +1330,8 @@ struct Qwen4Engine::Impl {
         }
     }
 
-    inline void encode_lm_head_argmax(id<MTLComputeCommandEncoder> enc, uint32_t token_offset_in_mixed, uint32_t T_out) {
+    inline void encode_lm_head_argmax(id<MTLComputeCommandEncoder> enc, uint32_t token_offset_in_mixed,
+                                     uint32_t T_out, bool want_logits = false) {
         uint32_t V = 248320, num_tgs = (V + 63u) / 64u;
         if (T_out == 1u) {
             [enc setComputePipelineState:p_lm_stage1];
@@ -1341,6 +1342,10 @@ struct Qwen4Engine::Impl {
             [enc dispatchThreadgroups:MTLSizeMake(num_tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         } else {
             [enc setComputePipelineState:p_lm_stage1_m8];
+            if (!logits_buf) logits_buf = alloc_buf(size_t(8) * V * sizeof(float));
+            uint32_t write_logits = want_logits;
+            [enc setBuffer:logits_buf offset:0 atIndex:9];
+            [enc setBytes:&write_logits length:4 atIndex:10];
             [enc setBuffer:lm_head.w offset:0 atIndex:0]; [enc setBuffer:lm_head.s offset:0 atIndex:1]; [enc setBuffer:lm_head.b offset:0 atIndex:2];
             [enc setBuffer:mixed_buf offset:size_t(token_offset_in_mixed) * 2048u * sizeof(float) atIndex:3];
             [enc setBuffer:lm_part_val offset:0 atIndex:4]; [enc setBuffer:lm_part_idx offset:0 atIndex:5];
@@ -1392,7 +1397,9 @@ struct Qwen4Engine::Impl {
 
 Qwen4Engine::Qwen4Engine() : impl_(new Impl()) {}
 Qwen4Engine::~Qwen4Engine() {
-    if (impl_) impl_->wait_pending_rollback();
+    // Destructors must not throw during Metal error unwinding. The normal
+    // inference and checkpoint paths still propagate rollback errors.
+    if (impl_ && impl_->pending_rb_cb) [impl_->pending_rb_cb waitUntilCompleted];
     delete impl_;
 }
 int Qwen4Engine::current_pos() const { return impl_->cur_pos; }
@@ -2541,7 +2548,18 @@ double Qwen4Engine::forward_batch_greedy(const std::vector<int>& tokens, std::ve
         id<MTLCommandBuffer> cb1 = [impl_->queue commandBufferWithUnretainedReferences];
         [cb1 encodeWaitForEvent:impl_->pipe_ev value:ev_next];
         id<MTLComputeCommandEncoder> enc1 = [cb1 computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
-        for (int i = 1; i < cfg_.num_layers; ++i) impl_->encode_layer(enc1, i, T, past_len, max_seq, eps);
+        // Submit a short prefix while the CPU encodes the remaining layers.
+        // These buffers use untracked hazards, so explicitly order the passes.
+        constexpr int split = 5;
+        for (int i = 1; i < split; ++i) impl_->encode_layer(enc1, i, T, past_len, max_seq, eps);
+        [enc1 endEncoding];
+        ev_next = ++impl_->ev_val;
+        [cb1 encodeSignalEvent:impl_->pipe_ev value:ev_next];
+        [cb1 commit];
+        id<MTLCommandBuffer> tail = [impl_->queue commandBufferWithUnretainedReferences];
+        [tail encodeWaitForEvent:impl_->pipe_ev value:ev_next];
+        enc1 = [tail computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        for (int i = split; i < cfg_.num_layers; ++i) impl_->encode_layer(enc1, i, T, past_len, max_seq, eps);
 
         impl_->encode_hc_rms_g2048(enc1, impl_->H_buf, impl_->final_hc.hc_norm, impl_->normed_buf, T, eps);
         impl_->bar(enc1);
@@ -2549,15 +2567,16 @@ double Qwen4Engine::forward_batch_greedy(const std::vector<int>& tokens, std::ve
         impl_->bar(enc1);
         impl_->encode_hc_up_mix(enc1, impl_->final_hc.up, T, 0);
         impl_->bar(enc1);
-        impl_->encode_lm_head_argmax(enc1, 0u, T);
-        if (want_logits) {
+        // Multi-token verification already computes the full logits in stage 1.
+        impl_->encode_lm_head_argmax(enc1, 0u, T, want_logits);
+        if (want_logits && T == 1u) {
             impl_->bar(enc1);
             impl_->encode_lm_head_logits(enc1, 0u, T);
         }
         [enc1 endEncoding];
-        [cb1 commit];
-        [cb1 waitUntilCompleted];
-        if (cb1.error || cb0.error) throw std::runtime_error("Metal verification failed");
+        [tail commit];
+        [tail waitUntilCompleted];
+        if (tail.error || cb1.error || cb0.error) throw std::runtime_error("Metal verification failed");
         impl_->wait_pending_rollback();
         impl_->capture_dflash_active = false;
         impl_->save_rollback_active = false;
@@ -2565,7 +2584,7 @@ double Qwen4Engine::forward_batch_greedy(const std::vector<int>& tokens, std::ve
         out_next_tokens.resize(T);
         const int* out_p = (const int*)impl_->out_tok_buf.contents;
         for (uint32_t i = 0; i < T; ++i) out_next_tokens[i] = out_p[i];
-        return (cb1.GPUEndTime - cb0.GPUStartTime) * 1e3;
+        return (tail.GPUEndTime - cb0.GPUStartTime) * 1e3;
     }
 }
 
@@ -2680,7 +2699,9 @@ int Qwen4Engine::load_dflash_tail(int max_rows, int& out_row_offset) {
         return 0;
     }
     const auto& tail = x.points.back().tail;
-    int avail = int(tail.size() / Impl::row);
+    // A verified tool prefix can precede the first neural draft. Include
+    // these accepted rows without forcing a full snapshot of recurrent state.
+    int avail = int((tail.size() + x.pending.size()) / Impl::row);
     int want = std::min(max_rows, avail);
     if (want <= 0) {
         x.last_dflash_cap_len = 0;
@@ -2691,8 +2712,11 @@ int Qwen4Engine::load_dflash_tail(int max_rows, int& out_row_offset) {
         return want;
     }
     size_t n_floats = size_t(want) * Impl::row;
-    const float* src = tail.data() + (tail.size() - n_floats);
-    parallel_memcpy_floats(static_cast<float*>(x.dflash_cap_buf.contents), src, n_floats);
+    size_t recent = std::min(n_floats, x.pending.size());
+    size_t prior = n_floats - recent;
+    float* dst = static_cast<float*>(x.dflash_cap_buf.contents);
+    if (prior) parallel_memcpy_floats(dst, tail.data() + (tail.size() - prior), prior);
+    if (recent) parallel_memcpy_floats(dst + prior, x.pending.data() + (x.pending.size() - recent), recent);
     x.last_dflash_cap_len = want;
     x.dflash_cap_end_pos = x.cur_pos;
     return want;
