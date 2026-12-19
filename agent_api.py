@@ -2,6 +2,7 @@
 
 from runtime import Worker, Job
 from jsonschema import Draft202012Validator
+from jsonschema.exceptions import SchemaError
 from referencing import Registry
 import io
 import math
@@ -412,8 +413,9 @@ class Decoder:
             self.thinking = True
             return None
         if token == 248058 and not self.thinking and self.schemas:
+            flushed = self.flush()
             self.body = []
-            return None
+            return flushed
         text = self.stream.step(self.tok, token)
         return self._emit_text(text)
 
@@ -518,7 +520,12 @@ class Handler(BaseHTTPRequestHandler):
             req = json.loads(self.rfile.read(size))
             if not isinstance(req, dict) or req.get("model") != MODEL:
                 return self.error(404, "Unknown model")
-            if not req.get("messages") or req.get("n", 1) != 1:
+            n_choices = req.get("n", 1)
+            if (
+                not req.get("messages")
+                or isinstance(n_choices, bool)
+                or n_choices != 1
+            ):
                 return self.error(400, "Require messages and n=1")
             if not worker.admit.acquire(blocking=False):
                 return self.error(503, "Local GPU busy")
@@ -572,20 +579,46 @@ class Handler(BaseHTTPRequestHandler):
         else:
             return self.error(400, "Unsupported tool_choice")
         schemas = {t["function"]["name"]: t["function"] for t in tools}
+        if len(schemas) != len(tools) or any(
+            not isinstance(k, str) or not k for k in schemas
+        ):
+            return self.error(400, "Supply unique named functions")
+        for spec in schemas.values():
+            params = spec.get("parameters")
+            if params is not None:
+                if not isinstance(params, dict):
+                    return self.error(400, "Invalid tool parameter schema")
+                try:
+                    Draft202012Validator.check_schema(params)
+                except SchemaError:
+                    return self.error(400, "Invalid tool parameter JSON Schema")
         stops = req.get("stop")
         if isinstance(stops, str):
             stops = [stops]
         elif stops is not None and not isinstance(stops, list):
             return self.error(400, "Invalid stop parameter")
-        temp = float(req.get("temperature") or 0.0)
-        top_p = float(req.get("top_p") if req.get("top_p") is not None else 1.0)
-        top_k = int(req.get("top_k") or 0)
-        seed = int(req.get("seed") or 0)
+        raw_temp = req.get("temperature")
+        raw_top_p = req.get("top_p")
+        raw_top_k = req.get("top_k")
+        raw_seed = req.get("seed")
+        if any(isinstance(v, bool) for v in (raw_temp, raw_top_p, raw_top_k, raw_seed)):
+            return self.error(400, "Invalid sampling or stop options")
+        temp = 0.0 if raw_temp is None else float(raw_temp)
+        top_p = 1.0 if raw_top_p is None else float(raw_top_p)
+        top_k = 0 if raw_top_k is None else int(raw_top_k)
+        if raw_seed is None:
+            seed = None
+        elif isinstance(raw_seed, int):
+            seed = raw_seed
+        else:
+            return self.error(400, "Invalid sampling or stop options")
         if (
-            not 0 <= temp <= 2
+            not math.isfinite(temp)
+            or not math.isfinite(top_p)
+            or not 0 <= temp <= 2
             or not 0 < top_p <= 1
             or not 0 <= top_k <= 248320
-            or not 0 <= seed < 2**64
+            or (seed is not None and not 0 <= seed < 2**64)
             or (
                 stops
                 and (
@@ -608,10 +641,6 @@ class Handler(BaseHTTPRequestHandler):
                     content="Call a listed function for this request. Use the native XML tool format.",
                 ),
             ]
-        if len(schemas) != len(tools) or any(
-            not isinstance(k, str) or not k for k in schemas
-        ):
-            return self.error(400, "Supply unique named functions")
         if len(tools) > 512 or not isinstance(messages, list):
             return self.error(400, "Invalid tool count or message list")
         with worker.encoding:
@@ -635,6 +664,8 @@ class Handler(BaseHTTPRequestHandler):
         limit = req.get("max_completion_tokens")
         if limit is None:
             limit = req.get("max_tokens")
+        if isinstance(limit, bool):
+            return self.error(400, "Invalid output limit")
         n = 8192 if limit is None else int(limit)
         if n < 1:
             return self.error(400, "Invalid output limit")
@@ -721,7 +752,8 @@ class Handler(BaseHTTPRequestHandler):
             )
             if not bad:
                 break
-            worker.invalid_calls += 1
+            with worker.queue.cv:
+                worker.invalid_calls += 1
             # Never execute a partial or malformed group. Retry once only if
             # nothing has been exposed to the caller and budget remains.
             if (
@@ -739,8 +771,9 @@ class Handler(BaseHTTPRequestHandler):
             if finish == "length" and not decoder.invalid:
                 if decoder.calls and decoder.body is None:
                     break
-                decoder.calls = []
-                break
+                if not required:
+                    decoder.calls = []
+                    break
             return self.error(
                 422, "Model did not emit a valid tool call. No action was dispatched."
             )

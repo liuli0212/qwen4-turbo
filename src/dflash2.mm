@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <numeric>
 #include <random>
 #include <stdexcept>
@@ -73,8 +74,16 @@ struct DFlash2Engine::Impl {
     id<MTLBuffer> sel_hproj_w = nil;   // [256, 2048]
     id<MTLBuffer> sel_pred_cb = nil;   // [248320, 256]
     id<MTLBuffer> sel_succ_cb = nil;   // [248320, 256]
+    struct CacheBank {
+        DFLayerCache caches[5];
+        uint64_t branch_uid = 0;
+        uint32_t valid_lo = 0;
+        uint32_t valid_hi = 0;
+        uint32_t max_written = 0;
+    };
     DFLayerWeights layers[5];
-    DFLayerCache caches[5];
+    CacheBank banks[4]; // 0..2 mirror Qwen4Engine text slots, 3 = vision/non-reuse
+    int active_bank = 3;
 
     // Scratch buffers
     id<MTLBuffer> tok_ids = nil;    // [8] int
@@ -127,14 +136,22 @@ struct DFlash2Engine::Impl {
     void init_rows(const std::vector<int>& prompt) {
         const char* env = std::getenv("Q4_DRAFT_VOCAB");
         int base = env ? std::clamp(std::atoi(env), 4096, int(vocab)) : 65536;
-        auto high = std::count_if(prompt.begin(), prompt.end(), [](int t){return t >= 96000 && t < 248000;});
-        if (!env && size_t(high) * 20 > prompt.size()) base = 155648;
+        if (!env && !prompt.empty()) {
+            size_t high = 0;
+            for (int t : prompt) high += (t >= 96000 && t < 248000);
+            if (high * 20 > prompt.size()) base = 155648;
+        }
         auto_expand = !env && base == 65536;
         high_tokens = 0;
         included.assign(vocab, 0);
-        row_count = 0;
-        for (int i = 0; i < base; ++i) add_row(i);
-        for (int i = 248000; i < int(vocab); ++i) add_row(i);
+        uint32_t* dst = (uint32_t*)rows.contents;
+        uint32_t cnt = 0;
+        std::memset(included.data(), 1, base);
+        for (int i = 0; i < base; ++i) dst[cnt++] = (uint32_t)i;
+        for (int i = 248000; i < int(vocab); ++i) {
+            if (!included[i]) { included[i] = 1; dst[cnt++] = (uint32_t)i; }
+        }
+        row_count = cnt;
         for (int token : prompt) add_row(token);
     }
     int kv_offset = 0;
@@ -291,8 +308,10 @@ void DFlash2Engine::load(const std::string& draft_dir, const std::string& shader
             lw.mlp_gu         = impl_->interleave_bf16_gu(pfx + "mlp.gate_proj.weight", pfx + "mlp.up_proj.weight");
             lw.mlp_down       = impl_->copy_tensor(pfx + "mlp.down_proj.weight");
 
-            impl_->caches[i].k_cache = impl_->alloc_buf(2 * Impl::WINDOW * 128 * sizeof(uint16_t));
-            impl_->caches[i].v_cache = impl_->alloc_buf(2 * Impl::WINDOW * 128 * sizeof(uint16_t));
+            for (int b = 0; b < 4; ++b) {
+                impl_->banks[b].caches[i].k_cache = impl_->alloc_buf(2 * Impl::WINDOW * 128 * sizeof(uint16_t));
+                impl_->banks[b].caches[i].v_cache = impl_->alloc_buf(2 * Impl::WINDOW * 128 * sizeof(uint16_t));
+            }
         }
 
         impl_->tok_ids    = impl_->alloc_buf(8 * sizeof(int));
@@ -328,16 +347,22 @@ void DFlash2Engine::load(const std::string& draft_dir, const std::string& shader
 }
 
 void DFlash2Engine::reset_cache() {
+    auto& bank = impl_->banks[impl_->active_bank];
+    bank.branch_uid = 0;
+    bank.valid_lo = 0;
+    bank.valid_hi = 0;
+    bank.max_written = 0;
     impl_->kv_offset = 0;
 }
 
-double DFlash2Engine::draft_step(int anchor_token, int num_new_ctx, std::vector<int>& out_draft7, bool is_causal) {
+double DFlash2Engine::draft_step(int anchor_token, int num_new_ctx, std::vector<int>& out_draft7, bool is_causal, int cap_row_offset) {
     @autoreleasepool {
         uint32_t L = 8u;
         uint32_t prop_len = 7u;
         float eps = Impl::EPS;
         uint32_t window = Impl::WINDOW;
         uint32_t causal_flag = is_causal ? 1u : 0u;
+        auto& bank = impl_->banks[impl_->active_bank];
 
         // Prepare [anchor, MASK, MASK, MASK, MASK, MASK, MASK, MASK]
         int* tp = (int*)impl_->tok_ids.contents;
@@ -354,7 +379,22 @@ double DFlash2Engine::draft_step(int anchor_token, int num_new_ctx, std::vector<
         uint32_t S = (uint32_t)num_new_ctx;
         uint32_t cur_off = (uint32_t)impl_->kv_offset;
         uint32_t new_off = cur_off + S;
-        impl_->kv_offset = (int)new_off;
+        size_t cap_byte_off = size_t(cap_row_offset + skip) * 10240u * sizeof(float);
+
+        auto commit_bank = [&]() {
+            impl_->kv_offset = (int)new_off;
+            if (S > 0u) {
+                if (bank.valid_hi == 0u || cur_off > bank.valid_hi) {
+                    bank.valid_lo = cur_off;
+                    bank.max_written = new_off;
+                } else {
+                    bank.max_written = std::max(bank.max_written, new_off);
+                    uint32_t min_valid = (bank.max_written > Impl::WINDOW) ? (bank.max_written - Impl::WINDOW) : 0u;
+                    bank.valid_lo = std::max(bank.valid_lo, min_valid);
+                }
+                bank.valid_hi = new_off;
+            }
+        };
 
         static int prof_calls = 0;
         static bool do_prof = (std::getenv("Q4_DF_PROF") != nullptr);
@@ -373,7 +413,7 @@ double DFlash2Engine::draft_step(int anchor_token, int num_new_ctx, std::vector<
                 [e setBuffer:impl_->embed_b offset:0 atIndex:2]; [e setBuffer:impl_->tok_ids offset:0 atIndex:3];
                 [e setBuffer:impl_->x_buf offset:0 atIndex:4]; [e setBytes:&L length:4 atIndex:5];
                 [e dispatchThreads:MTLSizeMake(2048, L, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                if (S > 0u) impl_->encode_bf16_gemm(e, impl_->fc_w, impl_->target_cap_buf, size_t(skip)*10240u*4u, impl_->ctx_raw, 2048u, 10240u, S, 4u);
+                if (S > 0u) impl_->encode_bf16_gemm(e, impl_->fc_w, impl_->target_cap_buf, cap_byte_off, impl_->ctx_raw, 2048u, 10240u, S, 4u);
             });
             if (S > 0u) t_misc += timed([&](id<MTLComputeCommandEncoder> e){
                 [e setComputePipelineState:impl_->p_rms];
@@ -382,7 +422,7 @@ double DFlash2Engine::draft_step(int anchor_token, int num_new_ctx, std::vector<
                 [e dispatchThreadgroups:MTLSizeMake(S, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             });
             for (int i = 0; i < 5; ++i) {
-                const auto& lw = impl_->layers[i]; auto& lc = impl_->caches[i];
+                const auto& lw = impl_->layers[i]; auto& lc = bank.caches[i];
                 t_kv += timed([&](id<MTLComputeCommandEncoder> e){
                     [e setComputePipelineState:impl_->p_rms];
                     [e setBuffer:impl_->x_buf offset:0 atIndex:0]; [e setBuffer:lw.input_ln offset:0 atIndex:1];
@@ -508,6 +548,7 @@ double DFlash2Engine::draft_step(int anchor_token, int num_new_ctx, std::vector<
             printf("\n=== DFLASH2 DRAFT_STEP PROFILE (S=%u, SUM=%.3f ms) ===\n", S, sum);
             printf("  fc (42MB)       : %.3f ms\n  ctx_kv (5x 2MB) : %.3f ms\n  conv_p (10x 2MB): %.3f ms\n  qkv (5x 10.5MB) : %.3f ms\n  gqa+rope (5x)   : %.3f ms\n  o_proj (5x 8MB) : %.3f ms\n  mlp_gu (5x 50MB): %.3f ms\n  mlp_dn (5x 25MB): %.3f ms\n  lm_top16_s1(540): %.3f ms\n  lm_s2+sel       : %.3f ms\n  misc (rms+gdc)  : %.3f ms\n\n",
                    t_fc, t_kv, t_convp, t_qkv, t_gqa, t_o, t_gu, t_down, t_lm1, t_lm2_sel, t_misc);
+            commit_bank();
             out_draft7.resize(7);
             const int* dp = (const int*)impl_->out_draft.contents;
             for (int i = 0; i < 7; ++i) out_draft7[i] = dp[i];
@@ -517,7 +558,7 @@ double DFlash2Engine::draft_step(int anchor_token, int num_new_ctx, std::vector<
         id<MTLCommandBuffer> cb = [impl_->queue commandBufferWithUnretainedReferences];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
 
-        // 1. CONCURRENT: Embed [anchor, MASK x 7] AND fc(target_cap[skip .. skip+S-1]) -> ctx_raw!
+        // 1. CONCURRENT: Embed [anchor, MASK x 7] AND fc(target_cap[cap_row_offset+skip ..]) -> ctx_raw!
         [enc setComputePipelineState:impl_->p_embed];
         [enc setBuffer:impl_->embed_w offset:0 atIndex:0]; [enc setBuffer:impl_->embed_s offset:0 atIndex:1];
         [enc setBuffer:impl_->embed_b offset:0 atIndex:2]; [enc setBuffer:impl_->tok_ids offset:0 atIndex:3];
@@ -526,7 +567,7 @@ double DFlash2Engine::draft_step(int anchor_token, int num_new_ctx, std::vector<
 
         if (S > 0u) {
             impl_->encode_bf16_gemm(enc, impl_->fc_w, impl_->target_cap_buf,
-                                    size_t(skip) * 10240u * sizeof(float), impl_->ctx_raw, 2048u, 10240u, S, 4u);
+                                    cap_byte_off, impl_->ctx_raw, 2048u, 10240u, S, 4u);
         }
         impl_->bar(enc);
 
@@ -541,7 +582,7 @@ double DFlash2Engine::draft_step(int anchor_token, int num_new_ctx, std::vector<
         // 2. Five DFlash2DecoderLayers
         for (int i = 0; i < 5; ++i) {
             const auto& lw = impl_->layers[i];
-            auto& lc = impl_->caches[i];
+            auto& lc = bank.caches[i];
 
             // 2a. input_layernorm(x) AND ctx KV projection (CONCURRENT!)
             [enc setComputePipelineState:impl_->p_rms];
@@ -686,6 +727,7 @@ double DFlash2Engine::draft_step(int anchor_token, int num_new_ctx, std::vector<
         [cb commit];
         [cb waitUntilCompleted];
         if (cb.error) throw std::runtime_error("Metal draft failed");
+        commit_bank();
 
         out_draft7.resize(7);
         const int* dp = (const int*)impl_->out_draft.contents;
@@ -699,35 +741,47 @@ namespace {
 static void build_probs(const float* logits, int vocab, const SamplingParams& sp,
                         std::vector<std::pair<int, float>>& out_probs) {
     out_probs.clear();
-    float max_l = logits[0];
-    for (int i = 1; i < vocab; ++i) {
-        if (logits[i] > max_l) max_l = logits[i];
+    float max_l = -std::numeric_limits<float>::infinity();
+    for (int i = 0; i < vocab; ++i) {
+        if (std::isfinite(logits[i]) && logits[i] > max_l) max_l = logits[i];
+    }
+    if (!std::isfinite(max_l)) {
+        out_probs.assign(1, {0, 1.0f});
+        return;
     }
     float temp = std::max(sp.temperature, 1e-5f);
     float inv_t = 1.0f / temp;
     float cutoff = max_l - 14.0f * temp; // exp(-14) < 1e-6
     for (int i = 0; i < vocab; ++i) {
-        if (logits[i] >= cutoff) {
+        if (std::isfinite(logits[i]) && logits[i] >= cutoff) {
             out_probs.emplace_back(i, logits[i]);
         }
     }
-    std::sort(out_probs.begin(), out_probs.end(),
-              [](const auto& a, const auto& b) { return a.second > b.second; });
-    if (sp.top_k > 0 && (int)out_probs.size() > sp.top_k) {
-        out_probs.resize(sp.top_k);
+    const bool need_top_k = (sp.top_k > 0 && (int)out_probs.size() > sp.top_k);
+    const bool need_top_p = (sp.top_p > 0.0f && sp.top_p < 1.0f && out_probs.size() > 1);
+    if (need_top_k || need_top_p) {
+        if (need_top_k && !need_top_p) {
+            std::nth_element(out_probs.begin(), out_probs.begin() + sp.top_k, out_probs.end(),
+                             [](const auto& a, const auto& b) { return a.second > b.second; });
+            out_probs.resize(sp.top_k);
+        } else {
+            std::sort(out_probs.begin(), out_probs.end(),
+                      [](const auto& a, const auto& b) { return a.second > b.second; });
+            if (need_top_k) out_probs.resize(sp.top_k);
+        }
     }
     double sum = 0.0;
     for (auto& kv : out_probs) {
         kv.second = std::exp((kv.second - max_l) * inv_t);
         sum += kv.second;
     }
-    if (sum <= 0.0) {
+    if (sum <= 0.0 || !std::isfinite(sum)) {
         out_probs.assign(1, {0, 1.0f});
         return;
     }
     float inv_sum = float(1.0 / sum);
     for (auto& kv : out_probs) kv.second *= inv_sum;
-    if (sp.top_p > 0.0f && sp.top_p < 1.0f && out_probs.size() > 1) {
+    if (need_top_p) {
         float cum = 0.0f;
         size_t keep = 0;
         for (size_t i = 0; i < out_probs.size(); ++i) {
@@ -797,13 +851,12 @@ SpeculativeStats DFlash2Engine::generate(Qwen4Engine& target,
     auto start = std::chrono::steady_clock::now();
     out_tokens.clear();
     SpeculativeStats st{};
-    impl_->init_rows(prompt_ids);
+    target.take_rollback_gpu_ms();
     if (!reuse) target.reset_cache();
-    reset_cache();
     auto is_stop = [&](int tok) { return stop_on_eos && (tok == target.config().eos_token_id || tok == 248046); };
 
     const bool do_sample = sampling.temperature > 0.0f;
-    std::mt19937_64 rng(sampling.seed ? sampling.seed
+    std::mt19937_64 rng(sampling.has_seed ? sampling.seed
         : (uint64_t)std::chrono::high_resolution_clock::now().time_since_epoch().count());
     std::uniform_real_distribution<float> u01(0.0f, 1.0f);
     std::vector<std::pair<int, float>> probs;
@@ -827,12 +880,51 @@ SpeculativeStats DFlash2Engine::generate(Qwen4Engine& target,
         return st;
     }
 
-    int ctx_len = target.dflash_cap_len();
-    // If prompt > max_batch_tokens, advance draft kv_offset for skipped prefix chunks!
-    int skipped_prefix = (int)prompt_ids.size() - ctx_len;
-    if (skipped_prefix > 0) impl_->kv_offset += skipped_prefix;
-
     auto wall0 = std::chrono::steady_clock::now();
+    impl_->init_rows(prompt_ids);
+
+    int ctx_len = 0;
+    int cap_row_offset = 0;
+    if (reuse) {
+        int slot = target.active_slot();
+        impl_->active_bank = (slot >= 0 && slot < 3) ? slot : 3;
+        auto& bank = impl_->banks[impl_->active_bank];
+        uint64_t uid = target.branch_uid();
+        int P = (int)prompt_ids.size();
+        int need_lo = std::max(0, P - 2047);
+        int sync_pos = std::min((int)bank.valid_hi, target.dflash_valid_pos());
+        int delta = P - sync_pos;
+        bool can_incremental = (slot >= 0 && slot < 3) &&
+                               bank.branch_uid == uid &&
+                               sync_pos > 0 &&
+                               (int)bank.valid_lo <= need_lo &&
+                               sync_pos >= need_lo &&
+                               delta >= 0 && delta <= 2047;
+        if (can_incremental) {
+            ctx_len = target.load_dflash_tail(delta, cap_row_offset);
+            if (ctx_len == delta) {
+                bank.valid_hi = (uint32_t)sync_pos;
+                impl_->kv_offset = sync_pos;
+            } else {
+                reset_cache();
+                bank.branch_uid = uid;
+                ctx_len = target.load_dflash_tail(2047, cap_row_offset);
+                impl_->kv_offset = P - ctx_len;
+            }
+        } else {
+            reset_cache();
+            bank.branch_uid = uid;
+            ctx_len = target.load_dflash_tail(2047, cap_row_offset);
+            impl_->kv_offset = P - ctx_len;
+        }
+    } else {
+        impl_->active_bank = 3;
+        reset_cache();
+        ctx_len = target.dflash_cap_len();
+        int skipped_prefix = (int)prompt_ids.size() - ctx_len;
+        if (skipped_prefix > 0) impl_->kv_offset += skipped_prefix;
+    }
+
     std::vector<int> draft7, cand8(8), pred8;
 
     const char* budget = std::getenv("Q4_BUDGET");
@@ -862,7 +954,9 @@ SpeculativeStats DFlash2Engine::generate(Qwen4Engine& target,
 
         auto t0 = std::chrono::steady_clock::now();
         impl_->observe_bonus(bonus);
-        st.total_draft_gpu_ms += draft_step(bonus, ctx_len, draft7, is_causal);
+        st.total_draft_gpu_ms += draft_step(bonus, ctx_len, draft7, is_causal, cap_row_offset);
+        cap_row_offset = 0;
+        if (reuse) target.set_dflash_valid_pos((int)impl_->banks[impl_->active_bank].valid_hi);
 
         auto t1 = std::chrono::steady_clock::now();
         // The target still scores the full vocabulary. Stop extending a
@@ -945,6 +1039,8 @@ SpeculativeStats DFlash2Engine::generate(Qwen4Engine& target,
     }
 
     if (reuse) target.checkpoint();
+    else target.wait_pending_rollback();
+    st.total_rollback_gpu_ms += target.take_rollback_gpu_ms();
     st.total_wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wall0).count();
     st.total_generated = (int)out_tokens.size() - 1; // decode tokens (excluding prefill bonus)
     st.avg_accept_len = (st.total_steps > 0) ? (double(st.total_generated) / double(st.total_steps)) : 0.0;

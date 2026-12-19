@@ -2,6 +2,7 @@
 #include <CommonCrypto/CommonDigest.h>
 #include <condition_variable>
 #include <mutex>
+#include <shared_mutex>
 #include <unordered_set>
 #include <sys/stat.h>
 #include <sys/file.h>
@@ -86,6 +87,7 @@ struct PageStore {
         record();
     }
     std::mutex mu;
+    mutable std::shared_mutex fs_mu;
     std::condition_variable cv;
     std::deque<std::function<void()>> jobs;
     std::thread io;
@@ -154,12 +156,16 @@ struct PageStore {
             offset+=n;
         }
         account(offset);
-        if (close(fd) || offset!=bytes.size() || rename(tmp.c_str(),file.c_str())) {
+        if (close(fd) || offset!=bytes.size()) {
+            unlink(tmp.c_str()); ++faults; return false;
+        }
+        std::unique_lock<std::shared_mutex> flk(fs_mu);
+        if (rename(tmp.c_str(),file.c_str())) {
             unlink(tmp.c_str()); ++faults; return false;
         }
         return true;
     }
-    bool read_checked(const fs::path& file, size_t n, Bytes& b,const Digest* expected=nullptr) {
+    bool read_checked_unlocked(const fs::path& file, size_t n, Bytes& b,const Digest* expected=nullptr) {
         std::error_code ec;
         if (fs::is_symlink(file,ec) || fs::file_size(file,ec)!=n || ec) return false;
         b.resize(n);
@@ -170,6 +176,10 @@ struct PageStore {
         auto got=hash(b.data(),n-32);
         return !memcmp(got.data(),b.data()+n-32,32);
     }
+    bool read_checked(const fs::path& file, size_t n, Bytes& b,const Digest* expected=nullptr) {
+        std::shared_lock<std::shared_mutex> flk(fs_mu);
+        return read_checked_unlocked(file, n, b, expected);
+    }
     bool room(size_t bytes) {
         std::error_code ec;
         auto space=fs::space(dir,ec);
@@ -178,6 +188,7 @@ struct PageStore {
     fs::path page(const Digest& d) const { return dir/(hex(d)+".kv"); }
     fs::path state(const Digest& d) const { return dir/(hex(d)+".state"); }
     bool exists(const Digest& d) {
+        std::shared_lock<std::shared_mutex> flk(fs_mu);
         std::error_code ec;
         return fs::is_regular_file(page(d),ec);
     }
@@ -245,16 +256,16 @@ struct PageStore {
             if (!put(dest,m)) { collect(); return; }
             ++commits;
             record(true);
-            ticket->store(pos);
             collect();
+            ticket->store(pos, std::memory_order_release);
         });
         return ticket;
     }
     struct Manifest { Header h; std::vector<Digest> pages; };
-    bool manifest(const fs::path& file, int pos, Manifest& out,const int* ids=nullptr) {
+    bool manifest_unlocked(const fs::path& file, int pos, Manifest& out,const int* ids=nullptr) {
         if (pos<256 || pos>524288) return false;
         Bytes b;
-        if (!read_checked(file,index_size(pos),b)) return false;
+        if (!read_checked_unlocked(file,index_size(pos),b)) return false;
         auto& h=out.h;
         memcpy(&h,b.data(),sizeof(h));
         if (h.magic!=magic || h.pos!=uint32_t(pos) || h.count!=(h.pos+group-1)/group ||
@@ -264,7 +275,11 @@ struct PageStore {
         memcpy(out.pages.data(),b.data()+sizeof(h)+pos*4,h.count*32);
         return true;
     }
-    std::vector<int> candidates(int low,int high) {
+    bool manifest(const fs::path& file, int pos, Manifest& out,const int* ids=nullptr) {
+        std::shared_lock<std::shared_mutex> flk(fs_mu);
+        return manifest_unlocked(file, pos, out, ids);
+    }
+    std::vector<int> candidates_unlocked(int low,int high) {
         std::vector<int> positions;
         std::error_code ec;
         for (auto& e:fs::directory_iterator(dir,ec)) {
@@ -276,9 +291,14 @@ struct PageStore {
         positions.erase(std::unique(positions.begin(),positions.end()),positions.end());
         return positions;
     }
+    std::vector<int> candidates(int low,int high) {
+        std::shared_lock<std::shared_mutex> flk(fs_mu);
+        return candidates_unlocked(low, high);
+    }
     // Run only on the writer. Reference-count by walking committed manifests
     // newest first. Unpublished/torn checkpoints are never needed on restart.
     void collect() {
+        std::unique_lock<std::shared_mutex> flk(fs_mu);
         std::error_code ec;
         std::vector<std::pair<fs::file_time_type,fs::path>> manifests;
         for (auto& e:fs::directory_iterator(dir,ec)) {
@@ -292,7 +312,7 @@ struct PageStore {
             const auto& file=item.second;
             Manifest m;
             int pos=atoi(file.filename().c_str());
-            if (!manifest(file,pos,m)) {fs::remove(file,ec);continue;}
+            if (!manifest_unlocked(file,pos,m)) {fs::remove(file,ec);continue;}
             std::vector<fs::path> files{state(m.h.state)};
             for (auto& d:m.pages) files.push_back(page(d));
             uint64_t extra=index_size(pos);

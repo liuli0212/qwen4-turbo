@@ -68,6 +68,7 @@ struct SamplingParams {
     float top_p = 1.0f;
     int top_k = 0;
     uint64_t seed = 0;
+    bool has_seed = false;
 };
 
 struct StepResult {
@@ -136,6 +137,13 @@ public:
     void* lm_head_b_buf() const;
     void* dflash_cap_buf() const;
     int   dflash_cap_len() const;
+    int   active_slot() const;
+    uint64_t branch_uid() const;
+    int   dflash_valid_pos() const;
+    void  set_dflash_valid_pos(int pos);
+    int   load_dflash_tail(int max_rows, int& out_row_offset);
+    void  wait_pending_rollback();
+    double take_rollback_gpu_ms();
 
     int current_pos() const;
     const Qwen4Config& config() const { return cfg_; }

@@ -77,21 +77,25 @@
     }
     bool load_ssd_checkpoint(const std::vector<int>& tokens,int min_pos) {
         if (!cacheable(int(tokens.size())) || min_pos>=int(tokens.size())) return false;
-        for (int n:store.candidates(min_pos,int(tokens.size()))) {
+        // Drain any cross-branch background writes/collections first, then hold
+        // a shared filesystem lock so collect() cannot unlink files mid-restore.
+        store.flush();
+        std::shared_lock<std::shared_mutex> flk(store.fs_mu);
+        for (int n:store.candidates_unlocked(min_pos,int(tokens.size()))) {
             auto file=store.index(tokens.data(),n);
             PageStore::Manifest m;
-            if (!store.manifest(file,n,m,tokens.data())) continue;
+            if (!store.manifest_unlocked(file,n,m,tokens.data())) continue;
             Snapshot s{};
             s.pos=n; s.next=m.h.next;
             s.hist[0]=tokens[n-2]; s.hist[1]=tokens[n-1];
             size_t tail=std::min(2047,n)*row;
             PageStore::Bytes buf;
             auto state=store.state(m.h.state);
-            if (!store.read_checked(state,sizeof(s.hidden)+(state_floats+tail)*4,buf,&m.h.state)) {
+            if (!store.read_checked_unlocked(state,sizeof(s.hidden)+(state_floats+tail)*4,buf,&m.h.state)) {
                 ++store.faults; continue;
             }
             memcpy(s.hidden,buf.data(),sizeof(s.hidden));
-            s.states.resize(state_floats); s.tail.resize(tail);
+            s.states.resize_uninit(state_floats); s.tail.resize_uninit(tail);
             memcpy(s.states.data(),buf.data()+sizeof(s.hidden),state_floats*4);
             memcpy(s.tail.data(),buf.data()+sizeof(s.hidden)+state_floats*4,tail*4);
             PageStore::Bytes().swap(buf);
@@ -101,7 +105,7 @@
                 size_t first=g*(PageStore::group/256);
                 size_t count=std::min(size_t(PageStore::group/256),size_t((n+255)/256)-first);
                 auto& d=m.pages[g];
-                if (!store.read_checked(store.page(d),bytes_per_page*count,buf,&d)) {
+                if (!store.read_checked_unlocked(store.page(d),bytes_per_page*count,buf,&d)) {
                     // Live buffers may already contain a partially restored prefix.
                     ++store.faults; points.clear(); pending.clear(); prefix.clear();
                     disk_groups.clear(); saved_pos=cur_pos=0;
@@ -121,6 +125,7 @@
             points.clear(); pending.clear();
             prefix.assign(tokens.begin(),tokens.begin()+n);
             transfer(s,false); approximate=false; cur_pos=saved_pos=n; next_id=s.next;
+            branch_uid=++next_branch_uid; dflash_valid_pos=0; dflash_cap_end_pos=-1;
             disk_groups=std::move(m.pages);
             if (n%PageStore::group) disk_groups.pop_back();
             points.push_back(std::move(s));

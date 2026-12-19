@@ -33,8 +33,8 @@ public:
     void reset_cache();
 
     // Runs 1 DFlash2 draft step using the `num_new_ctx` newly captured hidden states in target.dflash_cap_buf()
-    // and `anchor_token`, producing 7 draft tokens in `out_draft7`. Returns GPU time in ms.
-    double draft_step(int anchor_token, int num_new_ctx, std::vector<int>& out_draft7, bool is_causal = false);
+    // starting at row `cap_row_offset` and `anchor_token`, producing 7 draft tokens in `out_draft7`. Returns GPU time in ms.
+    double draft_step(int anchor_token, int num_new_ctx, std::vector<int>& out_draft7, bool is_causal = false, int cap_row_offset = 0);
 
     // Each proposal must match the batched target. FP rounding can differ from T=1.
     SpeculativeStats generate_greedy(Qwen4Engine& target,

@@ -45,10 +45,11 @@ void SafetensorsLoader::map_file(const std::string& path, const std::string& req
     if (sz < 8) throw std::runtime_error("Safetensors file too small: " + path);
     uint64_t hlen = 0;
     std::memcpy(&hlen, base, 8);
-    if (8 + hlen > sz) throw std::runtime_error("Bad header length in " + path);
+    if (hlen > sz - 8 || hlen > (64ULL << 20)) throw std::runtime_error("Bad header length in " + path);
 
     JsonValue header = JsonParser::parse(reinterpret_cast<const char*>(base + 8), (size_t)hlen);
     size_t data_base = 8 + (size_t)hlen;
+    size_t data_len = sz - data_base;
 
     for (const auto& [k, v] : header.as_obj()) {
         if (k == "__metadata__") continue;
@@ -58,8 +59,13 @@ void SafetensorsLoader::map_file(const std::string& path, const std::string& req
         info.dtype = v.at("dtype").as_str();
         for (const auto& s : v.at("shape").as_arr()) info.shape.push_back(s.as_i64());
         const auto& offs = v.at("data_offsets").as_arr();
-        size_t o0 = (size_t)offs[0].as_i64();
-        size_t o1 = (size_t)offs[1].as_i64();
+        if (offs.size() != 2) throw std::runtime_error("Bad data_offsets in " + path);
+        int64_t s0 = offs[0].as_i64();
+        int64_t s1 = offs[1].as_i64();
+        if (s0 < 0 || s1 < s0 || (uint64_t)s1 > data_len)
+            throw std::runtime_error("Tensor data_offsets out of bounds in " + path + ": " + k);
+        size_t o0 = (size_t)s0;
+        size_t o1 = (size_t)s1;
         info.file_idx = fidx;
         info.file_offset = data_base + o0;
         info.data = base + data_base + o0;
@@ -90,6 +96,8 @@ void SafetensorsLoader::load_dir(const std::string& dir, const std::string& requ
         shards.insert(v.as_str());
     }
     for (const auto& s : shards) {
+        if (s.empty() || s.find('/') != std::string::npos || s.find('\\') != std::string::npos || s == "." || s == "..")
+            throw std::runtime_error("Invalid safetensors shard name: " + s);
         map_file(dir + "/" + s, required_prefix);
     }
 }

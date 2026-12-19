@@ -523,65 +523,104 @@ int main(int argc, char** argv) try {
             while (std::getline(std::cin, line)) @autoreleasepool {
                 g_cancel.store(false, std::memory_order_relaxed);
                 sp = SamplingParams{};
-                std::istringstream input(line);
-                if (mode == "agent") {
-                    std::string first;
-                    if (!(input >> first)) continue;
-                    if (first=="PACK" || first=="TRIM" || first=="FLUSH" ||
-                        first=="IDLESAVE" || first=="SAVE" || first=="DROP") {
-                        // DROP is for urgent pressure. FLUSH only drains the queue.
-                        const int spacing=(first=="FLUSH" || first=="DROP") ? 0 : first=="SAVE" ? 1 : -1;
-                        bool ok=eng.maintenance(first=="TRIM" || first=="DROP", spacing);
-                        if (first=="PACK" && ok) eng.pack_idle();
-                        printf("IDLE %.2f %d\n",phys_footprint_gb(),int(ok));
-                        fflush(stdout);
-                        continue;
+                bool stream_fatal = false;
+                auto send_err = [&](const char* msg) {
+                    std::string s = msg ? msg : "Request failed";
+                    for (char& c : s) if (c == '\n' || c == '\r') c = ' ';
+                    printf("ERR %s\n", s.c_str());
+                    fflush(stdout);
+                };
+                try {
+                    std::istringstream input(line);
+                    if (mode == "agent") {
+                        std::string first;
+                        if (!(input >> first)) continue;
+                        if (first=="PACK" || first=="TRIM" || first=="FLUSH" ||
+                            first=="IDLESAVE" || first=="SAVE" || first=="DROP") {
+                            // DROP is for urgent pressure. FLUSH only drains the queue.
+                            const int spacing=(first=="FLUSH" || first=="DROP") ? 0 : first=="SAVE" ? 1 : -1;
+                            bool ok=eng.maintenance(first=="TRIM" || first=="DROP", spacing);
+                            if (first=="PACK" && ok) eng.pack_idle();
+                            printf("IDLE %.2f %d\n",phys_footprint_gb(),int(ok));
+                            fflush(stdout);
+                            continue;
+                        }
+                        int boundary=0;
+                        if (first=="ANCHOR" && (!(input>>boundary>>first) || boundary<=0 || boundary>=max_seq))
+                            throw std::invalid_argument("Invalid prompt boundary");
+                        eng.set_prompt_boundary(boundary);
+                        if (first=="R") {
+                            int slot;
+                            if (!(input>>slot>>first) || first!="S" || slot<0 || slot>2)
+                                throw std::invalid_argument("Invalid slot request");
+                            eng.reserve_slot(slot);
+                        }
+                        if (first == "S") {
+                            std::string seed_tok;
+                            if (!(input >> max_tokens >> stop_on_eos >> sp.temperature >> sp.top_p >> sp.top_k >> seed_tok))
+                                throw std::invalid_argument("Expected sampling params");
+                            if (seed_tok == "-1" || seed_tok == "none") {
+                                sp.has_seed = false;
+                                sp.seed = 0;
+                            } else {
+                                if (seed_tok.empty() || seed_tok[0] == '-')
+                                    throw std::invalid_argument("Invalid seed");
+                                size_t pos = 0;
+                                sp.seed = std::stoull(seed_tok, &pos, 10);
+                                if (pos != seed_tok.size())
+                                    throw std::invalid_argument("Invalid seed");
+                                sp.has_seed = true;
+                            }
+                        } else {
+                            max_tokens = std::stoi(first);
+                            if (!(input >> stop_on_eos))
+                                throw std::invalid_argument("Expected limit and EOS flag");
+                        }
                     }
-                    int boundary=0;
-                    if (first=="ANCHOR" && (!(input>>boundary>>first) || boundary<=0 || boundary>=max_seq))
-                        throw std::invalid_argument("Invalid prompt boundary");
-                    eng.set_prompt_boundary(boundary);
-                    if (first=="R") {
-                        int slot;
-                        if (!(input>>slot>>first) || first!="S" || slot<0 || slot>2)
-                            throw std::invalid_argument("Invalid slot request");
-                        eng.reserve_slot(slot);
-                    }
-                    if (first == "S") {
-                        if (!(input >> max_tokens >> stop_on_eos >> sp.temperature >> sp.top_p >> sp.top_k >> sp.seed))
-                            throw std::invalid_argument("Expected sampling params");
+                    std::vector<int> ids;
+                    // The local server sends an int32 frame after a short ASCII
+                    // header. Preserve the line-oriented mode for diagnostics.
+                    std::vector<VisionImageInput> images;
+                    if (mode == "agent" && (input >> std::ws).peek() == '@') {
+                        static_assert(sizeof(int) == 4);
+                        input.get();
+                        int count;
+                        if (!(input >> count) || count < 1 || count > max_seq || !input.eof()) {
+                            stream_fatal = true;
+                            throw std::invalid_argument("Bad binary frame length");
+                        }
+                        ids.resize(count);
+                        if (!std::cin.read(reinterpret_cast<char*>(ids.data()), ids.size()*sizeof(int))) {
+                            stream_fatal = true;
+                            throw std::invalid_argument("Truncated binary frame");
+                        }
+                        try {
+                            images = load_vision_bundle(std::cin);
+                        } catch (...) {
+                            stream_fatal = true;
+                            throw;
+                        }
                     } else {
-                        max_tokens = std::stoi(first);
-                        if (!(input >> stop_on_eos))
-                            throw std::invalid_argument("Expected limit and EOS flag");
+                        int token;
+                        while (input >> token) ids.push_back(token);
+                        if (!input.eof()) throw std::invalid_argument("Malformed token list");
                     }
+                    id busy = [[NSProcessInfo processInfo]
+                        beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical
+                        reason:@"Local Metal inference"];
+                    try {
+                        if (mode == "agent") eng.set_images(ids,images,model_dir,root+"/shaders/vision.metal");
+                        generate(ids);
+                    } catch (...) {
+                        [[NSProcessInfo processInfo] endActivity:busy];
+                        throw;
+                    }
+                    [[NSProcessInfo processInfo] endActivity:busy];
+                    if (mode == "stream") puts("DONE");
+                } catch (const std::exception& e) {
+                    if (mode != "agent" || stream_fatal) throw;
+                    send_err(e.what());
                 }
-                std::vector<int> ids;
-                // The local server sends an int32 frame after a short ASCII
-                // header. Preserve the line-oriented mode for diagnostics.
-                std::vector<VisionImageInput> images;
-                if (mode == "agent" && (input >> std::ws).peek() == '@') {
-                    static_assert(sizeof(int) == 4);
-                    input.get();
-                    int count;
-                    if (!(input >> count) || count < 1 || count > max_seq || !input.eof())
-                        throw std::invalid_argument("Bad binary frame length");
-                    ids.resize(count);
-                    if (!std::cin.read(reinterpret_cast<char*>(ids.data()), ids.size()*sizeof(int)))
-                        throw std::invalid_argument("Truncated binary frame");
-                    images = load_vision_bundle(std::cin);
-                } else {
-                    int token;
-                    while (input >> token) ids.push_back(token);
-                    if (!input.eof()) throw std::invalid_argument("Malformed token list");
-                }
-                id busy = [[NSProcessInfo processInfo]
-                    beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical
-                    reason:@"Local Metal inference"];
-                if (mode == "agent") eng.set_images(ids,images,model_dir,root+"/shaders/vision.metal");
-                generate(ids);
-                [[NSProcessInfo processInfo] endActivity:busy];
-                if (mode == "stream") puts("DONE");
             }
         } else {
             generate(tokens_file.empty() ? prompt_ids : load_token_ids(tokens_file));

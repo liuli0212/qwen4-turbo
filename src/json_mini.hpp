@@ -44,8 +44,10 @@ struct JsonValue {
 };
 
 class JsonParser {
+    static constexpr int MAX_DEPTH = 512;
     const char* p_;
     const char* end_;
+    int depth_ = 0;
     JsonParser(const char* p, const char* end) : p_(p), end_(end) {}
 
     void skip_ws() {
@@ -78,6 +80,7 @@ class JsonParser {
                             if (c >= '0' && c <= '9') cp |= (c - '0');
                             else if (c >= 'a' && c <= 'f') cp |= (c - 'a' + 10);
                             else if (c >= 'A' && c <= 'F') cp |= (c - 'A' + 10);
+                            else throw std::runtime_error("Invalid hex digit in \\u escape");
                         }
                         if (cp < 0x80) out.push_back((char)cp);
                         else if (cp < 0x800) {
@@ -108,18 +111,24 @@ class JsonParser {
     JsonValue parse_number() {
         const char* start = p_;
         if (*p_ == '-') ++p_;
+        const char* int_start = p_;
         while (p_ < end_ && std::isdigit((unsigned char)*p_)) ++p_;
+        if (p_ == int_start) throw std::runtime_error("Invalid JSON number");
         bool is_float = false;
         if (p_ < end_ && *p_ == '.') {
             is_float = true;
             ++p_;
+            const char* frac_start = p_;
             while (p_ < end_ && std::isdigit((unsigned char)*p_)) ++p_;
+            if (p_ == frac_start) throw std::runtime_error("Invalid JSON fraction");
         }
         if (p_ < end_ && (*p_ == 'e' || *p_ == 'E')) {
             is_float = true;
             ++p_;
             if (p_ < end_ && (*p_ == '+' || *p_ == '-')) ++p_;
+            const char* exp_start = p_;
             while (p_ < end_ && std::isdigit((unsigned char)*p_)) ++p_;
+            if (p_ == exp_start) throw std::runtime_error("Invalid JSON exponent");
         }
         std::string s(start, p_ - start);
         JsonValue val;
@@ -136,10 +145,11 @@ class JsonParser {
             JsonValue j; j.v = parse_string(); return j;
         }
         if (c == '{') {
+            if (++depth_ > MAX_DEPTH) throw std::runtime_error("JSON nesting depth exceeded");
             ++p_;
             JsonValue::Object obj;
             skip_ws();
-            if (p_ < end_ && *p_ == '}') { ++p_; JsonValue j; j.v = std::move(obj); return j; }
+            if (p_ < end_ && *p_ == '}') { ++p_; --depth_; JsonValue j; j.v = std::move(obj); return j; }
             while (true) {
                 skip_ws();
                 std::string k = parse_string();
@@ -152,13 +162,15 @@ class JsonParser {
                 if (p_ < end_ && *p_ == '}') { ++p_; break; }
                 throw std::runtime_error("Expected ',' or '}'");
             }
+            --depth_;
             JsonValue j; j.v = std::move(obj); return j;
         }
         if (c == '[') {
+            if (++depth_ > MAX_DEPTH) throw std::runtime_error("JSON nesting depth exceeded");
             ++p_;
             JsonValue::Array arr;
             skip_ws();
-            if (p_ < end_ && *p_ == ']') { ++p_; JsonValue j; j.v = std::move(arr); return j; }
+            if (p_ < end_ && *p_ == ']') { ++p_; --depth_; JsonValue j; j.v = std::move(arr); return j; }
             while (true) {
                 arr.push_back(parse_val());
                 skip_ws();
@@ -166,6 +178,7 @@ class JsonParser {
                 if (p_ < end_ && *p_ == ']') { ++p_; break; }
                 throw std::runtime_error("Expected ',' or ']'");
             }
+            --depth_;
             JsonValue j; j.v = std::move(arr); return j;
         }
         if (c == 't' && end_ - p_ >= 4 && std::string_view(p_, 4) == "true") {

@@ -30,6 +30,62 @@ static inline float bf16_to_f32(uint16_t b) {
     return f;
 }
 
+struct RawFloatBuf {
+    float* ptr = nullptr;
+    size_t len = 0;
+    size_t cap = 0;
+    RawFloatBuf() = default;
+    ~RawFloatBuf() { std::free(ptr); }
+    RawFloatBuf(const RawFloatBuf&) = delete;
+    RawFloatBuf& operator=(const RawFloatBuf&) = delete;
+    RawFloatBuf(RawFloatBuf&& o) noexcept : ptr(o.ptr), len(o.len), cap(o.cap) {
+        o.ptr = nullptr; o.len = 0; o.cap = 0;
+    }
+    RawFloatBuf& operator=(RawFloatBuf&& o) noexcept {
+        if (this != &o) {
+            std::free(ptr);
+            ptr = o.ptr; len = o.len; cap = o.cap;
+            o.ptr = nullptr; o.len = 0; o.cap = 0;
+        }
+        return *this;
+    }
+    void reserve_uninit(size_t n) {
+        if (n > cap) {
+            float* p = static_cast<float*>(std::malloc(n * sizeof(float)));
+            if (!p) throw std::bad_alloc();
+            std::free(ptr);
+            ptr = p;
+            cap = n;
+        }
+    }
+    void resize_uninit(size_t n) {
+        reserve_uninit(n);
+        len = n;
+    }
+    void clear() noexcept { len = 0; }
+    float* data() noexcept { return ptr; }
+    const float* data() const noexcept { return ptr; }
+    size_t size() const noexcept { return len; }
+    size_t capacity() const noexcept { return cap; }
+    bool empty() const noexcept { return len == 0; }
+};
+
+static inline void parallel_memcpy_floats(float* dst, const float* src, size_t n_floats) {
+    if (n_floats == 0) return;
+    if (n_floats < 262144u) {
+        std::memcpy(dst, src, n_floats * sizeof(float));
+        return;
+    }
+    constexpr size_t parts = 8u;
+    size_t chunk = (n_floats + parts - 1u) / parts;
+    dispatch_apply(parts, DISPATCH_APPLY_AUTO, ^(size_t p) {
+        size_t start = p * chunk;
+        if (start >= n_floats) return;
+        size_t len = std::min(chunk, n_floats - start);
+        std::memcpy(dst + start, src + start, len * sizeof(float));
+    });
+}
+
 struct QLinearBuf {
     id<MTLBuffer> w = nil;
     id<MTLBuffer> s = nil;
@@ -88,9 +144,15 @@ struct LayerCache {
 struct Qwen4Engine::Impl {
     id<MTLDevice> dev = nil;
     id<MTLCommandQueue> queue = nil;
+    id<MTLCommandQueue> rb_queue = nil;
     id<MTLLibrary> lib = nil;
     id<MTLEvent> pipe_ev = nil;
+    id<MTLEvent> rb_ev = nil;
     uint64_t ev_val = 0;
+    uint64_t rb_ev_val = 0;
+    id<MTLCommandBuffer> pending_rb_cb = nil;
+    double accum_rb_gpu_ms = 0.0;
+    std::vector<int> lin_layers;
 
     id<MTLComputePipelineState> p_embed = nil;
     id<MTLComputePipelineState> p_rms_g2048 = nil;
@@ -116,12 +178,15 @@ struct Qwen4Engine::Impl {
     id<MTLComputePipelineState> p_lm_stage1 = nil;
     id<MTLComputePipelineState> p_lm_stage2 = nil;
     id<MTLComputePipelineState> p_hc_stream_mean = nil;
+    id<MTLComputePipelineState> p_copy_mixed_f16_dflash = nil;
     // Multi-token (T >= 2) hardware MMA + Grouped MoE pipelines
     id<MTLComputePipelineState> p_q8_g64_m8 = nil;
     id<MTLComputePipelineState> p_q8_g64_m64 = nil;
+    id<MTLComputePipelineState> p_q8_g64_m32n32_f16 = nil;
     id<MTLComputePipelineState> p_hc_up_mix_m8 = nil;
     id<MTLComputePipelineState> p_out_hc_m8 = nil;
     id<MTLComputePipelineState> p_out_hc_m64 = nil;
+    id<MTLComputePipelineState> p_out_hc_m32_f16 = nil;
     id<MTLComputePipelineState> p_moe_router_m8 = nil;
     id<MTLComputePipelineState> p_moe_topk_flat = nil;
     id<MTLComputePipelineState> p_sh_gu_m8 = nil;
@@ -140,6 +205,8 @@ struct Qwen4Engine::Impl {
     id<MTLComputePipelineState> p_moe_router_m64 = nil;
     id<MTLComputePipelineState> p_sh_gu_m64 = nil;
     id<MTLComputePipelineState> p_sh_down_m64 = nil;
+    id<MTLComputePipelineState> p_moe_gu_grp_m16 = nil;
+    id<MTLComputePipelineState> p_moe_down_grp_m16 = nil;
     id<MTLComputePipelineState> p_moe_gu_grp_m32 = nil;
     id<MTLComputePipelineState> p_moe_down_grp_m32 = nil;
     // Ultra-fast T=8 Verify pipelines
@@ -155,9 +222,19 @@ struct Qwen4Engine::Impl {
     id<MTLComputePipelineState> p_hcd_m32_n128 = nil;
     id<MTLComputePipelineState> p_rms_g2048_f16 = nil;
     id<MTLComputePipelineState> p_hcd_m64_n64_f16 = nil;
+    id<MTLComputePipelineState> p_hcd_m32_n32_f16_fused = nil;
     id<MTLComputePipelineState> p_hcu_m64_n64_f16 = nil;
+    id<MTLComputePipelineState> p_hcu_m32_n32_f16_presilu = nil;
     id<MTLComputePipelineState> p_sh_down_flat_m64 = nil;
     id<MTLComputePipelineState> p_hc_inj_flat = nil;
+    // Chunkwise Parallel WY Gated DeltaNet (FLA C=64) pipelines
+    id<MTLComputePipelineState> p_deltanet_conv_f16 = nil;
+    id<MTLComputePipelineState> p_deltanet_wy_prep = nil;
+    id<MTLComputePipelineState> p_deltanet_wy_sweep = nil;
+    id<MTLComputePipelineState> p_deltanet_wy_out = nil;
+    id<MTLComputePipelineState> p_deltanet_norm_h2f = nil;
+    id<MTLComputePipelineState> p_deltanet_norm_h2h = nil;
+    id<MTLComputePipelineState> p_deltanet_norm_f2h = nil;
 
     SafetensorsLoader st;
 
@@ -176,18 +253,50 @@ struct Qwen4Engine::Impl {
     // copy recurrent states and the last draft window, independent of length.
     static constexpr size_t row = 5 * 2048;
     struct Snapshot {
-        int pos, next;
-        int64_t hist[2];
-        std::vector<float> states, tail;
+        int pos = 0, next = 0;
+        int64_t hist[2] = {0, 0};
+        RawFloatBuf states, tail;
         // Last committed normalized hidden state: 8 KiB instead of a full
         // vocabulary distribution. Allows a fresh sample even on an exact hit.
         float hidden[2048];
     };
     std::deque<Snapshot> points;
+    std::vector<Snapshot> snap_pool;
     std::vector<int> prefix;
     std::vector<float> pending;
     int next_id = 0;
     uint32_t hidden_index = 0;
+    uint64_t next_branch_uid = 1;
+    uint64_t branch_uid = 1;
+    int dflash_valid_pos = 0;
+    int dflash_cap_end_pos = -1;
+
+    Snapshot acquire_snap() {
+        if (!snap_pool.empty()) {
+            Snapshot s = std::move(snap_pool.back());
+            snap_pool.pop_back();
+            return s;
+        }
+        return Snapshot{};
+    }
+    void release_snap(Snapshot&& s) {
+        if (snap_pool.size() < 4u && (s.states.capacity() > 0 || s.tail.capacity() > 0)) {
+            s.states.clear();
+            s.tail.clear();
+            snap_pool.push_back(std::move(s));
+        }
+    }
+    void wait_pending_rollback() {
+        if (pending_rb_cb) {
+            [pending_rb_cb waitUntilCompleted];
+            if (pending_rb_cb.error) {
+                pending_rb_cb = nil;
+                throw std::runtime_error("Metal rollback failed");
+            }
+            accum_rb_gpu_ms += (pending_rb_cb.GPUEndTime - pending_rb_cb.GPUStartTime) * 1e3;
+            pending_rb_cb = nil;
+        }
+    }
 
     id<MTLBuffer> page_table = nil;
     id<MTLBuffer> positions = nil;
@@ -276,6 +385,8 @@ struct Qwen4Engine::Impl {
     struct Branch {
         bool approximate=false;
         int saved_pos=0, prompt_anchor=-1;
+        uint64_t branch_uid=0;
+        int dflash_valid_pos=0;
         PageStore::Lease lease;
         PageStore::Ticket ticket;
         std::vector<PageStore::Digest> disk_groups;
@@ -304,6 +415,9 @@ struct Qwen4Engine::Impl {
         std::swap(approximate,slot.approximate);
         std::swap(saved_pos,slot.saved_pos);
         std::swap(prompt_anchor,slot.prompt_anchor);
+        std::swap(branch_uid,slot.branch_uid);
+        std::swap(dflash_valid_pos,slot.dflash_valid_pos);
+        dflash_cap_end_pos = -1;
         ticket.swap(slot.ticket);
         lease.swap(slot.lease);
         disk_groups.swap(slot.disk_groups);
@@ -393,28 +507,89 @@ struct Qwen4Engine::Impl {
             active = dst;
         }
         active_limit = limits[active];
-        activate();
     }
 
     void transfer(Snapshot& point, bool save) {
-        size_t off = 0;
-        auto move_state = [&](id<MTLBuffer> buffer) {
-            size_t n = buffer.length / sizeof(float);
-            if (save) point.states.resize(off + n);
-            float* s = point.states.data() + off;
-            if (save) std::memcpy(s, buffer.contents, buffer.length);
-            else std::memcpy(buffer.contents, s, buffer.length);
-            off += n;
-        };
-        move_state(ple_conv_state);
-        for (auto& lc : caches) {
-            if (lc.is_linear) {
-                move_state(lc.conv_state[lc.conv_ping]);
-                move_state(lc.ssm_state[lc.ssm_ping]);
-            } else if (!save) lc.built_blocks = point.pos / 4;
+        wait_pending_rollback();
+        constexpr size_t ple_floats  = 9u * 8192u;
+        constexpr size_t conv_floats = 3u * 8192u;
+        constexpr size_t ssm_floats  = 32u * 128u * 128u;
+        constexpr size_t lin_stride  = conv_floats + ssm_floats;
+        const size_t nlin = lin_layers.size();
+        const size_t total_floats = ple_floats + nlin * lin_stride;
+        if (save) point.states.resize_uninit(total_floats);
+        float* base = point.states.data();
+        if (save) std::memcpy(base, ple_conv_state.contents, ple_floats * sizeof(float));
+        else std::memcpy(ple_conv_state.contents, base, ple_floats * sizeof(float));
+
+        LayerCache* caches_ptr = caches.data();
+        const int* lin_ptr = lin_layers.data();
+        dispatch_apply(nlin, DISPATCH_APPLY_AUTO, ^(size_t k) {
+            LayerCache& lc = caches_ptr[lin_ptr[k]];
+            float* dst = base + ple_floats + k * lin_stride;
+            void* conv_p = lc.conv_state[lc.conv_ping].contents;
+            void* ssm_p  = lc.ssm_state[lc.ssm_ping].contents;
+            if (save) {
+                std::memcpy(dst, conv_p, conv_floats * sizeof(float));
+                std::memcpy(dst + conv_floats, ssm_p, ssm_floats * sizeof(float));
+            } else {
+                std::memcpy(conv_p, dst, conv_floats * sizeof(float));
+                std::memcpy(ssm_p, dst + conv_floats, ssm_floats * sizeof(float));
+            }
+        });
+        if (!save) {
+            for (auto& lc : caches) if (!lc.is_linear) lc.built_blocks = point.pos / 4;
         }
         if (save) std::copy_n(ple_tok_hist, 2, point.hist);
         else std::copy_n(point.hist, 2, ple_tok_hist);
+    }
+
+    void checkpoint_from(const float* recent_data, size_t recent_total_floats) {
+        wait_pending_rollback();
+        if (cur_pos != int(prefix.size())) throw std::logic_error("Prefix state mismatch");
+        const size_t wanted = std::min(2047, cur_pos) * row;
+        const size_t recent = std::min(wanted, recent_total_floats);
+        const size_t limit = active == 0 ? 12u : (active == 1 ? 6u : 3u);
+
+        // If at capacity and pool is empty, recycle the evictable slot in place
+        // before copying so we avoid fresh mmap + page faults.
+        Snapshot s;
+        if (snap_pool.empty() && points.size() >= limit) {
+            auto drop = points.begin();
+            while (drop != points.end() && (drop->pos == prompt_anchor || drop->pos == input_end)) ++drop;
+            if (drop != points.end() && (drop + 1) != points.end()) {
+                s = std::move(*drop);
+                points.erase(drop);
+                s.states.clear();
+                s.tail.clear();
+            } else {
+                s = acquire_snap();
+            }
+        } else {
+            s = acquire_snap();
+        }
+
+        s.pos = cur_pos;
+        s.next = next_id;
+        std::memcpy(s.hidden, static_cast<const float*>(mixed_buf.contents) + 2048u * hidden_index, sizeof(s.hidden));
+        s.tail.resize_uninit(wanted);
+        const size_t old_n = wanted - recent;
+        if (old_n > 0) {
+            const auto& old = points.back().tail;
+            parallel_memcpy_floats(s.tail.data(), old.data() + (old.size() - old_n), old_n);
+        }
+        if (recent > 0) {
+            parallel_memcpy_floats(s.tail.data() + old_n, recent_data + (recent_total_floats - recent), recent);
+        }
+        transfer(s, true);
+
+        points.push_back(std::move(s));
+        if (points.size() > limit) {
+            auto drop = points.begin();
+            while (drop->pos == prompt_anchor || drop->pos == input_end) ++drop;
+            release_snap(std::move(*drop));
+            points.erase(drop);
+        }
     }
 
     std::string cache_namespace;
@@ -620,7 +795,7 @@ struct Qwen4Engine::Impl {
     }
 
     inline void encode_q8_g64(id<MTLComputeCommandEncoder> enc, const QLinearBuf& ql,
-                              id<MTLBuffer> x, id<MTLBuffer> y, uint32_t T) {
+                              id<MTLBuffer> x, id<MTLBuffer> y, uint32_t T, bool x_is_f16 = false) {
         if (T == 1u) {
             [enc setComputePipelineState:p_q8_g64_gemv];
             [enc setBuffer:ql.w offset:0 atIndex:0]; [enc setBuffer:ql.s offset:0 atIndex:1]; [enc setBuffer:ql.b offset:0 atIndex:2];
@@ -634,11 +809,11 @@ struct Qwen4Engine::Impl {
             [enc setBytes:&ql.N length:4 atIndex:5]; [enc setBytes:&ql.K length:4 atIndex:6]; [enc setBytes:&T length:4 atIndex:7];
             [enc dispatchThreadgroups:MTLSizeMake((ql.N + 15u) / 16u, (T + 7u) / 8u, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
         } else {
-            [enc setComputePipelineState:p_q8_g64_m64];
+            [enc setComputePipelineState:x_is_f16 ? p_q8_g64_m32n32_f16 : p_q8_g64_m32n32];
             [enc setBuffer:ql.w offset:0 atIndex:0]; [enc setBuffer:ql.s offset:0 atIndex:1]; [enc setBuffer:ql.b offset:0 atIndex:2];
             [enc setBuffer:x offset:0 atIndex:3]; [enc setBuffer:y offset:0 atIndex:4];
             [enc setBytes:&ql.N length:4 atIndex:5]; [enc setBytes:&ql.K length:4 atIndex:6]; [enc setBytes:&T length:4 atIndex:7];
-            [enc dispatchThreadgroups:MTLSizeMake((ql.N + 63u) / 64u, (T + 63u) / 64u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake((ql.N + 31u) / 32u, (T + 31u) / 32u, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
         }
     }
 
@@ -673,16 +848,17 @@ struct Qwen4Engine::Impl {
             [enc setBytes:&ql.N length:4 atIndex:5]; [enc setBytes:&T length:4 atIndex:6];
             [enc dispatchThreadgroups:MTLSizeMake((ql.N + 7u) / 8u, 16, (T + 7u) / 8u) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
         } else {
-            [enc setComputePipelineState:p_hcd_m64_n64_f16];
+            [enc setComputePipelineState:p_hcd_m32_n32_f16_fused];
             [enc setBuffer:ql.w offset:0 atIndex:0]; [enc setBuffer:ql.s offset:0 atIndex:1]; [enc setBuffer:ql.b offset:0 atIndex:2];
             [enc setBuffer:x offset:0 atIndex:3]; [enc setBuffer:hc_down_part_buf offset:0 atIndex:4];
-            [enc setBytes:&ql.N length:4 atIndex:5]; [enc setBytes:&T length:4 atIndex:6];
-            [enc dispatchThreadgroups:MTLSizeMake((ql.N + 63u) / 64u, (T + 63u) / 64u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc setBuffer:inj_gate_buf offset:0 atIndex:5];
+            [enc setBytes:&ql.N length:4 atIndex:6]; [enc setBytes:&T length:4 atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake((ql.N + 31u) / 32u, (T + 31u) / 32u, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
         }
     }
 
     inline void encode_hc_up_mix(id<MTLComputeCommandEncoder> enc, const QLinearBuf& up,
-                                 uint32_t T, uint32_t has_inj, uint32_t for_moe = 0) {
+                                 uint32_t T, uint32_t has_inj, uint32_t out_f16 = 0) {
         if (T == 1u) {
             [enc setComputePipelineState:p_hc_up_mix];
             [enc setBuffer:up.w offset:0 atIndex:0]; [enc setBuffer:up.s offset:0 atIndex:1]; [enc setBuffer:up.b offset:0 atIndex:2];
@@ -702,14 +878,12 @@ struct Qwen4Engine::Impl {
             [enc setBuffer:mixed_buf offset:0 atIndex:5]; [enc setBytes:&T length:4 atIndex:6];
             [enc dispatchThreadgroups:MTLSizeMake(512, (T + 7u) / 8u, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
         } else {
-            uint32_t N_down = has_inj ? 260u : 256u;
-            [enc setComputePipelineState:p_hcu_m64_n64_f16];
+            [enc setComputePipelineState:p_hcu_m32_n32_f16_presilu];
             [enc setBuffer:up.w offset:0 atIndex:0]; [enc setBuffer:up.s offset:0 atIndex:1]; [enc setBuffer:up.b offset:0 atIndex:2];
             [enc setBuffer:hc_down_part_buf offset:0 atIndex:3]; [enc setBuffer:normed_buf offset:0 atIndex:4];
-            [enc setBuffer:mixed_buf offset:0 atIndex:5]; [enc setBuffer:inj_gate_buf offset:0 atIndex:6];
-            [enc setBytes:&T length:4 atIndex:7]; [enc setBytes:&N_down length:4 atIndex:8];
-            [enc setBytes:&for_moe length:4 atIndex:9];
-            [enc dispatchThreadgroups:MTLSizeMake(128, (T + 63u) / 64u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc setBuffer:mixed_buf offset:0 atIndex:5];
+            [enc setBytes:&T length:4 atIndex:6]; [enc setBytes:&out_f16 length:4 atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake(256, (T + 31u) / 32u, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
         }
     }
 
@@ -739,11 +913,11 @@ struct Qwen4Engine::Impl {
             [enc dispatchThreadgroups:MTLSizeMake(128, 4, (T + 7u) / 8u) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
             reduce_rows(enc,T,4);
         } else {
-            [enc setComputePipelineState:p_out_hc_m64];
+            [enc setComputePipelineState:p_out_hc_m32_f16];
             [enc setBuffer:proj.w offset:0 atIndex:0]; [enc setBuffer:proj.s offset:0 atIndex:1]; [enc setBuffer:proj.b offset:0 atIndex:2];
             [enc setBuffer:x offset:0 atIndex:3]; [enc setBuffer:inj_gate_buf offset:0 atIndex:4]; [enc setBuffer:H_buf offset:0 atIndex:5];
             [enc setBytes:&T length:4 atIndex:6];
-            [enc dispatchThreadgroups:MTLSizeMake(32, (T + 63u) / 64u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(64, (T + 31u) / 32u, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
         }
     }
 
@@ -776,13 +950,65 @@ struct Qwen4Engine::Impl {
         bar(enc);
     }
 
-    inline void encode_deltanet(id<MTLComputeCommandEncoder> enc, const LayerWeights& lw,
-                                LayerCache& lc, uint32_t T, float eps) {
-        encode_q8_g64(enc, lw.lin_qkvzab, mixed_buf, qkvzab_buf, T);
-        bar(enc);
+    void ensure_wy_buffers() {
+        if (wy_W_buf) return;
+        size_t max_chunks = (max_rows + 63u) / 64u;
+        wy_W_buf    = alloc_buf(max_chunks * 32u * 64u * 128u * sizeof(uint16_t));
+        wy_U_buf    = alloc_buf(max_chunks * 32u * 64u * 128u * sizeof(uint16_t));
+        wy_Gend_buf = alloc_buf(max_chunks * 32u * 64u * sizeof(float));
+        wy_P_buf    = alloc_buf(max_chunks * 32u * 128u * 128u * sizeof(uint16_t));
+    }
+
+    inline id<MTLBuffer> encode_deltanet_core(id<MTLComputeCommandEncoder> enc, const LayerWeights& lw,
+                                              LayerCache& lc, uint32_t T, float eps) {
         id<MTLBuffer> cin = lc.conv_state[lc.conv_ping];
         id<MTLBuffer> cout = lc.conv_state[lc.conv_ping ^ 1];
         lc.conv_ping ^= 1;
+        id<MTLBuffer> ssm_in = lc.ssm_state[lc.ssm_ping];
+
+        if (T >= 128u && !save_rollback_active) {
+            ensure_wy_buffers();
+            uint32_t num_chunks = (T + 63u) / 64u;
+            [enc setComputePipelineState:p_deltanet_conv_f16];
+            [enc setBuffer:qkvzab_buf offset:0 atIndex:0]; [enc setBuffer:lw.lin_conv_w offset:0 atIndex:1];
+            [enc setBuffer:cin offset:0 atIndex:2]; [enc setBuffer:cout offset:0 atIndex:3];
+            [enc setBuffer:lw.lin_A_log offset:0 atIndex:4]; [enc setBuffer:lw.lin_dt_bias offset:0 atIndex:5];
+            [enc setBuffer:conv_out_buf offset:0 atIndex:6]; [enc setBuffer:g_buf offset:0 atIndex:7];
+            [enc setBuffer:beta_buf offset:0 atIndex:8]; [enc setBytes:&T length:4 atIndex:9];
+            [enc dispatchThreadgroups:MTLSizeMake(64, (T + 31u) / 32u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            bar(enc);
+
+            [enc setComputePipelineState:p_deltanet_wy_prep];
+            [enc setBuffer:conv_out_buf offset:0 atIndex:0]; [enc setBuffer:g_buf offset:0 atIndex:1];
+            [enc setBuffer:beta_buf offset:0 atIndex:2]; [enc setBuffer:wy_W_buf offset:0 atIndex:3];
+            [enc setBuffer:wy_U_buf offset:0 atIndex:4]; [enc setBuffer:wy_Gend_buf offset:0 atIndex:5];
+            [enc setBytes:&T length:4 atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake(num_chunks, 32, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            bar(enc);
+
+            [enc setComputePipelineState:p_deltanet_wy_sweep];
+            [enc setBuffer:conv_out_buf offset:0 atIndex:0]; [enc setBuffer:wy_W_buf offset:0 atIndex:1];
+            [enc setBuffer:wy_U_buf offset:0 atIndex:2]; [enc setBuffer:wy_Gend_buf offset:0 atIndex:3];
+            [enc setBuffer:wy_P_buf offset:0 atIndex:4]; [enc setBuffer:ssm_in offset:0 atIndex:5];
+            [enc setBuffer:ssm_in offset:0 atIndex:6]; [enc setBytes:&T length:4 atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake(8, 32, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            bar(enc);
+
+            [enc setComputePipelineState:p_deltanet_wy_out];
+            [enc setBuffer:conv_out_buf offset:0 atIndex:0]; [enc setBuffer:wy_U_buf offset:0 atIndex:1];
+            [enc setBuffer:wy_Gend_buf offset:0 atIndex:2]; [enc setBuffer:wy_P_buf offset:0 atIndex:3];
+            [enc setBuffer:wy_W_buf offset:0 atIndex:4]; [enc setBytes:&T length:4 atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(num_chunks, 32, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            bar(enc);
+
+            [enc setComputePipelineState:p_deltanet_norm_h2h];
+            [enc setBuffer:wy_W_buf offset:0 atIndex:0]; [enc setBuffer:qkvzab_buf offset:0 atIndex:1];
+            [enc setBuffer:lw.lin_norm_w offset:0 atIndex:2]; [enc setBuffer:attn_y_buf offset:0 atIndex:3];
+            [enc setBytes:&eps length:4 atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(32, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            return attn_y_buf;
+        }
+
         id<MTLBuffer> c_out_buf = save_rollback_active ? lc.verify_conv_out : conv_out_buf;
         id<MTLBuffer> g_out_buf = save_rollback_active ? lc.verify_g : g_buf;
         id<MTLBuffer> b_out_buf = save_rollback_active ? lc.verify_beta : beta_buf;
@@ -798,7 +1024,6 @@ struct Qwen4Engine::Impl {
         [enc dispatchThreadgroups:MTLSizeMake(64, T, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         bar(enc);
 
-        id<MTLBuffer> ssm_in = lc.ssm_state[lc.ssm_ping];
         // When save_rollback_active=true, keep ssm_state[ssm_ping] untouched and write to ssm_state[ssm_ping^1]!
         // When save_rollback_active=false, update in-place (ssm_in == ssm_out)!
         id<MTLBuffer> ssm_out = save_rollback_active ? lc.ssm_state[lc.ssm_ping ^ 1] : ssm_in;
@@ -809,18 +1034,35 @@ struct Qwen4Engine::Impl {
         [enc setBytes:&T length:4 atIndex:6];
         [enc dispatchThreadgroups:MTLSizeMake(4, 32, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         bar(enc);
+        if (T >= 17u) {
+            // Write half output into dead conv_out_buf to avoid in-place float->half aliasing on attn_y_buf.
+            [enc setComputePipelineState:p_deltanet_norm_f2h];
+            [enc setBuffer:attn_y_buf offset:0 atIndex:0]; [enc setBuffer:qkvzab_buf offset:0 atIndex:1];
+            [enc setBuffer:lw.lin_norm_w offset:0 atIndex:2]; [enc setBuffer:conv_out_buf offset:0 atIndex:3];
+            [enc setBytes:&eps length:4 atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(32, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            return conv_out_buf;
+        }
         [enc setComputePipelineState:p_deltanet_norm];
         [enc setBuffer:attn_y_buf offset:0 atIndex:0]; [enc setBuffer:qkvzab_buf offset:0 atIndex:1];
         [enc setBuffer:lw.lin_norm_w offset:0 atIndex:2]; [enc setBytes:&eps length:4 atIndex:3];
         [enc dispatchThreadgroups:MTLSizeMake(32, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        return attn_y_buf;
+    }
+
+    inline void encode_deltanet(id<MTLComputeCommandEncoder> enc, const LayerWeights& lw,
+                                LayerCache& lc, uint32_t T, float eps) {
+        encode_q8_g64(enc, lw.lin_qkvzab, mixed_buf, qkvzab_buf, T, T >= 17u);
         bar(enc);
-        encode_out_hc_256(enc, lw.lin_out_proj, attn_y_buf, T);
+        id<MTLBuffer> y_buf = encode_deltanet_core(enc, lw, lc, T, eps);
+        bar(enc);
+        encode_out_hc_256(enc, lw.lin_out_proj, y_buf, T);
         bar(enc);
     }
 
     inline void encode_qsa(id<MTLComputeCommandEncoder> enc, const LayerWeights& lw,
                            LayerCache& lc, uint32_t T, uint32_t past_len, uint32_t max_seq, float eps) {
-        encode_q8_g64(enc, lw.attn_qkvi, mixed_buf, qkvzab_buf, T);
+        encode_q8_g64(enc, lw.attn_qkvi, mixed_buf, qkvzab_buf, T, T >= 17u);
         bar(enc);
         [enc setComputePipelineState:p_qsa_prep];
         [enc setBuffer:qkvzab_buf offset:0 atIndex:0]; [enc setBuffer:lw.attn_q_norm offset:0 atIndex:1];
@@ -895,31 +1137,30 @@ struct Qwen4Engine::Impl {
         bar(enc);
     }
 
-    // Every channel is independent. For large batches reuse the same FP32
-    // storage for two disjoint channel ranges, preserving expert order.
+    // Every channel is independent. With half4 partial storage, full width=2048
+    // fits in a single pass up to T=max_rows (halving DRAM traffic and eliminating 2nd pass).
     inline void encode_grouped_down(id<MTLComputeCommandEncoder> enc, const LayerWeights& lw,
-                                    uint32_t T, uint32_t max_tiles) {
-        const uint32_t width = T <= max_rows/2 ? 2048u : 1024u;
-        for (uint32_t offset=0; offset<2048u; offset+=width) {
-            const uint32_t range[2]={offset,width};
-            [enc setComputePipelineState:p_moe_down_grp_m32];
-            [enc setBuffer:lw.moe_down.w offset:0 atIndex:0]; [enc setBuffer:lw.moe_down.s offset:0 atIndex:1]; [enc setBuffer:lw.moe_down.b offset:0 atIndex:2];
-            [enc setBuffer:moe_mid_buf offset:0 atIndex:3]; [enc setBuffer:topk_w_buf offset:0 atIndex:4];
-            [enc setBuffer:active_exps_buf offset:0 atIndex:5]; [enc setBuffer:num_active_buf offset:0 atIndex:6];
-            [enc setBuffer:exp_offset_buf offset:0 atIndex:7]; [enc setBuffer:exp_count_buf offset:0 atIndex:8];
-            [enc setBuffer:sorted_ts_buf offset:0 atIndex:9]; [enc setBuffer:partial_buf offset:0 atIndex:10];
-            [enc setBytes:range length:sizeof(range) atIndex:11];
-            [enc dispatchThreadgroups:MTLSizeMake(width/64, max_tiles, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-            bar(enc);
+                                    uint32_t T, uint32_t max_tiles, bool use_m16) {
+        const uint32_t width = 2048u;
+        const uint32_t range[2] = {0u, width};
+        [enc setComputePipelineState:use_m16 ? p_moe_down_grp_m16 : p_moe_down_grp_m32];
+        [enc setBuffer:lw.moe_down.w offset:0 atIndex:0]; [enc setBuffer:lw.moe_down.s offset:0 atIndex:1]; [enc setBuffer:lw.moe_down.b offset:0 atIndex:2];
+        [enc setBuffer:moe_mid_buf offset:0 atIndex:3]; [enc setBuffer:topk_w_buf offset:0 atIndex:4];
+        [enc setBuffer:active_exps_buf offset:0 atIndex:5]; [enc setBuffer:num_active_buf offset:0 atIndex:6];
+        [enc setBuffer:exp_offset_buf offset:0 atIndex:7]; [enc setBuffer:exp_count_buf offset:0 atIndex:8];
+        [enc setBuffer:sorted_ts_buf offset:0 atIndex:9]; [enc setBuffer:partial_buf offset:0 atIndex:10];
+        [enc setBytes:range length:sizeof(range) atIndex:11];
+        uint32_t gx = use_m16 ? (width / 64u) : (width / 32u);
+        [enc dispatchThreadgroups:MTLSizeMake(gx, max_tiles, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        bar(enc);
 
-            [enc setComputePipelineState:p_hc_inj_flat];
-            [enc setBuffer:attn_y_buf offset:0 atIndex:0]; [enc setBuffer:inj_gate_buf offset:0 atIndex:1];
-            [enc setBuffer:H_buf offset:0 atIndex:2];
-            [enc setBuffer:partial_buf offset:0 atIndex:3];
-            [enc setBytes:range length:sizeof(range) atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake(width/1024, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            bar(enc);
-        }
+        [enc setComputePipelineState:p_hc_inj_flat];
+        [enc setBuffer:attn_y_buf offset:0 atIndex:0]; [enc setBuffer:inj_gate_buf offset:0 atIndex:1];
+        [enc setBuffer:H_buf offset:0 atIndex:2];
+        [enc setBuffer:partial_buf offset:0 atIndex:3];
+        [enc setBytes:range length:sizeof(range) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(width / 1024u, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        bar(enc);
     }
 
     inline void encode_moe(id<MTLComputeCommandEncoder> enc, const LayerWeights& lw, uint32_t T) {
@@ -1018,9 +1259,10 @@ struct Qwen4Engine::Impl {
             reduce_rows(enc,T,8);
             bar(enc);
         } else {
-            // Prefill (T >= 17): BM=64 Router/Shared + Adaptive BM=64 (T>=1024) or BM=32 Grouped MoE!
+            // Prefill (T >= 17): Adaptive BM=16 (T<=512) or BM=32 64t (T>512) Grouped MoE!
             uint32_t m64 = (T + 63u) / 64u;
-            uint32_t tile_m = 32u;
+            bool use_m16 = (T <= 512u);
+            uint32_t tile_m = use_m16 ? 16u : 32u;
             uint32_t max_tiles = std::min(T * 8u, 256u) + (T * 8u) / tile_m;
 
             [enc setComputePipelineState:p_moe_router_m64];
@@ -1051,13 +1293,13 @@ struct Qwen4Engine::Impl {
             bar(enc);
 
             // CONCURRENT: Load-Balanced MoE Gate+Up (FP16 moe_mid) AND Shared Expert Down -> SLC flat moe_acc!
-            [enc setComputePipelineState:p_moe_gu_grp_m32];
+            [enc setComputePipelineState:use_m16 ? p_moe_gu_grp_m16 : p_moe_gu_grp_m32];
             [enc setBuffer:lw.moe_gu.w offset:0 atIndex:0]; [enc setBuffer:lw.moe_gu.s offset:0 atIndex:1]; [enc setBuffer:lw.moe_gu.b offset:0 atIndex:2];
             [enc setBuffer:mixed_buf offset:0 atIndex:3]; [enc setBuffer:active_exps_buf offset:0 atIndex:4];
             [enc setBuffer:num_active_buf offset:0 atIndex:5]; [enc setBuffer:exp_offset_buf offset:0 atIndex:6];
             [enc setBuffer:exp_count_buf offset:0 atIndex:7]; [enc setBuffer:sorted_ts_buf offset:0 atIndex:8];
             [enc setBuffer:moe_mid_buf offset:0 atIndex:9];
-            [enc dispatchThreadgroups:MTLSizeMake(16, max_tiles, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(use_m16 ? 16u : 32u, max_tiles, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 
             [enc setComputePipelineState:p_sh_down_flat_m64];
             [enc setBuffer:lw.sh_down.w offset:0 atIndex:0]; [enc setBuffer:lw.sh_down.s offset:0 atIndex:1]; [enc setBuffer:lw.sh_down.b offset:0 atIndex:2];
@@ -1066,7 +1308,7 @@ struct Qwen4Engine::Impl {
             [enc dispatchThreadgroups:MTLSizeMake(32, m64, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             bar(enc);
 
-            encode_grouped_down(enc,lw,T,max_tiles);
+            encode_grouped_down(enc, lw, T, max_tiles, use_m16);
         }
     }
 
@@ -1122,14 +1364,14 @@ struct Qwen4Engine::Impl {
         bar(enc);
         encode_hc_down_split4(enc, lw.attn_hc.down_inj, normed_buf, T);
         bar(enc);
-        encode_hc_up_mix(enc, lw.attn_hc.up, T, 1);
+        encode_hc_up_mix(enc, lw.attn_hc.up, T, 1, 1);
         bar(enc);
 
         // Capture next_hc (layers 20, 24, 28, 32, 36 attn_hc mixed_buf -> exact DFlash2 tap for [19,23,27,31,35]!)
         // Runs CONCURRENTLY with attention projection (both read mixed_buf -> 0.000 ms overhead!)
         if (capture_dflash_active && (i == 20 || i == 24 || i == 28 || i == 32 || i == 36)) {
             uint32_t slot = (uint32_t)((i - 20) / 4);
-            [enc setComputePipelineState:p_hc_stream_mean];
+            [enc setComputePipelineState:(T >= 17u) ? p_copy_mixed_f16_dflash : p_hc_stream_mean];
             [enc setBuffer:mixed_buf offset:0 atIndex:0]; [enc setBuffer:dflash_cap_buf offset:capture_offset atIndex:1];
             [enc setBytes:&slot length:4 atIndex:2]; [enc setBytes:&T length:4 atIndex:3];
             [enc dispatchThreads:MTLSizeMake(512, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -1149,7 +1391,10 @@ struct Qwen4Engine::Impl {
 };
 
 Qwen4Engine::Qwen4Engine() : impl_(new Impl()) {}
-Qwen4Engine::~Qwen4Engine() { delete impl_; }
+Qwen4Engine::~Qwen4Engine() {
+    if (impl_) impl_->wait_pending_rollback();
+    delete impl_;
+}
 int Qwen4Engine::current_pos() const { return impl_->cur_pos; }
 
 void Qwen4Engine::load(const std::string& model_dir, const std::string& shader_path, int max_seq_len) {
@@ -1178,7 +1423,9 @@ void Qwen4Engine::load(const std::string& model_dir, const std::string& shader_p
         impl_->dev = MTLCreateSystemDefaultDevice();
         if (!impl_->dev) throw std::runtime_error("No Metal device");
         impl_->queue = [impl_->dev newCommandQueue];
+        impl_->rb_queue = [impl_->dev newCommandQueue];
         impl_->pipe_ev = [impl_->dev newEvent];
+        impl_->rb_ev = [impl_->dev newEvent];
 
         NSError* err = nil;
         NSString* src = [NSString stringWithContentsOfFile:[NSString stringWithUTF8String:shader_path.c_str()]
@@ -1213,11 +1460,14 @@ void Qwen4Engine::load(const std::string& model_dir, const std::string& shader_p
         impl_->p_lm_stage1      = impl_->make_pipe("lm_head_q8_g64_argmax_stage1");
         impl_->p_lm_stage2      = impl_->make_pipe("lm_head_argmax_stage2");
         impl_->p_hc_stream_mean = impl_->make_pipe("copy_mixed_to_dflash_cap");
+        impl_->p_copy_mixed_f16_dflash = impl_->make_pipe("copy_mixed_f16_to_dflash_cap");
         impl_->p_q8_g64_m8      = impl_->make_pipe("q8_g64_gemm_m8_n16");
         impl_->p_q8_g64_m64     = impl_->make_pipe("q8_g64_gemm_m64_n64");
+        impl_->p_q8_g64_m32n32_f16 = impl_->make_pipe("q8_g64_gemm_m32_n32_f16");
         impl_->p_hc_up_mix_m8   = impl_->make_pipe("hc_up_mix_m8_n16");
         impl_->p_out_hc_m8      = impl_->make_pipe("q8_g64_out_hc_inject_m8");
         impl_->p_out_hc_m64     = impl_->make_pipe("q8_g64_out_hc_inject_m64");
+        impl_->p_out_hc_m32_f16 = impl_->make_pipe("q8_g64_out_hc_inject_m32_f16");
         impl_->p_moe_router_m8  = impl_->make_pipe("moe_router_m8_n16");
         impl_->p_moe_topk_flat  = impl_->make_pipe("moe_softmax_topk8_flat");
         impl_->p_sh_gu_m8       = impl_->make_pipe("shared_gate_up_m8");
@@ -1235,6 +1485,8 @@ void Qwen4Engine::load(const std::string& model_dir, const std::string& shader_p
         impl_->p_moe_router_m64 = impl_->make_pipe("moe_router_m64_n64");
         impl_->p_sh_gu_m64      = impl_->make_pipe("shared_gate_up_m64");
         impl_->p_sh_down_m64    = impl_->make_pipe("shared_down_hc_inject_m64");
+        impl_->p_moe_gu_grp_m16 = impl_->make_pipe("moe_gu_grouped_q6_m16");
+        impl_->p_moe_down_grp_m16 = impl_->make_pipe("moe_down_grouped_q6_m16");
         impl_->p_moe_gu_grp_m32 = impl_->make_pipe("moe_gu_grouped_q6_m32");
         impl_->p_moe_down_grp_m32 = impl_->make_pipe("moe_down_grouped_q6_m32");
         impl_->p_hcd_m8_n8_s16  = impl_->make_pipe("hc_down_inj_m8_n8_s16");
@@ -1249,10 +1501,19 @@ void Qwen4Engine::load(const std::string& model_dir, const std::string& shader_p
         impl_->p_hcd_m32_n128   = impl_->make_pipe("hc_down_inj_m32_n128");
         impl_->p_rms_g2048_f16  = impl_->make_pipe("rms_norm_qwen4_g2048_f16");
         impl_->p_hcd_m64_n64_f16 = impl_->make_pipe("hc_down_inj_m64_n64_f16");
+        impl_->p_hcd_m32_n32_f16_fused = impl_->make_pipe("hc_down_inj_m32_n32_f16_fused");
         impl_->p_hcu_m64_n64_f16 = impl_->make_pipe("hc_up_mix_m64_n64_f16");
+        impl_->p_hcu_m32_n32_f16_presilu = impl_->make_pipe("hc_up_mix_m32_n32_f16_presilu");
         impl_->p_sh_down_flat_m64  = impl_->make_pipe("shared_down_flat_m64");
         impl_->p_reduce_rows = impl_->make_pipe("q4_reduce_rows");
         impl_->p_hc_inj_flat       = impl_->make_pipe("hc_inject_flat_to_H");
+        impl_->p_deltanet_conv_f16 = impl_->make_pipe("deltanet_conv_norm_gbeta_f16_tiled");
+        impl_->p_deltanet_wy_prep  = impl_->make_pipe("deltanet_wy_prep_c64");
+        impl_->p_deltanet_wy_sweep = impl_->make_pipe("deltanet_wy_sweep_c64");
+        impl_->p_deltanet_wy_out   = impl_->make_pipe("deltanet_wy_output_c64");
+        impl_->p_deltanet_norm_h2f = impl_->make_pipe("deltanet_rms_norm_gated_sigmoid_h2f");
+        impl_->p_deltanet_norm_h2h = impl_->make_pipe("deltanet_rms_norm_gated_sigmoid_h2h");
+        impl_->p_deltanet_norm_f2h = impl_->make_pipe("deltanet_rms_norm_gated_sigmoid_f16");
 
         impl_->st.load_dir(model_dir, "language_model.");
         impl_->embed_tokens = impl_->load_qlinear("language_model.model.embed_tokens", 248320, 2048);
@@ -1282,62 +1543,72 @@ void Qwen4Engine::load(const std::string& model_dir, const std::string& shader_p
 
         impl_->layers.resize(cfg_.num_layers);
         std::atomic<int> next_layer{0};
+        std::atomic<bool> failed{false};
+        std::mutex err_mu;
+        std::exception_ptr load_err;
         std::vector<std::thread> workers;
         for (int th = 0; th < 10; ++th) {
             workers.emplace_back([&]() {
                 @autoreleasepool {
-                    while (true) {
-                        int i = next_layer.fetch_add(1);
-                        if (i >= cfg_.num_layers) break;
-                        std::string pfx = "language_model.model.layers." + std::to_string(i) + ".";
-                        auto& lw = impl_->layers[i];
-                        lw.is_linear = ((i + 1) % 4 != 0);
-                        lw.has_ple = (i == 1);
-                        lw.attn_hc.hc_norm = impl_->copy_tensor(pfx + "attn_hyper_connection.hc_norm.weight");
-                        lw.attn_hc.down_inj = impl_->load_fused_qlinear({
-                            pfx + "attn_hyper_connection.input_mix_weight_down",
-                            pfx + "attn_hyper_connection.block_inject_weight"
-                        }, 260, 8192);
-                        lw.attn_hc.up = impl_->load_repacked_hc_up(pfx + "attn_hyper_connection.input_mix_weight_up");
-                        lw.mlp_hc.hc_norm = impl_->copy_tensor(pfx + "mlp_hyper_connection.hc_norm.weight");
-                        lw.mlp_hc.down_inj = impl_->load_fused_qlinear({
-                            pfx + "mlp_hyper_connection.input_mix_weight_down",
-                            pfx + "mlp_hyper_connection.block_inject_weight"
-                        }, 260, 8192);
-                        lw.mlp_hc.up = impl_->load_repacked_hc_up(pfx + "mlp_hyper_connection.input_mix_weight_up");
-                        if (lw.is_linear) {
-                            lw.lin_qkvzab = impl_->load_fused_qlinear({
-                                pfx + "linear_attn.in_proj_qkv", pfx + "linear_attn.in_proj_z",
-                                pfx + "linear_attn.in_proj_a", pfx + "linear_attn.in_proj_b"
-                            }, 12352, 2048);
-                            lw.lin_conv_w = impl_->copy_tensor(pfx + "linear_attn.conv1d.weight");
-                            lw.lin_A_log = impl_->copy_tensor(pfx + "linear_attn.A_log");
-                            lw.lin_dt_bias = impl_->copy_tensor(pfx + "linear_attn.dt_bias");
-                            lw.lin_norm_w = impl_->copy_tensor(pfx + "linear_attn.norm.weight");
-                            lw.lin_out_proj = impl_->load_qlinear(pfx + "linear_attn.out_proj", 2048, 4096);
-                        } else {
-                            lw.attn_qkvi = impl_->load_fused_qlinear({
-                                pfx + "self_attn.q_proj", pfx + "self_attn.k_proj",
-                                pfx + "self_attn.v_proj", pfx + "self_attn.indexer.index_qk_proj"
-                            }, 9856, 2048);
-                            lw.attn_q_norm = impl_->copy_tensor(pfx + "self_attn.q_norm.weight");
-                            lw.attn_k_norm = impl_->copy_tensor(pfx + "self_attn.k_norm.weight");
-                            lw.idx_q_norm = impl_->copy_tensor(pfx + "self_attn.indexer.q_layernorm.weight");
-                            lw.idx_k_norm = impl_->copy_tensor(pfx + "self_attn.indexer.k_layernorm.weight");
-                            lw.attn_o_proj = impl_->load_qlinear(pfx + "self_attn.o_proj", 2048, 4096);
+                    try {
+                        while (!failed.load(std::memory_order_relaxed)) {
+                            int i = next_layer.fetch_add(1);
+                            if (i >= cfg_.num_layers) break;
+                            std::string pfx = "language_model.model.layers." + std::to_string(i) + ".";
+                            auto& lw = impl_->layers[i];
+                            lw.is_linear = ((i + 1) % 4 != 0);
+                            lw.has_ple = (i == 1);
+                            lw.attn_hc.hc_norm = impl_->copy_tensor(pfx + "attn_hyper_connection.hc_norm.weight");
+                            lw.attn_hc.down_inj = impl_->load_fused_qlinear({
+                                pfx + "attn_hyper_connection.input_mix_weight_down",
+                                pfx + "attn_hyper_connection.block_inject_weight"
+                            }, 260, 8192);
+                            lw.attn_hc.up = impl_->load_repacked_hc_up(pfx + "attn_hyper_connection.input_mix_weight_up");
+                            lw.mlp_hc.hc_norm = impl_->copy_tensor(pfx + "mlp_hyper_connection.hc_norm.weight");
+                            lw.mlp_hc.down_inj = impl_->load_fused_qlinear({
+                                pfx + "mlp_hyper_connection.input_mix_weight_down",
+                                pfx + "mlp_hyper_connection.block_inject_weight"
+                            }, 260, 8192);
+                            lw.mlp_hc.up = impl_->load_repacked_hc_up(pfx + "mlp_hyper_connection.input_mix_weight_up");
+                            if (lw.is_linear) {
+                                lw.lin_qkvzab = impl_->load_fused_qlinear({
+                                    pfx + "linear_attn.in_proj_qkv", pfx + "linear_attn.in_proj_z",
+                                    pfx + "linear_attn.in_proj_a", pfx + "linear_attn.in_proj_b"
+                                }, 12352, 2048);
+                                lw.lin_conv_w = impl_->copy_tensor(pfx + "linear_attn.conv1d.weight");
+                                lw.lin_A_log = impl_->copy_tensor(pfx + "linear_attn.A_log");
+                                lw.lin_dt_bias = impl_->copy_tensor(pfx + "linear_attn.dt_bias");
+                                lw.lin_norm_w = impl_->copy_tensor(pfx + "linear_attn.norm.weight");
+                                lw.lin_out_proj = impl_->load_qlinear(pfx + "linear_attn.out_proj", 2048, 4096);
+                            } else {
+                                lw.attn_qkvi = impl_->load_fused_qlinear({
+                                    pfx + "self_attn.q_proj", pfx + "self_attn.k_proj",
+                                    pfx + "self_attn.v_proj", pfx + "self_attn.indexer.index_qk_proj"
+                                }, 9856, 2048);
+                                lw.attn_q_norm = impl_->copy_tensor(pfx + "self_attn.q_norm.weight");
+                                lw.attn_k_norm = impl_->copy_tensor(pfx + "self_attn.k_norm.weight");
+                                lw.idx_q_norm = impl_->copy_tensor(pfx + "self_attn.indexer.q_layernorm.weight");
+                                lw.idx_k_norm = impl_->copy_tensor(pfx + "self_attn.indexer.k_layernorm.weight");
+                                lw.attn_o_proj = impl_->load_qlinear(pfx + "self_attn.o_proj", 2048, 4096);
+                            }
+                            lw.router_w = impl_->copy_tensor(pfx + "mlp.gate.weight");
+                            lw.sh_gate_w = impl_->load_qlinear(pfx + "mlp.shared_expert_gate", 1, 2048);
+                            lw.sh_gate = impl_->load_qlinear(pfx + "mlp.shared_expert.gate_proj", 512, 2048);
+                            lw.sh_up = impl_->load_qlinear(pfx + "mlp.shared_expert.up_proj", 512, 2048);
+                            lw.sh_down = impl_->load_qlinear(pfx + "mlp.shared_expert.down_proj", 2048, 512);
+                            lw.moe_gu = impl_->load_interleaved_moe_gu(pfx + "mlp.switch_mlp.gate_proj", pfx + "mlp.switch_mlp.up_proj");
+                            lw.moe_down = impl_->load_qlinear(pfx + "mlp.switch_mlp.down_proj", 2048, 512);
                         }
-                        lw.router_w = impl_->copy_tensor(pfx + "mlp.gate.weight");
-                        lw.sh_gate_w = impl_->load_qlinear(pfx + "mlp.shared_expert_gate", 1, 2048);
-                        lw.sh_gate = impl_->load_qlinear(pfx + "mlp.shared_expert.gate_proj", 512, 2048);
-                        lw.sh_up = impl_->load_qlinear(pfx + "mlp.shared_expert.up_proj", 512, 2048);
-                        lw.sh_down = impl_->load_qlinear(pfx + "mlp.shared_expert.down_proj", 2048, 512);
-                        lw.moe_gu = impl_->load_interleaved_moe_gu(pfx + "mlp.switch_mlp.gate_proj", pfx + "mlp.switch_mlp.up_proj");
-                        lw.moe_down = impl_->load_qlinear(pfx + "mlp.switch_mlp.down_proj", 2048, 512);
+                    } catch (...) {
+                        failed.store(true, std::memory_order_relaxed);
+                        std::lock_guard<std::mutex> lk(err_mu);
+                        if (!load_err) load_err = std::current_exception();
                     }
                 }
             });
         }
         for (auto& w : workers) w.join();
+        if (load_err) std::rethrow_exception(load_err);
 
         uint32_t max_pages_total = uint32_t((max_seq_len + int(Impl::QSA_PAGE_TOKENS) - 1) / int(Impl::QSA_PAGE_TOKENS) + 1);
         impl_->reset_positions(max_seq_len);
@@ -1348,10 +1619,12 @@ void Qwen4Engine::load(const std::string& model_dir, const std::string& shader_p
         }
         uint32_t init_pages = std::min(max_pages_total, 32u);
         impl_->caches.resize(cfg_.num_layers);
+        impl_->lin_layers.clear();
         for (int i = 0; i < cfg_.num_layers; ++i) {
             auto& lc = impl_->caches[i];
             lc.is_linear = impl_->layers[i].is_linear;
             if (lc.is_linear) {
+                impl_->lin_layers.push_back(i);
                 lc.conv_state[0] = impl_->alloc_buf(3 * 8192 * sizeof(float));
                 lc.conv_state[1] = impl_->alloc_buf(3 * 8192 * sizeof(float));
                 lc.conv_ping = 0;
@@ -1404,7 +1677,7 @@ void Qwen4Engine::load(const std::string& model_dir, const std::string& shader_p
         impl_->lm_part_idx = impl_->alloc_buf(Tmax * 3880 * sizeof(int));
         impl_->out_tok_buf = impl_->alloc_buf(Tmax * sizeof(int));
         impl_->out_val_buf = impl_->alloc_buf(Tmax * sizeof(float));
-        impl_->active_exps_buf = impl_->alloc_buf((256+Tmax/4) * sizeof(uint32_t));
+        impl_->active_exps_buf = impl_->alloc_buf(std::max<size_t>(512u, 256u + Tmax / 2u) * sizeof(uint32_t));
         impl_->num_active_buf  = impl_->alloc_buf(16);
         impl_->exp_offset_buf  = impl_->alloc_buf(256 * sizeof(uint32_t));
         impl_->exp_count_buf   = impl_->alloc_buf(256 * sizeof(uint32_t));
@@ -1420,6 +1693,7 @@ void Qwen4Engine::load(const std::string& model_dir, const std::string& shader_p
 void Qwen4Engine::set_images(const std::vector<int>& tokens, const std::vector<VisionImageInput>& images,
                               const std::string& model_dir, const std::string& shader_path) {
     auto& x = *impl_;
+    x.wait_pending_rollback();
     if (images.empty()) { x.leave_vision(cfg_.max_seq_len); return; }
     if (tokens.size() > size_t(cfg_.max_seq_len)) throw std::invalid_argument("Image context overflow");
     std::vector<uint64_t> key;
@@ -1434,6 +1708,39 @@ void Qwen4Engine::set_images(const std::vector<int>& tokens, const std::vector<V
         if (key.size() != images.size()*2 + total) throw std::invalid_argument("Image pad count mismatch");
     }
     if (key == x.image_key) return;
+    // Validate and encode all images into temporary buffers BEFORE mutating
+    // the active branch or image_key so errors never leave partial state.
+    x.vision.ensure_loaded(metal_device(),metal_queue(),model_dir,shader_path);
+    if (!x.scatter) x.scatter = x.make_pipe("scatter_vision_embed_tile4");
+    id<MTLBuffer> new_vis_features = x.alloc_buf(size_t(total)*2048*sizeof(float));
+    id<MTLBuffer> new_vis_indices = x.alloc_buf(size_t(cfg_.max_seq_len)*sizeof(int));
+    std::vector<int> new_pos(size_t(cfg_.max_seq_len)*4, 0);
+    auto idx = static_cast<int*>(new_vis_indices.contents);
+    std::fill_n(idx,cfg_.max_seq_len,-1);
+    int i=0, next=0, row=0;
+    int first_img = cfg_.max_seq_len;
+    auto text_pos = [&]() {
+        new_pos[4*i]=new_pos[4*i+1]=new_pos[4*i+2]=next++;
+        ++i;
+    };
+    for (const auto& img : images) {
+        while (i<int(tokens.size()) && tokens[i]!=248056) text_pos();
+        first_img = std::min(first_img,i);
+        const auto& vals = x.vision.encode_image(img);
+        int h=int(img.grid_h)/2, w=int(img.grid_w)/2;
+        if (vals.size()!=size_t(h*w)*2048) throw std::runtime_error("Bad image features");
+        std::memcpy(static_cast<float*>(new_vis_features.contents)+size_t(row)*2048, vals.data(),vals.size()*sizeof(float));
+        for (int r=0;r<h;++r) for(int c=0;c<w;++c) {
+            if (i>=int(tokens.size()) || tokens[i]!=248056) throw std::invalid_argument("Bad image placement");
+            new_pos[i*4]=next; new_pos[i*4+1]=next+r; new_pos[i*4+2]=next+c;
+            idx[i++]=row++;
+        }
+        next+=std::max(h,w);
+    }
+    int last_img=i;
+    while (i<cfg_.max_seq_len) text_pos();
+
+    // Commit atomically after all validation and encoding succeeded.
     if (x.return_slot<0) {
         x.return_slot=x.active;
         x.swap_branch(x.parked[x.active]);
@@ -1441,45 +1748,25 @@ void Qwen4Engine::set_images(const std::vector<int>& tokens, const std::vector<V
     }
     // A changed image invalidates only the transient branch.
     reset_cache();
-    x.image_key = key;
-    x.reset_positions(cfg_.max_seq_len);
-    x.vision.ensure_loaded(metal_device(),metal_queue(),model_dir,shader_path);
-    if (!x.scatter) x.scatter = x.make_pipe("scatter_vision_embed_tile4");
-    x.vis_features = x.alloc_buf(size_t(total)*2048*sizeof(float));
-    x.vis_indices = x.alloc_buf(size_t(cfg_.max_seq_len)*sizeof(int));
-    auto idx = static_cast<int*>(x.vis_indices.contents);
-    std::fill_n(idx,cfg_.max_seq_len,-1);
-    auto pos = static_cast<int*>(x.positions.contents);
-    int i=0, next=0, row=0;
-    x.first_image = cfg_.max_seq_len;
-    auto text_pos = [&]() {
-        pos[4*i]=pos[4*i+1]=pos[4*i+2]=next++;
-        ++i;
-    };
-    for (const auto& img : images) {
-        while (i<int(tokens.size()) && tokens[i]!=248056) text_pos();
-        x.first_image = std::min(x.first_image,i);
-        const auto& vals = x.vision.encode_image(img);
-        int h=int(img.grid_h)/2, w=int(img.grid_w)/2;
-        if (vals.size()!=size_t(h*w)*2048) throw std::runtime_error("Bad image features");
-        std::memcpy(static_cast<float*>(x.vis_features.contents)+size_t(row)*2048, vals.data(),vals.size()*sizeof(float));
-        for (int r=0;r<h;++r) for(int c=0;c<w;++c) {
-            if (i>=int(tokens.size()) || tokens[i]!=248056) throw std::invalid_argument("Bad image placement");
-            pos[i*4]=next; pos[i*4+1]=next+r; pos[i*4+2]=next+c;
-            idx[i++]=row++;
-        }
-        next+=std::max(h,w);
-    }
-    x.last_image=i;
-    while (i<cfg_.max_seq_len) text_pos();
+    x.image_key = std::move(key);
+    x.vis_features = new_vis_features;
+    x.vis_indices = new_vis_indices;
+    x.first_image = first_img;
+    x.last_image = last_img;
+    std::memcpy(x.positions.contents, new_pos.data(), new_pos.size()*sizeof(int));
 }
 
 void Qwen4Engine::reset_cache() {
+    impl_->wait_pending_rollback();
     impl_->store.abandon(impl_->lease);
+    for (auto& pt : impl_->points) impl_->release_snap(std::move(pt));
     impl_->points.clear();
     impl_->saved_pos=0;
     impl_->ticket.reset();
     impl_->approximate=false;
+    impl_->branch_uid = ++impl_->next_branch_uid;
+    impl_->dflash_valid_pos = 0;
+    impl_->dflash_cap_end_pos = -1;
     for (auto& lc:impl_->caches) if (!lc.cold_k.codes.empty()) {
         lc.cold_k={}; lc.cold_v={}; lc.cap_pages=0;
     }
@@ -1512,6 +1799,7 @@ void Qwen4Engine::discard_staging() {
 
 void Qwen4Engine::persist_cache() {
     auto& x=*impl_;
+    x.wait_pending_rollback();
     if (!x.store.enabled || x.points.empty()) return;
     if (x.store.stride==1) x.save_ssd_checkpoint(x.points.back());
     else {
@@ -1525,6 +1813,7 @@ void Qwen4Engine::persist_cache() {
 void Qwen4Engine::reserve_slot(int slot) { impl_->reserved=slot; }
 void Qwen4Engine::pack_idle() {
     auto& x=*impl_;
+    x.wait_pending_rollback();
     x.leave_vision(cfg_.max_seq_len);
     x.pack_idle();
     for (int i=0;i<3;++i) if (i!=x.active && !x.parked[i].points.empty()) {
@@ -1537,6 +1826,7 @@ void Qwen4Engine::pack_idle() {
 
 bool Qwen4Engine::maintenance(bool trim, int spacing) {
     auto& x=*impl_;
+    x.wait_pending_rollback();
     bool ok=true;
     if (trim || spacing!=0) x.leave_vision(cfg_.max_seq_len);
     if (spacing<0) spacing=x.store.idle_stride;
@@ -1569,6 +1859,7 @@ bool Qwen4Engine::maintenance(bool trim, int spacing) {
     if (trim) {
         for (auto& slot:x.parked) { x.store.abandon(slot.lease); slot=Impl::Branch{}; }
         reset_cache();
+        x.snap_pool.clear();
         x.active=0;
         x.active_limit=cfg_.max_seq_len;
         for (auto& lc:x.caches) if (!lc.is_linear) x.init_qsa_layer_pages(lc,4);
@@ -1591,33 +1882,12 @@ void Qwen4Engine::report_store() {
 
 void Qwen4Engine::checkpoint() {
     auto& x = *impl_;
-    if (x.pending.empty()) return;
-    if (x.cur_pos != int(x.prefix.size())) throw std::logic_error("Prefix state mismatch");
-    const size_t wanted = std::min(2047, x.cur_pos) * Impl::row;
-    const size_t recent = std::min(wanted, x.pending.size());
-    Impl::Snapshot s{};
-    s.pos = x.cur_pos;
-    s.next = x.next_id;
-    std::memcpy(s.hidden, static_cast<const float*>(x.mixed_buf.contents) + 2048u*x.hidden_index, sizeof(s.hidden));
-    s.tail.reserve(wanted);
-    if (wanted > recent) {
-        const auto& old = x.points.back().tail;
-        s.tail.insert(s.tail.end(), old.end() - (wanted - recent), old.end());
+    if (x.pending.empty()) {
+        x.wait_pending_rollback();
+        return;
     }
-    s.tail.insert(s.tail.end(), x.pending.end() - recent, x.pending.end());
+    x.checkpoint_from(x.pending.data(), x.pending.size());
     x.pending.clear();
-    s.states.reserve(30 * (3 * 8192 + 32 * 128 * 128) + 9 * 8192);
-    x.transfer(s, true);
-
-    x.points.push_back(std::move(s));
-    const size_t limit = x.active == 0 ? 12u : (x.active == 1 ? 6u : 3u);
-    if (x.points.size() > limit) {
-        // Retain both the prompt and its retry/continuation boundary
-        // even if a long reply creates many decode checkpoints.
-        auto drop = x.points.begin();
-        while (drop->pos == x.prompt_anchor || drop->pos == x.input_end) ++drop;
-        x.points.erase(drop);
-    }
 }
 
 void Qwen4Engine::record_commit(const std::vector<int>& tokens, int count, int next_token) {
@@ -1632,6 +1902,7 @@ void Qwen4Engine::record_commit(const std::vector<int>& tokens, int count, int n
 
 StepResult Qwen4Engine::prefill_cached(const std::vector<int>& tokens, int& reused, int budget, bool want_logits, const std::atomic<bool>* cancel) {
     auto& x = *impl_;
+    x.wait_pending_rollback();
     x.pending.clear();
     x.select_branch(tokens, int(tokens.size()) + budget, cfg_.max_seq_len);
     x.settle_save();
@@ -1649,7 +1920,10 @@ StepResult Qwen4Engine::prefill_cached(const std::vector<int>& tokens, int& reus
     auto mismatch = std::mismatch(tokens.begin(), tokens.end(), x.prefix.begin(), x.prefix.end());
     int common = int(mismatch.first - tokens.begin());
     // Drop descendants BEFORE any writes to the shared KV buffers.
-    while (!x.points.empty() && x.points.back().pos > common) x.points.pop_back();
+    while (!x.points.empty() && x.points.back().pos > common) {
+        x.release_snap(std::move(x.points.back()));
+        x.points.pop_back();
+    }
     int mem_pos = x.points.empty() ? 0 : x.points.back().pos;
     if (mem_pos<x.saved_pos || size_t(mem_pos)<x.disk_groups.size()*PageStore::group) {
         x.disk_groups.resize(std::min(x.disk_groups.size(),size_t(mem_pos/PageStore::group)));
@@ -1658,6 +1932,7 @@ StepResult Qwen4Engine::prefill_cached(const std::vector<int>& tokens, int& reus
     if (!x.load_ssd_checkpoint(tokens, mem_pos)) {
         if (x.points.empty()) reset_cache();
         else {
+            x.activate();
             auto& s = x.points.back();
             if (x.cur_pos != s.pos) x.transfer(s, false);
             x.cur_pos = s.pos;
@@ -1666,30 +1941,54 @@ StepResult Qwen4Engine::prefill_cached(const std::vector<int>& tokens, int& reus
         }
     }
     reused = x.cur_pos;
+    x.dflash_valid_pos = std::min(x.dflash_valid_pos, reused);
     StepResult result{};
     result.next_token = x.next_id;
-    while (x.cur_pos < int(tokens.size())) {
+    const int step_chunk = (cancel ? 1 : 8) * cfg_.max_batch_tokens;
+    while (x.cur_pos < length) {
         // Periodic rewind points even during a single long prefill.
-        int end = std::min(int(tokens.size()), x.cur_pos + (cancel ? 1 : 8) * cfg_.max_batch_tokens);
+        int end = std::min(length, x.cur_pos + step_chunk);
         if (x.cur_pos < x.prompt_anchor && end > x.prompt_anchor) end = x.prompt_anchor;
         std::vector<int> chunk(tokens.begin() + x.cur_pos, tokens.begin() + end);
-        auto r = forward_greedy(chunk, nullptr, true, want_logits && end == int(tokens.size()));
+        auto r = forward_greedy(chunk, nullptr, true, want_logits && end == length);
         result.next_token = x.next_id = r.next_token;
         result.gpu_ms += r.gpu_ms;
         result.wall_ms += r.wall_ms;
         x.prefix.insert(x.prefix.end(), chunk.begin(), chunk.end());
-        auto data = static_cast<const float*>(x.dflash_cap_buf.contents);
-        auto last = data + x.last_dflash_cap_len * Impl::row;
-        x.pending.assign(last - std::min(2047, x.last_dflash_cap_len) * Impl::row, last);
-        checkpoint();
+
+        int next_end = std::min(length, end + step_chunk);
+        if (end < x.prompt_anchor && next_end > x.prompt_anchor) next_end = x.prompt_anchor;
+        const bool need_tail_for_next = (end < length) && ((next_end - end) < 2047);
+        const bool is_boundary = (end == x.prompt_anchor) || (end == length) || (end % 16384 == 0);
+        auto do_cp = [&]() {
+            const float* data = static_cast<const float*>(x.dflash_cap_buf.contents);
+            const size_t cap_rows = size_t(x.last_dflash_cap_len);
+            const size_t keep = std::min<size_t>(2047u, cap_rows);
+            x.checkpoint_from(data + (cap_rows - keep) * Impl::row, keep * Impl::row);
+        };
+        const bool cancelled_now = cancel && cancel->load(std::memory_order_relaxed);
+        bool did_cp = false;
+        if (is_boundary || need_tail_for_next || cancelled_now) {
+            do_cp();
+            did_cp = true;
+        }
         // A disconnect can arrive while the GPU is computing a whole
         // chunk. Preserve the RAM checkpoint for a yield, skip new I/O.
-        if (cancel && cancel->load(std::memory_order_relaxed)) return result;
-        if (x.cacheable(length) && x.store.stride>1 && end%PageStore::group==0 && end<length)
-            x.save_ssd_checkpoint(x.points.back(),0,true);
-        if (cancel && cancel->load(std::memory_order_relaxed)) return result;
+        if (cancelled_now) return result;
+        if (x.cacheable(length) && x.store.stride>1 && end%PageStore::group==0 && end<length) {
+            if (did_cp) x.save_ssd_checkpoint(x.points.back(),0,true);
+            else {
+                Impl::Snapshot stage_s{};
+                stage_s.pos = end;
+                x.save_ssd_checkpoint(stage_s,0,true);
+            }
+        }
+        if (cancel && cancel->load(std::memory_order_relaxed)) {
+            if (!did_cp) do_cp();
+            return result;
+        }
     }
-    if (want_logits && reused == int(tokens.size())) {
+    if (want_logits && reused == length) {
         auto& snap = x.points.back();
         std::memcpy(x.mixed_buf.contents, snap.hidden, sizeof(snap.hidden));
         auto cb = [x.queue commandBuffer];
@@ -1698,9 +1997,6 @@ StepResult Qwen4Engine::prefill_cached(const std::vector<int>& tokens, int& reus
         [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
         if (cb.error) throw std::runtime_error("Metal cached LM head failed");
     }
-    const auto& tail = x.points.back().tail;
-    std::memcpy(x.dflash_cap_buf.contents, tail.data(), tail.size() * sizeof(float));
-    x.last_dflash_cap_len = int(tail.size() / Impl::row);
     return result;
 }
 
@@ -1714,6 +2010,7 @@ void Qwen4Engine::validate_tokens(const std::vector<int>& tokens) const {
 StepResult Qwen4Engine::forward_greedy(const std::vector<int>& tokens, VerifyCallback verify_cb,
                                        bool capture_dflash, bool want_logits) {
     @autoreleasepool {
+        impl_->wait_pending_rollback();
         auto wall0 = std::chrono::steady_clock::now();
         double total_gpu_ms = 0.0;
         validate_tokens(tokens);
@@ -1791,6 +2088,7 @@ StepResult Qwen4Engine::forward_greedy(const std::vector<int>& tokens, VerifyCal
                     [enc endEncoding];
                     [cb commit];
                     [cb waitUntilCompleted];
+                    if (cb.error) throw std::runtime_error("Metal inference failed");
                     total_gpu_ms += (cb.GPUEndTime - cb.GPUStartTime) * 1e3;
                 } else {
                     id<MTLCommandBuffer> cb0 = [impl_->queue commandBufferWithUnretainedReferences];
@@ -1868,7 +2166,7 @@ StepResult Qwen4Engine::forward_greedy(const std::vector<int>& tokens, VerifyCal
                     impl_->bar(enc);
                     impl_->encode_hc_down_split4(enc, lw.attn_hc.down_inj, impl_->normed_buf, T);
                     impl_->bar(enc);
-                    impl_->encode_hc_up_mix(enc, lw.attn_hc.up, T, 1);
+                    impl_->encode_hc_up_mix(enc, lw.attn_hc.up, T, 1, 1);
                     impl_->bar(enc);
                     if (lw.is_linear) impl_->encode_deltanet(enc, lw, lc, T, eps);
                     else impl_->encode_qsa(enc, lw, lc, T, past_len, max_seq, eps);
@@ -1900,6 +2198,7 @@ StepResult Qwen4Engine::forward_greedy(const std::vector<int>& tokens, VerifyCal
             processed += chunk;
         }
         impl_->capture_dflash_active = false;
+        impl_->dflash_cap_end_pos = (capture_dflash && impl_->last_dflash_cap_len > 0) ? impl_->cur_pos : -1;
         res.next_token = ((const int*)impl_->out_tok_buf.contents)[0];
         res.max_logit = ((const float*)impl_->out_val_buf.contents)[0];
         res.gpu_ms = total_gpu_ms;
@@ -1914,6 +2213,7 @@ ProfileBreakdown Qwen4Engine::profile_decode_step(int token) {
 
 ProfileBreakdown Qwen4Engine::profile_batch(const std::vector<int>& tokens, bool run_all_lm_head) {
     @autoreleasepool {
+        impl_->wait_pending_rollback();
         validate_tokens(tokens);
         if (tokens.size() > size_t(run_all_lm_head ? 8 : cfg_.max_batch_tokens))
             throw std::invalid_argument("Invalid profile batch size");
@@ -1947,40 +2247,17 @@ ProfileBreakdown Qwen4Engine::profile_batch(const std::vector<int>& tokens, bool
             if (lw.has_ple) pb.ple_ms += timed([&](id<MTLComputeCommandEncoder> enc) { impl_->encode_ple(enc, T, eps); });
             pb.hc_norm_ms += timed([&](id<MTLComputeCommandEncoder> enc) { impl_->encode_hc_rms_g2048(enc, impl_->H_buf, lw.attn_hc.hc_norm, impl_->normed_buf, T, eps); });
             pb.hc_down_inj_ms += timed([&](id<MTLComputeCommandEncoder> enc) { impl_->encode_hc_down_split4(enc, lw.attn_hc.down_inj, impl_->normed_buf, T); });
-            pb.hc_up_mix_ms += timed([&](id<MTLComputeCommandEncoder> enc) { impl_->encode_hc_up_mix(enc, lw.attn_hc.up, T, 1); });
+            pb.hc_up_mix_ms += timed([&](id<MTLComputeCommandEncoder> enc) { impl_->encode_hc_up_mix(enc, lw.attn_hc.up, T, 1, 1); });
 
             if (lw.is_linear) {
-                pb.linear_proj_ms += timed([&](id<MTLComputeCommandEncoder> enc) { impl_->encode_q8_g64(enc, lw.lin_qkvzab, impl_->mixed_buf, impl_->qkvzab_buf, T); });
+                pb.linear_proj_ms += timed([&](id<MTLComputeCommandEncoder> enc) { impl_->encode_q8_g64(enc, lw.lin_qkvzab, impl_->mixed_buf, impl_->qkvzab_buf, T, T >= 17u); });
+                id<MTLBuffer> y_buf = nil;
                 pb.linear_conv_recur_ms += timed([&](id<MTLComputeCommandEncoder> enc) {
-                    id<MTLBuffer> cin = lc.conv_state[lc.conv_ping];
-                    id<MTLBuffer> cout = lc.conv_state[lc.conv_ping ^ 1];
-                    lc.conv_ping ^= 1;
-                    uint32_t save_h = 0u;
-                    [enc setComputePipelineState:impl_->p_deltanet_conv];
-                    [enc setBuffer:impl_->qkvzab_buf offset:0 atIndex:0]; [enc setBuffer:lw.lin_conv_w offset:0 atIndex:1];
-                    [enc setBuffer:cin offset:0 atIndex:2]; [enc setBuffer:cout offset:0 atIndex:3];
-                    [enc setBuffer:lw.lin_A_log offset:0 atIndex:4]; [enc setBuffer:lw.lin_dt_bias offset:0 atIndex:5];
-                    [enc setBuffer:impl_->conv_out_buf offset:0 atIndex:6]; [enc setBuffer:impl_->g_buf offset:0 atIndex:7];
-                    [enc setBuffer:impl_->beta_buf offset:0 atIndex:8]; [enc setBuffer:lc.verify_conv_hist offset:0 atIndex:9];
-                    [enc setBytes:&T length:4 atIndex:10]; [enc setBytes:&save_h length:4 atIndex:11];
-                    [enc dispatchThreadgroups:MTLSizeMake(64, T, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                    impl_->bar(enc);
-                    id<MTLBuffer> ssm_cur = lc.ssm_state[lc.ssm_ping];
-                    [enc setComputePipelineState:impl_->p_deltanet_recur];
-                    [enc setBuffer:impl_->conv_out_buf offset:0 atIndex:0]; [enc setBuffer:impl_->g_buf offset:0 atIndex:1];
-                    [enc setBuffer:impl_->beta_buf offset:0 atIndex:2]; [enc setBuffer:ssm_cur offset:0 atIndex:3];
-                    [enc setBuffer:ssm_cur offset:0 atIndex:4]; [enc setBuffer:impl_->attn_y_buf offset:0 atIndex:5];
-                    [enc setBytes:&T length:4 atIndex:6];
-                    [enc dispatchThreadgroups:MTLSizeMake(4, 32, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                    impl_->bar(enc);
-                    [enc setComputePipelineState:impl_->p_deltanet_norm];
-                    [enc setBuffer:impl_->attn_y_buf offset:0 atIndex:0]; [enc setBuffer:impl_->qkvzab_buf offset:0 atIndex:1];
-                    [enc setBuffer:lw.lin_norm_w offset:0 atIndex:2]; [enc setBytes:&eps length:4 atIndex:3];
-                    [enc dispatchThreadgroups:MTLSizeMake(32, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                    y_buf = impl_->encode_deltanet_core(enc, lw, lc, T, eps);
                 });
-                pb.linear_out_ms += timed([&](id<MTLComputeCommandEncoder> enc) { impl_->encode_out_hc_256(enc, lw.lin_out_proj, impl_->attn_y_buf, T); });
+                pb.linear_out_ms += timed([&](id<MTLComputeCommandEncoder> enc) { impl_->encode_out_hc_256(enc, lw.lin_out_proj, y_buf, T); });
             } else {
-                pb.full_proj_ms += timed([&](id<MTLComputeCommandEncoder> enc) { impl_->encode_q8_g64(enc, lw.attn_qkvi, impl_->mixed_buf, impl_->qkvzab_buf, T); });
+                pb.full_proj_ms += timed([&](id<MTLComputeCommandEncoder> enc) { impl_->encode_q8_g64(enc, lw.attn_qkvi, impl_->mixed_buf, impl_->qkvzab_buf, T, T >= 17u); });
                 pb.full_attn_ms += timed([&](id<MTLComputeCommandEncoder> enc) {
                     [enc setComputePipelineState:impl_->p_qsa_prep];
                     [enc setBuffer:impl_->qkvzab_buf offset:0 atIndex:0]; [enc setBuffer:lw.attn_q_norm offset:0 atIndex:1];
@@ -2144,7 +2421,8 @@ ProfileBreakdown Qwen4Engine::profile_batch(const std::vector<int>& tokens, bool
                 });
             } else {
                 uint32_t m64 = (T + 63u) / 64u;
-                uint32_t tile_m = 32u;
+                bool use_m16 = (T <= 512u);
+                uint32_t tile_m = use_m16 ? 16u : 32u;
                 uint32_t max_tiles = std::min(T * 8u, 256u) + (T * 8u) / tile_m;
                 pb.moe_router_ms += timed([&](id<MTLComputeCommandEncoder> enc) {
                     [enc setComputePipelineState:impl_->p_moe_router_m64];
@@ -2171,13 +2449,13 @@ ProfileBreakdown Qwen4Engine::profile_batch(const std::vector<int>& tokens, bool
                     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 });
                 pb.moe_gate_up_ms += timed([&](id<MTLComputeCommandEncoder> enc) {
-                    [enc setComputePipelineState:impl_->p_moe_gu_grp_m32];
+                    [enc setComputePipelineState:use_m16 ? impl_->p_moe_gu_grp_m16 : impl_->p_moe_gu_grp_m32];
                     [enc setBuffer:lw.moe_gu.w offset:0 atIndex:0]; [enc setBuffer:lw.moe_gu.s offset:0 atIndex:1]; [enc setBuffer:lw.moe_gu.b offset:0 atIndex:2];
                     [enc setBuffer:impl_->mixed_buf offset:0 atIndex:3]; [enc setBuffer:impl_->active_exps_buf offset:0 atIndex:4];
                     [enc setBuffer:impl_->num_active_buf offset:0 atIndex:5]; [enc setBuffer:impl_->exp_offset_buf offset:0 atIndex:6];
                     [enc setBuffer:impl_->exp_count_buf offset:0 atIndex:7]; [enc setBuffer:impl_->sorted_ts_buf offset:0 atIndex:8];
                     [enc setBuffer:impl_->moe_mid_buf offset:0 atIndex:9];
-                    [enc dispatchThreadgroups:MTLSizeMake(16, max_tiles, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    [enc dispatchThreadgroups:MTLSizeMake(use_m16 ? 16u : 32u, max_tiles, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
                     [enc setComputePipelineState:impl_->p_sh_down_flat_m64];
                     [enc setBuffer:lw.sh_down.w offset:0 atIndex:0]; [enc setBuffer:lw.sh_down.s offset:0 atIndex:1]; [enc setBuffer:lw.sh_down.b offset:0 atIndex:2];
                     [enc setBuffer:impl_->sh_mid_buf offset:0 atIndex:3]; [enc setBuffer:impl_->sh_scale_buf offset:0 atIndex:4];
@@ -2185,7 +2463,7 @@ ProfileBreakdown Qwen4Engine::profile_batch(const std::vector<int>& tokens, bool
                     [enc dispatchThreadgroups:MTLSizeMake(32, m64, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 });
                 pb.moe_down_sh_ms += timed([&](id<MTLComputeCommandEncoder> enc) {
-                    impl_->encode_grouped_down(enc,lw,T,max_tiles);
+                    impl_->encode_grouped_down(enc, lw, T, max_tiles, use_m16);
                 });
             }
         }
@@ -2232,11 +2510,15 @@ double Qwen4Engine::forward_batch_greedy(const std::vector<int>& tokens, std::ve
         impl_->capture_offset = 0;
         impl_->capture_dflash_active = capture_dflash;
         impl_->last_dflash_cap_len = capture_dflash ? (int)T : 0;
+        impl_->dflash_cap_end_pos = -1;
 
         std::memcpy(impl_->tok_ids_buf.contents, tokens.data(), T * sizeof(int));
         impl_->use_bar = true;
 
         id<MTLCommandBuffer> cb0 = [impl_->queue commandBufferWithUnretainedReferences];
+        if (impl_->pending_rb_cb) {
+            [cb0 encodeWaitForEvent:impl_->rb_ev value:impl_->rb_ev_val];
+        }
         id<MTLComputeCommandEncoder> enc0 = [cb0 computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
         [enc0 setComputePipelineState:impl_->p_embed];
         [enc0 setBuffer:impl_->embed_tokens.w offset:0 atIndex:0];
@@ -2276,6 +2558,7 @@ double Qwen4Engine::forward_batch_greedy(const std::vector<int>& tokens, std::ve
         [cb1 commit];
         [cb1 waitUntilCompleted];
         if (cb1.error || cb0.error) throw std::runtime_error("Metal verification failed");
+        impl_->wait_pending_rollback();
         impl_->capture_dflash_active = false;
         impl_->save_rollback_active = false;
         if (!save_rollback) impl_->cur_pos += (int)T;
@@ -2292,6 +2575,7 @@ const float* Qwen4Engine::logits_ptr() const {
 
 double Qwen4Engine::commit_verify(int accepted_tokens, const std::vector<int>& verify_tokens) {
     @autoreleasepool {
+        impl_->wait_pending_rollback();
         if (accepted_tokens < 1 || accepted_tokens > impl_->verify_T ||
             verify_tokens.size() != size_t(impl_->verify_T))
             throw std::invalid_argument("Invalid verification prefix");
@@ -2321,11 +2605,11 @@ double Qwen4Engine::commit_verify(int accepted_tokens, const std::vector<int>& v
             return 0.0;
         }
 
-        // 4. Exact GPU rollback for 1 <= k < verify_T (~0.35 ms total!):
+        // 4. Exact async GPU rollback for 1 <= k < verify_T (~0.25 ms overlapped with next draft_step!):
         //    - Copy ple_conv_hist[k-1] -> ple_conv_state
         //    - Copy verify_conv_hist[k-1] -> conv_state[conv_ping] for all 30 DeltaNet layers
         //    - Replay ONLY deltanet_recurrence for T=k from untouched ssm_state[ssm_ping] -> ssm_state[ssm_ping^1]!
-        id<MTLCommandBuffer> cb = [impl_->queue commandBufferWithUnretainedReferences];
+        id<MTLCommandBuffer> cb = [impl_->rb_queue commandBuffer];
         id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
         size_t ple_sz = 9 * 8192 * sizeof(float);
         [blit copyFromBuffer:impl_->ple_conv_hist sourceOffset:size_t(k - 1) * ple_sz
@@ -2360,10 +2644,11 @@ double Qwen4Engine::commit_verify(int accepted_tokens, const std::vector<int>& v
             }
         }
         [enc endEncoding];
+        uint64_t ev_next = ++impl_->rb_ev_val;
+        [cb encodeSignalEvent:impl_->rb_ev value:ev_next];
         [cb commit];
-        [cb waitUntilCompleted];
-        if (cb.error) throw std::runtime_error("Metal rollback failed");
-        return (cb.GPUEndTime - cb.GPUStartTime) * 1e3;
+        impl_->pending_rb_cb = cb;
+        return 0.0;
     }
 }
 
@@ -2377,5 +2662,40 @@ void* Qwen4Engine::lm_head_s_buf()const { return (__bridge void*)impl_->lm_head.
 void* Qwen4Engine::lm_head_b_buf()const { return (__bridge void*)impl_->lm_head.b; }
 void* Qwen4Engine::dflash_cap_buf()const{ return (__bridge void*)impl_->dflash_cap_buf; }
 int   Qwen4Engine::dflash_cap_len()const{ return impl_->last_dflash_cap_len; }
+int   Qwen4Engine::active_slot() const  { return impl_->active; }
+uint64_t Qwen4Engine::branch_uid() const{ return impl_->branch_uid; }
+int   Qwen4Engine::dflash_valid_pos() const { return impl_->dflash_valid_pos; }
+void  Qwen4Engine::set_dflash_valid_pos(int pos) { impl_->dflash_valid_pos = pos; }
+void  Qwen4Engine::wait_pending_rollback() { impl_->wait_pending_rollback(); }
+double Qwen4Engine::take_rollback_gpu_ms() {
+    double v = impl_->accum_rb_gpu_ms;
+    impl_->accum_rb_gpu_ms = 0.0;
+    return v;
+}
+int Qwen4Engine::load_dflash_tail(int max_rows, int& out_row_offset) {
+    auto& x = *impl_;
+    out_row_offset = 0;
+    if (max_rows <= 0 || x.points.empty()) {
+        x.last_dflash_cap_len = 0;
+        return 0;
+    }
+    const auto& tail = x.points.back().tail;
+    int avail = int(tail.size() / Impl::row);
+    int want = std::min(max_rows, avail);
+    if (want <= 0) {
+        x.last_dflash_cap_len = 0;
+        return 0;
+    }
+    if (x.dflash_cap_end_pos == x.cur_pos && x.last_dflash_cap_len >= want) {
+        out_row_offset = x.last_dflash_cap_len - want;
+        return want;
+    }
+    size_t n_floats = size_t(want) * Impl::row;
+    const float* src = tail.data() + (tail.size() - n_floats);
+    parallel_memcpy_floats(static_cast<float*>(x.dflash_cap_buf.contents), src, n_floats);
+    x.last_dflash_cap_len = want;
+    x.dflash_cap_end_pos = x.cur_pos;
+    return want;
+}
 
 } // namespace q4t

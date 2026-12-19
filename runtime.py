@@ -139,6 +139,10 @@ def pressure():
     return level.value
 
 
+class AgentRequestError(ValueError):
+    """Per-request error returned cleanly by the native engine without corrupting the stream."""
+
+
 class Worker:
     def __init__(self, encoder):
         self.encoder = encoder
@@ -288,9 +292,15 @@ class Worker:
             self.proc.send_signal(signal.SIGURG if stopped else sig)
 
     def generate(
-        self, job, ids, n, pulse, temp=0.0, top_p=1.0, top_k=0, seed=0, images=()
+        self, job, ids, n, pulse, temp=0.0, top_p=1.0, top_k=0, seed=None, images=()
     ):
-        self.queue.acquire(job, pulse)
+        try:
+            self.queue.acquire(job, pulse)
+        except (ConnectionError, OSError):
+            job.cancelled = True
+            with self.queue.cv:
+                self.cancels += 1
+            raise
         output = []
         try:
             while True:
@@ -299,7 +309,8 @@ class Worker:
                 reserve = "" if job.slot is None else f"R {job.slot} "
                 if job.anchor:
                     reserve = f"ANCHOR {job.anchor} " + reserve
-                hdr = f"{reserve}S {n - len(output)} 1 {temp:.6g} {top_p:.6g} {top_k} {seed} @{len(inputs)}\n"
+                seed_arg = -1 if seed is None else seed
+                hdr = f"{reserve}S {n - len(output)} 1 {temp:.6g} {top_p:.6g} {top_k} {seed_arg} @{len(inputs)}\n"
                 pipe = self.proc.stdin
                 pipe.write(hdr.encode())
                 pipe.write(array("i", inputs))
@@ -332,6 +343,8 @@ class Worker:
                         self.interrupt()
 
                 for line in self.lines(heartbeat, check):
+                    if line.startswith("ERR "):
+                        raise AgentRequestError(line[4:])
                     if line.startswith("SLOT "):
                         job.slot = int(line.split()[1])
                     if line.startswith("TOK "):
@@ -361,10 +374,17 @@ class Worker:
                     break
                 # Resume from the exact emitted tokens. The last bonus token has
                 # not yet entered the recurrent state, so it must be re-fed.
-                self.queue.acquire(job, pulse, resume=True)
+                try:
+                    self.queue.acquire(job, pulse, resume=True)
+                except (ConnectionError, OSError):
+                    job.cancelled = True
+                    break
             if not job.cancelled:
                 self.completed += 1
                 self.stops += int(job.stopped)
+        except AgentRequestError:
+            # Native engine rejected the request cleanly; keep the 35B process alive.
+            raise
         except BaseException:
             # Only the current owner can invalidate the native byte stream.
             if self.queue.active is job:
@@ -404,9 +424,15 @@ class Worker:
             pass
 
     def maintenance(self, cmd):
+        guard = getattr(self, "_idle_guard", None)
+        check = getattr(guard, "spec", None) if guard else None
         with self.queue.cv:
             if self.queue.active or self.queue.waiting:
                 return False
+            if check is not None:
+                used_seen, min_idle = check
+                if self.used != used_seen or CLOCK() - self.used < min_idle:
+                    return False
             self.queue.active = "maintenance"
         try:
             if self.proc:
@@ -451,21 +477,40 @@ class Worker:
             self.queue.release("maintenance")
 
     def unload_idle(self):
+        guard = getattr(self, "_idle_guard", None)
+        if guard is None:
+            guard = self._idle_guard = threading.local()
         while True:
             time.sleep(10)
-            if not self.proc:
-                continue
-            elapsed = CLOCK() - self.used
+            with self.queue.cv:
+                if not self.proc or self.queue.active or self.queue.waiting:
+                    continue
+                used = self.used
+                last_trim = self.last_trim
+                last_save = self.last_save
+                mem = self.mem
+                retry_save = self.retry_save
+                store_enabled = self.store.get("enabled")
+            now = CLOCK()
+            elapsed = now - used
             level = pressure()
+            cmd = None
+            min_idle = 0
             if level >= 4 and elapsed > 15:
-                self.maintenance("EVICT")
-            elif level >= 2 and elapsed > 10 and self.last_trim < self.used:
-                self.maintenance("DROP")
+                cmd, min_idle = "EVICT", 15
+            elif level >= 2 and elapsed > 10 and last_trim < used:
+                cmd, min_idle = "DROP", 10
             elif elapsed >= self.unload_after:
-                self.maintenance("UNLOAD")
-            elif (self.last_trim < self.used and elapsed >= self.trim_after
-                  and self.mem > self.trim_gib):
-                self.maintenance("PACK" if self.cold_int8 else "TRIM")
-            elif (elapsed >= self.save_after and self.last_save < self.used
-                  and CLOCK() >= self.retry_save and self.store.get("enabled")):
-                self.maintenance("IDLESAVE")
+                cmd, min_idle = "UNLOAD", self.unload_after
+            elif (last_trim < used and elapsed >= self.trim_after
+                  and mem > self.trim_gib):
+                cmd, min_idle = ("PACK" if self.cold_int8 else "TRIM"), self.trim_after
+            elif (elapsed >= self.save_after and last_save < used
+                  and now >= retry_save and store_enabled):
+                cmd, min_idle = "IDLESAVE", self.save_after
+            if cmd is not None:
+                guard.spec = (used, min_idle)
+                try:
+                    self.maintenance(cmd)
+                finally:
+                    guard.spec = None
