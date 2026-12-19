@@ -325,19 +325,27 @@ class Worker:
             with self.queue.cv:
                 self.cancels += 1
             raise
-        output = []
+        output = array("i")
+        decode_ms = 0.0
+        decode_tokens = 0
         try:
+            # Pack a long prompt once. On resume the native reader still sees
+            # one contiguous token stream, with the emitted suffix after it.
+            prompt = array("i", ids)
             while True:
                 self.start(pulse)
-                inputs = ids + output if output else ids
+                input_count = len(prompt) + len(output)
+                slice_tokens = 0
                 reserve = "" if job.slot is None else f"R {job.slot} "
                 if job.anchor:
                     reserve = f"ANCHOR {job.anchor} " + reserve
                 seed_arg = -1 if seed is None else seed
-                hdr = f"{reserve}S {n - len(output)} 1 {temp:.6g} {top_p:.6g} {top_k} {seed_arg} @{len(inputs)}\n"
+                hdr = f"{reserve}S {n - len(output)} 1 {temp:.6g} {top_p:.6g} {top_k} {seed_arg} @{input_count}\n"
                 pipe = self.proc.stdin
                 pipe.write(hdr.encode())
-                pipe.write(array("i", inputs))
+                pipe.write(prompt)
+                if output:
+                    pipe.write(output)
                 pipe.write(struct.pack("<II", 0x56345131, len(images)))
                 for key, gh, gw, patches in images:
                     pipe.write(struct.pack("<QIII", key, 1, gh, gw))
@@ -373,6 +381,7 @@ class Worker:
                     if line.startswith("SLOT "):
                         job.slot = int(line.split()[1])
                     if line.startswith("TOK "):
+                        slice_tokens += 1
                         if job.first is None:
                             job.first = CLOCK()
                         if job.cancelled or job.stopped:
@@ -382,11 +391,16 @@ class Worker:
                         yield output[-1]
                     if line.startswith("DONE "):
                         _, cached, ttft, decode, al, mem = line.split()
+                        # Each slice emits one prefill token before starting
+                        # its decode timer. Sum decode times across slices.
+                        if slice_tokens > 1:
+                            decode_tokens += slice_tokens - 1
+                            decode_ms += float(decode)
                         if job.cached is None:
                             job.cached = int(cached)
                         self.mem = float(mem)
                         print(
-                            f"prompt={len(inputs)} cached={cached} ttft_ms={ttft} decode_ms={decode} accepted={al} GB={mem} slot={job.slot}",
+                            f"prompt={input_count} cached={cached} ttft_ms={ttft} decode_ms={decode} accepted={al} GB={mem} slot={job.slot}",
                             flush=True,
                         )
                         break
@@ -425,6 +439,9 @@ class Worker:
                     prompt=job.length,
                     cached=job.cached or 0,
                     generated=job.generated,
+                    decode_tokens=decode_tokens,
+                    decode_ms=round(decode_ms, 3),
+                    decode_tps=round(decode_tokens * 1000 / decode_ms, 2) if decode_ms > 0 else None,
                     slot=job.slot,
                     slices=job.slices,
                     queue_ms=round(job.wait * 1000),

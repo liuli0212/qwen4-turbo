@@ -66,6 +66,7 @@ struct DFlash2Engine::Impl {
     id<MTLComputePipelineState> p_gqa = nil;
     id<MTLComputePipelineState> p_gqa_p1 = nil;
     id<MTLComputePipelineState> p_gqa_p2 = nil;
+    id<MTLComputePipelineState> p_lm_project = nil;
     id<MTLComputePipelineState> p_lm_top16_s1 = nil;
     id<MTLComputePipelineState> p_lm_top16_s2 = nil;
     id<MTLComputePipelineState> p_selector = nil;
@@ -106,6 +107,7 @@ struct DFlash2Engine::Impl {
     id<MTLBuffer> ctx_norm = nil;   // [2048, 2048] (hidden_norm output)
     id<MTLBuffer> ctx_kv = nil;     // [2048, 512]
     id<MTLBuffer> h_proj_buf = nil; // [8, 256]
+    id<MTLBuffer> lm_logits = nil; // [7, active vocabulary]
     id<MTLBuffer> lm_part_val = nil;// [8, 16384]
     id<MTLBuffer> lm_part_idx = nil;// [8, 16384]
     id<MTLBuffer> sk_part_buf = nil;// [16, 8, 2560] Split-K scratch
@@ -239,6 +241,25 @@ struct DFlash2Engine::Impl {
         }
     }
 
+    void encode_draft_head(id<MTLComputeCommandEncoder> enc, uint32_t proposals) {
+        uint32_t V = row_count, use_rows = V != vocab;
+        [enc setComputePipelineState:p_lm_project];
+        [enc setBuffer:lm_w offset:0 atIndex:0]; [enc setBuffer:lm_s offset:0 atIndex:1];
+        [enc setBuffer:lm_b offset:0 atIndex:2]; [enc setBuffer:norm_buf offset:0 atIndex:3];
+        [enc setBuffer:lm_logits offset:0 atIndex:4];
+        [enc setBytes:&V length:4 atIndex:5]; [enc setBytes:&proposals length:4 atIndex:6];
+        [enc setBuffer:rows offset:0 atIndex:7]; [enc setBytes:&use_rows length:4 atIndex:8];
+        [enc dispatchThreadgroups:MTLSizeMake((V + 31u) / 32u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        bar(enc);
+
+        [enc setComputePipelineState:p_lm_top16_s1];
+        [enc setBuffer:lm_logits offset:0 atIndex:0];
+        [enc setBuffer:lm_part_val offset:0 atIndex:1]; [enc setBuffer:lm_part_idx offset:0 atIndex:2];
+        [enc setBytes:&V length:4 atIndex:3]; [enc setBuffer:rows offset:0 atIndex:4];
+        [enc setBytes:&use_rows length:4 atIndex:5];
+        [enc dispatchThreads:MTLSizeMake(1024, proposals, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    }
+
     inline void bar(id<MTLComputeCommandEncoder> enc) {
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
     }
@@ -283,6 +304,7 @@ void DFlash2Engine::load(const std::string& draft_dir, const std::string& shader
         impl_->p_gqa           = impl_->make_pipe("df_gqa_attention");
         impl_->p_gqa_p1        = impl_->make_pipe("df_gqa_flash_p1");
         impl_->p_gqa_p2        = impl_->make_pipe("df_gqa_flash_p2");
+        impl_->p_lm_project    = impl_->make_pipe("df_lm_head_project");
         impl_->p_lm_top16_s1   = impl_->make_pipe("df_lm_head_top16_stage1");
         impl_->p_lm_top16_s2   = impl_->make_pipe("df_lm_head_top16_stage2");
         impl_->p_selector      = impl_->make_pipe("df_candidate_selector");
@@ -334,6 +356,7 @@ void DFlash2Engine::load(const std::string& draft_dir, const std::string& shader
         impl_->ctx_norm   = impl_->alloc_buf(2048 * 2048 * sizeof(float));
         impl_->ctx_kv     = impl_->alloc_buf(2048 * 512 * sizeof(float));
         impl_->h_proj_buf = impl_->alloc_buf(8 * 256 * sizeof(float));
+        impl_->lm_logits = impl_->alloc_buf(7 * Impl::vocab * sizeof(float));
         impl_->lm_part_val = impl_->alloc_buf(8 * 16384 * sizeof(float));
         impl_->lm_part_idx = impl_->alloc_buf(8 * 16384 * sizeof(int));
         impl_->sk_part_buf = impl_->alloc_buf(16 * 8 * 2560 * sizeof(float));
@@ -516,7 +539,6 @@ double DFlash2Engine::draft_step(int anchor_token, int num_new_ctx, std::vector<
                     [e dispatchThreads:MTLSizeMake(2048, L, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 });
             }
-            uint32_t V = impl_->row_count;
             t_misc += timed([&](id<MTLComputeCommandEncoder> e){
                 [e setComputePipelineState:impl_->p_rms];
                 [e setBuffer:impl_->x_buf offset:2048u*4u atIndex:0]; [e setBuffer:impl_->norm_w offset:0 atIndex:1];
@@ -524,15 +546,7 @@ double DFlash2Engine::draft_step(int anchor_token, int num_new_ctx, std::vector<
                 [e dispatchThreadgroups:MTLSizeMake(prop_len, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             });
             t_lm1 += timed([&](id<MTLComputeCommandEncoder> e){
-                [e setComputePipelineState:impl_->p_lm_top16_s1];
-                [e setBuffer:impl_->rows offset:0 atIndex:8];
-                [e setBuffer:impl_->lm_w offset:0 atIndex:0]; [e setBuffer:impl_->lm_s offset:0 atIndex:1];
-                [e setBuffer:impl_->lm_b offset:0 atIndex:2]; [e setBuffer:impl_->norm_buf offset:0 atIndex:3];
-                [e setBuffer:impl_->lm_part_val offset:0 atIndex:4]; [e setBuffer:impl_->lm_part_idx offset:0 atIndex:5];
-                [e setBytes:&V length:4 atIndex:6]; [e setBytes:&prop_len length:4 atIndex:7];
-                uint32_t use_rows = V != Impl::vocab;
-        [e setBytes:&use_rows length:4 atIndex:9];
-        [e dispatchThreadgroups:MTLSizeMake(1024, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                impl_->encode_draft_head(e, prop_len);
                 impl_->encode_bf16_gemm(e, impl_->sel_hproj_w, impl_->norm_buf, 0, impl_->h_proj_buf, 256u, 2048u, prop_len);
             });
             t_lm2_sel += timed([&](id<MTLComputeCommandEncoder> e){
@@ -550,7 +564,7 @@ double DFlash2Engine::draft_step(int anchor_token, int num_new_ctx, std::vector<
             });
             double sum = t_fc + t_kv + t_convp + t_qkv + t_gqa + t_o + t_gu + t_down + t_lm1 + t_lm2_sel + t_misc;
             printf("\n=== DFLASH2 DRAFT_STEP PROFILE (S=%u, SUM=%.3f ms) ===\n", S, sum);
-            printf("  fc (42MB)       : %.3f ms\n  ctx_kv (5x 2MB) : %.3f ms\n  conv_p (10x 2MB): %.3f ms\n  qkv (5x 10.5MB) : %.3f ms\n  gqa+rope (5x)   : %.3f ms\n  o_proj (5x 8MB) : %.3f ms\n  mlp_gu (5x 50MB): %.3f ms\n  mlp_dn (5x 25MB): %.3f ms\n  lm_top16_s1(540): %.3f ms\n  lm_s2+sel       : %.3f ms\n  misc (rms+gdc)  : %.3f ms\n\n",
+            printf("  fc (42MB)       : %.3f ms\n  ctx_kv (5x 2MB) : %.3f ms\n  conv_p (10x 2MB): %.3f ms\n  qkv (5x 10.5MB) : %.3f ms\n  gqa+rope (5x)   : %.3f ms\n  o_proj (5x 8MB) : %.3f ms\n  mlp_gu (5x 50MB): %.3f ms\n  mlp_dn (5x 25MB): %.3f ms\n  lm_project+top16: %.3f ms\n  lm_s2+sel       : %.3f ms\n  misc (rms+gdc)  : %.3f ms\n\n",
                    t_fc, t_kv, t_convp, t_qkv, t_gqa, t_o, t_gu, t_down, t_lm1, t_lm2_sel, t_misc);
             commit_bank();
             out_draft7.resize(7);
@@ -697,18 +711,8 @@ double DFlash2Engine::draft_step(int anchor_token, int num_new_ctx, std::vector<
         [enc dispatchThreadgroups:MTLSizeMake(prop_len, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         impl_->bar(enc);
 
-        // 4. CONCURRENT: Single-pass lm_head Top-16 for 7 tokens AND CandidateSelector hidden_projection!
-        uint32_t V = impl_->row_count;
-        [enc setComputePipelineState:impl_->p_lm_top16_s1];
-        [enc setBuffer:impl_->rows offset:0 atIndex:8];
-        [enc setBuffer:impl_->lm_w offset:0 atIndex:0]; [enc setBuffer:impl_->lm_s offset:0 atIndex:1];
-        [enc setBuffer:impl_->lm_b offset:0 atIndex:2]; [enc setBuffer:impl_->norm_buf offset:0 atIndex:3];
-        [enc setBuffer:impl_->lm_part_val offset:0 atIndex:4]; [enc setBuffer:impl_->lm_part_idx offset:0 atIndex:5];
-        [enc setBytes:&V length:4 atIndex:6]; [enc setBytes:&prop_len length:4 atIndex:7];
-        uint32_t use_rows = V != Impl::vocab;
-        [enc setBytes:&use_rows length:4 atIndex:9];
-        [enc dispatchThreadgroups:MTLSizeMake(1024, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-
+        // 4. Score the draft vocabulary and select partial candidates.
+        impl_->encode_draft_head(enc, prop_len);
         impl_->encode_bf16_gemm(enc, impl_->sel_hproj_w, impl_->norm_buf, 0, impl_->h_proj_buf, 256u, 2048u, prop_len);
         impl_->bar(enc);
 

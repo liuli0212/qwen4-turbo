@@ -47,6 +47,8 @@ qwen-turbo-status --dashboard
 
 面板只在本机临时端口运行，按 Ctrl+C 关闭。统计最近 40 个请求，重启接口服务后清零。首 token 计时包含排队，可能先产生推理或工具参数。内存显示引擎最近一次报告的物理占用。磁盘占用由服务按实际缓存目录统计各版本分段、状态、索引与临时文件的逻辑大小。完成数包含命中停止词的请求，停止词与取消分开显示。一次工具重试对应两次模型生成。
 
+“解码 token/s”按引擎时间计，排除排队、首 token 和其他请求占用的时间。每次让出 GPU 再恢复都会开启一个新计算段。每段首 token 来自预填充，余下的原始 token 才计入解码。按所有计算段的解码总量除以解码总时间计算，包含推理、工具和停止标记。没有可计时的解码时显示横线。JSON 明细字段为 `decode_tokens`、`decode_ms` 和 `decode_tps`。
+
 ### SSD 写入量
 
 命令行与面板均显示两组数据。接口 `/v1/metrics` 的 `writes.cache` 和 `writes.ssd` 返回字节，`policy` 返回当前服务参数。统计以本机日期为准，显示的 MB、GB、TB 按十进制换算。
@@ -73,7 +75,7 @@ tail -n 15 ~/.hermes/logs/qwen-turbo.log
 launchctl print gui/$(id -u)/local.qwen4.turbo
 ```
 
-服务由当前用户的 LaunchAgent 管理，登录时启动。经过测试的运行副本位于 `~/.local/share/qwen4-turbo/20261219-224521/`。Antigravity 工程改动不会实时替换它。升级时需要一起发布二进制、Python 接口和全部着色器，避免参数布局不匹配。重启会中断正在运行的任务并清空内存缓存，空闲时可执行 `launchctl kickstart -k gui/$(id -u)/local.qwen4.turbo`。
+服务由当前用户的 LaunchAgent 管理，登录时启动。经过测试的运行副本位于 `~/.local/share/qwen4-turbo/20261219-232449/`。Antigravity 工程改动不会实时替换它。升级时需要一起发布二进制、Python 接口和全部着色器，避免参数布局不匹配。重启会中断正在运行的任务并清空内存缓存，空闲时可执行 `launchctl kickstart -k gui/$(id -u)/local.qwen4.turbo`。
 
 切回原模型直接使用 `hermes`。要停用本地服务，可在没有任务时执行下列第一行。第二行可恢复启动。
 
@@ -82,7 +84,7 @@ launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/local.qwen4.turbo.plist
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.qwen4.turbo.plist
 ```
 
-Hermes 原配置备份为 `~/.hermes/config.pre-qwen-turbo-20261218-164508.yaml`。合并前的 Gemini 工程及启动配置备份在 `../qwen4-turbo-gemini-20261218-220715/`。该备份包含尚未修复的着色器，供比对源码使用。前一轮缓存升级前的工程与服务配置位于 `../qwen4-turbo-before-branches-20261218-221732/`。12 月 19 日首次发布的备份在相邻目录 `../qwen4-turbo-before-daily-20261219-070629/`。上次持久化升级前的工程、启动配置和状态命令备份位于 `../qwen4-turbo-before-balanced-20261219-075228/`。评审修复前的工程、启动配置和状态命令位于 `../qwen4-turbo-before-reviewed-20261219-123156/`。上轮提速前的工程和启动配置备份位于 `../qwen4-turbo-before-speed-20261219-193408/`，其中包含 Gemini 的改动。长上下文升级前的工程、启动配置和状态命令备份位于 `../qwen4-turbo-before-long-20261219-224521/`。上一版运行副本仍在 `~/.local/share/qwen4-turbo/20261219-193408/`。不要直接覆盖后续的 Hermes 配置更改。
+Hermes 原配置备份为 `~/.hermes/config.pre-qwen-turbo-20261218-164508.yaml`。合并前的 Gemini 工程及启动配置备份在 `../qwen4-turbo-gemini-20261218-220715/`。该备份包含尚未修复的着色器，供比对源码使用。前一轮缓存升级前的工程与服务配置位于 `../qwen4-turbo-before-branches-20261218-221732/`。12 月 19 日首次发布的备份在相邻目录 `../qwen4-turbo-before-daily-20261219-070629/`。上次持久化升级前的工程、启动配置和状态命令备份位于 `../qwen4-turbo-before-balanced-20261219-075228/`。评审修复前的工程、启动配置和状态命令位于 `../qwen4-turbo-before-reviewed-20261219-123156/`。上轮提速前的工程和启动配置备份位于 `../qwen4-turbo-before-speed-20261219-193408/`，其中包含 Gemini 的改动。长上下文升级前的工程、启动配置和状态命令备份位于 `../qwen4-turbo-before-long-20261219-224521/`。上一版运行副本仍在 `~/.local/share/qwen4-turbo/20261219-193408/`。解码升级前的备份位于 `../qwen4-turbo-before-decode-20261219-232449/`，其运行副本为 `~/.local/share/qwen4-turbo/20261219-224521/`。不要直接覆盖后续的 Hermes 配置更改。
 
 ## 在工程目录内复测
 
@@ -116,6 +118,18 @@ clang++ -std=c++20 tests/stage_lease.cpp -o /tmp/q4-stage-lease && /tmp/q4-stage
 
 review_cache 验证恢复点和中断，review_api 验证图像切换及停止词，retry_api 在临时本机服务中模拟首次校验失败并检验下一轮工具结果复用。balanced_cache 和 idle_api 在临时目录另启引擎测试保存与重启，idle_api 还检查本机 SMART 采样。Metal、test_agent、test_stability 和 page_store 测试会另启引擎，protocol_extended 只测试协议，idle_policy 用模拟时钟验证回收策略。接口和 Hermes 测试访问正在运行的服务。scheduler 会清理运行缓存，建议在独立测试服务上运行。断流测试会中止一条流式回复并核对后续请求。Hermes 测试在临时目录用随机值验证真实读文件和恢复会话，默认只加载文件工具，加入 --default-tools 后使用日常工具集。`hermes_copy.py` 在临时目录验证读取源文件、写入副本和复读核对。可选的 `tests/long_api.py` 用本机 Hermes 虚拟环境运行，首次处理可能用时数分钟。它分别记录首轮、追加和重放的结果，用于检验容量与缓存。
 
+
+### 长上下文解码复测
+
+以下三项独立运行。第一项无需加载模型。第二项用合成权重校验词表投影、分块边界和同分选择。第三项启动独立引擎，使用合成日志，禁用磁盘恢复点。长测试会占用 GPU，建议在服务空闲时运行。
+
+```bash
+~/.hermes/hermes-agent/venv/bin/python tests/decode_metrics.py
+clang++ -std=c++20 -O2 -fobjc-arc -framework Foundation -framework Metal tests/draft_head.mm -o /tmp/draft_head && /tmp/draft_head
+~/.hermes/hermes-agent/venv/bin/python bench/long_decode.py --tokens 208000 --generate 384 --repeats 2
+```
+
+使用 `--binary` 指向另一个运行目录的可执行文件即可复测其他版本。每个目录应包含匹配的着色器。对照时检查输入长度、命中量和输出的 SHA-256。基准固定生成长度，若 `eos` 非空，代表模型已提前给出结束标记。不要将这类结果当作正常完整回答的速度。
 
 ### 同机长上下文和并发测试
 

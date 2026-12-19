@@ -32,7 +32,7 @@ i.extra{background:#6998ed}.legend{color:#6ae6c4}.blue{color:#89b4ff}footer{font
 </div>
 <div class="box"><section><h2>最近 40 次输入</h2><span><span class="legend">● 已复用</span>　<span class="blue">● 新计算</span></span></section><div id="graph"></div><footer id="rate"></footer></div>
 <div class="box"><section><h2>请求明细</h2><label id="totals"></label></section>
-<table><thead><tr><th>请求</th><th>输入</th><th>复用</th><th>输出</th><th>排队</th><th>首 token</th><th>总耗时</th><th>计算段数</th></tr></thead><tbody id="rows"></tbody></table></div>
+<table><thead><tr><th>请求</th><th>输入</th><th>复用</th><th>输出</th><th>排队</th><th>首 token</th><th title="每段首 token 之后的生成速度，按解码总时间计算">解码 token/s</th><th>总耗时</th><th>计算段数</th></tr></thead><tbody id="rows"></tbody></table></div>
 <footer id="detail"></footer>
 <script>
 const el=id=>document.getElementById(id),fmt=n=>n.toLocaleString('zh-CN'),ms=t=>t==null?'—':t>=1000?(t/1000).toFixed(2)+' s':t+' ms';
@@ -67,7 +67,7 @@ try{
  el('graph').innerHTML=data.map(d=>{count+=d.prompt;hit+=d.cached;return '<div class="bar" title="'+fmt(d.cached)+' / '+fmt(d.prompt)+'"><i style="height:'+100*d.cached/peak+'%"></i><i class="extra" style="height:'+100*(d.prompt-d.cached)/peak+'%"></i></div>'}).join('');
  el('rate').textContent=count?'输入复用率 '+(100*hit/count).toFixed(1)+'%　·　单次最高 '+fmt(peak)+' token':'暂无请求';
  el('totals').textContent='停止词 '+s.stopped+'　异常 '+s.errors+'　取消 '+s.cancelled+'　无效工具组 '+s.invalid_calls;
- el('rows').innerHTML=data.slice().reverse().map((d,i)=>'<tr>'+[d.cancelled?'已取消':d.stopped?'停止词':i?'前 '+i+' 次':'最近',fmt(d.prompt),fmt(d.cached),fmt(d.generated),ms(d.queue_ms),ms(d.first_ms),ms(d.total_ms),d.slices].map(v=>'<td>'+v+'</td>').join('')+'</tr>').join('');
+ el('rows').innerHTML=data.slice().reverse().map((d,i)=>'<tr>'+[d.cancelled?'已取消':d.stopped?'停止词':i?'前 '+i+' 次':'最近',fmt(d.prompt),fmt(d.cached),fmt(d.generated),ms(d.queue_ms),ms(d.first_ms),d.decode_tps==null?'—':d.decode_tps.toFixed(1),ms(d.total_ms),d.slices].map(v=>'<td>'+v+'</td>').join('')+'</tr>').join('');
  el('detail').textContent='仅本机　·　刷新于 '+new Date().toLocaleTimeString()+'　·　磁盘恢复 '+fmt(s.store.restored_tokens||0)+' token　·　缓存异常 '+(s.store.errors||0)+'　·　内存取自最近一次引擎报告';
 }catch{el('state').textContent='连接中断，将重试'}
 setTimeout(refresh,2500)}

@@ -60,11 +60,12 @@ def console(s):
     else:
         print("整机 SSD    暂无 SMART 采样")
     print(
-        "   输入量     复用量    生成量   排队 ms   首个 token ms    总耗时 ms   分段"
+        "   输入量     复用量    生成量   排队 ms   首个 token ms  解码 token/s    总耗时 ms   分段"
     )
     for r in s["recent"][-10:]:
+        speed = "-" if r.get("decode_tps") is None else f"{r['decode_tps']:.1f}"
         print(
-            f"{r['prompt']:9,} {r['cached']:10,} {r['generated']:8,} {r['queue_ms']:9} {str(r['first_ms'] or '-'):14} {r['total_ms']:12} {r['slices']:5}"
+            f"{r['prompt']:9,} {r['cached']:10,} {r['generated']:8,} {r['queue_ms']:9} {str(r['first_ms'] or '-'):14} {speed:12} {r['total_ms']:12} {r['slices']:5}"
         )
 
 

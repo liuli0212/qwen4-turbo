@@ -573,29 +573,76 @@ kernel void df_gqa_attention(
 }
 
 // ============================================================================
-// 8. Full-Vocab (248,320 rows!) Single-Pass Q8_g64 LM Head Top-16 for T_out = 7! (~0.95 ms!)
-//    Stage 1: Grid: (1024, 1, 1), TG: (128, 1, 1) -> 4 simdgroups x 8 rows = 32 rows/blk,
-//    8 blks/TG = 256 contiguous rows/TG, keeps exact Top-16 in registers!
+// 8. Project 32 vocabulary rows per group, then select 16 candidates per
+// partition. Separate dispatches keep the SIMD groups doing matrix work
+// from waiting on a serial selection after every tile.
 // ============================================================================
-kernel void df_lm_head_top16_stage1(
+kernel void df_lm_head_project(
     device const uint4* W [[buffer(0)]],        // [V, 128] uint4
     device const bfloat* S [[buffer(1)]],       // [V, 32]
     device const bfloat* B [[buffer(2)]],       // [V, 32]
     device const float* X [[buffer(3)]],        // [T_out, 2048] (starts at pos 1!)
-    device float* part_val [[buffer(4)]],       // [T_out, 1024, 16]
-    device int* part_idx [[buffer(5)]],         // [T_out, 1024, 16]
-    constant uint& V [[buffer(6)]],
-    constant uint& T_out [[buffer(7)]],         // 7
-    device const uint* rows [[buffer(8)]],
-    constant uint& use_rows [[buffer(9)]],
+    device float* logits [[buffer(4)]],         // [T_out, V]
+    constant uint& V [[buffer(5)]],
+    constant uint& T_out [[buffer(6)]],         // 7
+    device const uint* rows [[buffer(7)]],
+    constant uint& use_rows [[buffer(8)]],
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
-    uint tg_x [[threadgroup_position_in_grid]]  // 0..1023
+    uint tg_x [[threadgroup_position_in_grid]]  // tile of 32 vocabulary rows
 ) {
     threadgroup half As[8][64];
     threadgroup half Bs[32][64];
     threadgroup float Cs[8][32];
 
+    uint n0 = tg_x * 32u;
+    uint b_r = tid >> 2, b_c = (tid & 3u) << 4;
+    uint row = n0 + b_r;
+    // Padded columns can use row zero. They are never written to logits.
+    uint gn = row < V ? (use_rows ? rows[row] : row) : 0u;
+    simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    for (uint g = 0; g < 32u; ++g) {
+        uint k0 = g << 6;
+        uint a_r = tid >> 4, a_c = (tid & 15u) << 2;
+        *(threadgroup half4*)(&As[a_r][a_c]) = a_r < T_out ?
+            half4(*(device const float4*)(X + a_r * 2048u + k0 + a_c)) : half4(0.0h);
+        uint4 w = W[gn * 128u + (g << 2) + (tid & 3u)];
+        half sc = half(float(S[gn * 32u + g])), bi = half(float(B[gn * 32u + g]));
+        *(threadgroup half4*)(&Bs[b_r][b_c + 0])  = half4(as_type<uchar4>(w.x)) * sc + bi;
+        *(threadgroup half4*)(&Bs[b_r][b_c + 4])  = half4(as_type<uchar4>(w.y)) * sc + bi;
+        *(threadgroup half4*)(&Bs[b_r][b_c + 8])  = half4(as_type<uchar4>(w.z)) * sc + bi;
+        *(threadgroup half4*)(&Bs[b_r][b_c + 12]) = half4(as_type<uchar4>(w.w)) * sc + bi;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint ks = 0; ks < 64u; ks += 8u) {
+            simdgroup_half8x8 a, b;
+            simdgroup_load(a, &As[0][ks], 64);
+            simdgroup_load(b, &Bs[sg * 8u][ks], 64, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(acc, a, b, acc);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    simdgroup_store(acc, &Cs[0][sg * 8u], 32);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint i = tid; i < T_out * 32u; i += 128) {
+        uint t = i / 32, col = i % 32;
+        if (n0 + col < V) logits[t * V + n0 + col] = Cs[t][col];
+    }
+}
+
+// Keep the original 1024 partitions and insertion order, including ties.
+// Each thread now owns one partition for a single proposal position.
+kernel void df_lm_head_top16_stage1(
+    device const float* logits [[buffer(0)]],
+    device float* part_val [[buffer(1)]],
+    device int* part_idx [[buffer(2)]],
+    constant uint& V [[buffer(3)]],
+    device const uint* rows [[buffer(4)]],
+    constant uint& use_rows [[buffer(5)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint tg_x = gid.x, tid = gid.y;
     float tv[16];
     int   ti[16];
     for (uint k = 0; k < 16u; ++k) { tv[k] = -3.4028234e38f; ti[k] = 0; }
@@ -606,72 +653,21 @@ kernel void df_lm_head_top16_stage1(
     uint b_start = (tg_x * total_blks) / 1024u;
     uint b_end   = ((tg_x + 1u) * total_blks) / 1024u;
 
-    uint a_r = tid >> 4, a_c = (tid & 15u) << 2; // 128 threads -> 8 rows x 16 float4!
-    uint b_r = tid >> 2, b_c = (tid & 3u) << 4;  // 128 threads -> 32 rows x 4 uint4!
-
-    for (uint blk = b_start; blk < b_end; ++blk) {
-        uint n0 = blk * 32u;
-        uint gn = (n0 + b_r < V) ? (use_rows ? rows[n0 + b_r] : (n0 + b_r)) : 0u;
-        simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-
-        for (uint g = 0; g < 32u; ++g) {
-            uint k0 = g << 6;
-            if (a_r < T_out) {
-                float4 xv = *(device const float4*)(X + a_r * 2048u + k0 + a_c);
-                *(threadgroup half4*)(&As[a_r][a_c]) = half4(xv);
-            } else {
-                *(threadgroup half4*)(&As[a_r][a_c]) = half4(0.0h);
+    for (uint vid = b_start * 32u; vid < min(V, b_end * 32u); ++vid) {
+        float val = logits[tid * V + vid];
+        if (val > min_v) {
+            tv[min_p] = val;
+            ti[min_p] = int(use_rows ? rows[vid] : vid);
+            float nm = tv[0]; uint np = 0u;
+            for (uint k = 1u; k < 16u; ++k) {
+                if (tv[k] < nm) { nm = tv[k]; np = k; }
             }
-            if (n0 + b_r < V) {
-                uint4 w = W[gn * 128u + (g << 2) + (tid & 3u)];
-                half sc = half(float(S[gn * 32u + g])), bi = half(float(B[gn * 32u + g]));
-                *(threadgroup half4*)(&Bs[b_r][b_c + 0])  = half4(as_type<uchar4>(w.x)) * sc + bi;
-                *(threadgroup half4*)(&Bs[b_r][b_c + 4])  = half4(as_type<uchar4>(w.y)) * sc + bi;
-                *(threadgroup half4*)(&Bs[b_r][b_c + 8])  = half4(as_type<uchar4>(w.z)) * sc + bi;
-                *(threadgroup half4*)(&Bs[b_r][b_c + 12]) = half4(as_type<uchar4>(w.w)) * sc + bi;
-            } else {
-                *(threadgroup half4*)(&Bs[b_r][b_c + 0])  = half4(0.0h);
-                *(threadgroup half4*)(&Bs[b_r][b_c + 4])  = half4(0.0h);
-                *(threadgroup half4*)(&Bs[b_r][b_c + 8])  = half4(0.0h);
-                *(threadgroup half4*)(&Bs[b_r][b_c + 12]) = half4(0.0h);
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            #pragma unroll
-            for (uint ks = 0; ks < 64u; ks += 8u) {
-                simdgroup_half8x8 a, b;
-                simdgroup_load(a, &As[0][ks], 64);
-                simdgroup_load(b, &Bs[sg * 8u][ks], 64, ulong2(0, 0), true);
-                simdgroup_multiply_accumulate(acc, a, b, acc);
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+            min_v = nm; min_p = np;
         }
-        simdgroup_store(acc, &Cs[0][sg * 8u], 32);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        if (tid < T_out) {
-            for (uint c = 0; c < 32u; ++c) {
-                uint vid = n0 + c;
-                if (vid >= V) break;
-                float val = Cs[tid][c];
-                if (val > min_v) {
-                    tv[min_p] = val;
-                    ti[min_p] = int(use_rows ? rows[vid] : vid);
-                    float nm = tv[0]; uint np = 0u;
-                    for (uint k = 1u; k < 16u; ++k) {
-                        if (tv[k] < nm) { nm = tv[k]; np = k; }
-                    }
-                    min_v = nm; min_p = np;
-                }
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-
-    if (tid < T_out) {
-        device float* pv = part_val + (tid * 1024u + tg_x) * 16u;
-        device int*   pi = part_idx + (tid * 1024u + tg_x) * 16u;
-        for (uint k = 0; k < 16u; ++k) { pv[k] = tv[k]; pi[k] = ti[k]; }
-    }
+    device float* pv = part_val + (tid * 1024u + tg_x) * 16u;
+    device int*   pi = part_idx + (tid * 1024u + tg_x) * 16u;
+    for (uint k = 0; k < 16u; ++k) { pv[k] = tv[k]; pi[k] = ti[k]; }
 }
 
 // Stage 2: Exact Global Top-16 per token across 1024*16 = 16384 candidates (Grid: (T_out, 1, 1), TG: (256, 1, 1))
