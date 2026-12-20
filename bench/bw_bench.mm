@@ -2,18 +2,30 @@
 #import <Metal/Metal.h>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <vector>
 #include <algorithm>
 
-int main() {
+int main(int argc, char** argv) {
     @autoreleasepool {
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         printf("GPU: %s\n", [[dev name] UTF8String]);
         printf("Max recommended working set: %.2f GB\n", dev.recommendedMaxWorkingSetSize / 1e9);
 
         NSError* err = nil;
-        NSString* src = [NSString stringWithContentsOfFile:@"/Users/liuli/.gemini/antigravity/scratch/qwen4-turbo/bench/bw_bench.metal"
-                                                  encoding:NSUTF8StringEncoding error:&err];
+        auto exe_dir = std::filesystem::weakly_canonical(argv[0]).parent_path();
+        NSString* src = nil;
+        for (const auto& cand : {exe_dir / "bw_bench.metal", exe_dir / "bench" / "bw_bench.metal",
+                                 std::filesystem::path("bench/bw_bench.metal"), std::filesystem::path("bw_bench.metal")}) {
+            if (std::filesystem::exists(cand)) {
+                src = [NSString stringWithContentsOfFile:[NSString stringWithUTF8String:cand.c_str()] encoding:NSUTF8StringEncoding error:&err];
+                break;
+            }
+        }
+        if (!src) {
+            fprintf(stderr, "Metal source not found: %s\n", err ? [[err localizedDescription] UTF8String] : "bw_bench.metal");
+            return 1;
+        }
         MTLCompileOptions* opts = [MTLCompileOptions new];
         opts.fastMathEnabled = YES;
         id<MTLLibrary> lib = [dev newLibraryWithSource:src options:opts error:&err];

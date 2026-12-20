@@ -31,13 +31,13 @@ from tokenizers.decoders import DecodeStream
 
 ROOT = Path(__file__).resolve().parent
 MODEL = "Qwen4-35B-A3B-oQ6e-mtp"
-DIR = Path.home() / ".omlx/models/mlx-community" / MODEL
+DIR = Path(os.getenv("Q4_MODEL_DIR") or (Path.home() / ".omlx/models/mlx-community" / MODEL)).expanduser()
 LIMIT = 524288
 TITLE_MAX_TOKENS = 256
 DEFAULT_MAX_TOKENS = max(1, int(os.getenv("Q4_DEFAULT_MAX_TOKENS", "32768")))
 END = (248044, 248046)
 PORT = int(os.getenv("Q4_PORT", "8317"))
-KEY = Path.home() / ".hermes/qwen-turbo.key"
+KEY = Path(os.getenv("Q4_API_KEY_FILE") or (Path.home() / ".hermes/qwen-turbo.key")).expanduser()
 
 
 def default_max_tokens(prompt_len, tools, task):
@@ -170,8 +170,11 @@ class Encoder:
         sys.modules[spec.name] = mod
         spec.loader.exec_module(mod)
         self.chat = mod.Qwen4ChatEncoder(self)
+        tok_path = DIR / "tokenizer-compat/tokenizer.json"
+        if not tok_path.is_file():
+            tok_path = DIR / "tokenizer.json"
         self.tok, self.data = [
-            Tokenizer.from_file(str(DIR / "tokenizer-compat/tokenizer.json"))
+            Tokenizer.from_file(str(tok_path))
             for _ in range(2)
         ]
         self.data.encode_special_tokens = True

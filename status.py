@@ -2,10 +2,10 @@
 
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import argparse, json, secrets, sys, time, webbrowser
+import argparse, json, os, secrets, sys, time, webbrowser
 
-BASE = "http://127.0.0.1:8317/v1"
-KEY = Path.home() / ".hermes/qwen-turbo.key"
+BASE = f"http://127.0.0.1:{int(os.getenv('Q4_PORT', '8317'))}/v1"
+KEY = Path(os.getenv("Q4_API_KEY_FILE") or (Path.home() / ".hermes/qwen-turbo.key")).expanduser()
 _client = None
 
 

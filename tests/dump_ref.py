@@ -13,9 +13,10 @@ from mlx_vlm.models.qwen4_exp.language import LanguageModel as Qwen4LanguageMode
 from mlx_vlm.speculative.drafters.dflash2.dflash2 import DFlash2DraftModel
 from mlx_vlm.speculative.drafters.dflash2.config import DFlash2Config
 
-MODEL_DIR = "/Users/liuli/.omlx/models/mlx-community/Qwen4-35B-A3B-oQ6e-mtp"
-DFLASH_DIR = "/Users/liuli/.omlx/models/RadixArk/Qwen4-35B-A3B-Dflash2"
-OUT_DIR = "/Users/liuli/.gemini/antigravity/scratch/qwen4-turbo/tests/ref_data"
+_MODELS_ROOT = Path.home() / ".omlx/models"
+MODEL_DIR = os.getenv("Q4_MODEL_DIR") or str(_MODELS_ROOT / "mlx-community/Qwen4-35B-A3B-oQ6e-mtp")
+DFLASH_DIR = os.getenv("Q4_DRAFT_DIR") or str(_MODELS_ROOT / "RadixArk/Qwen4-35B-A3B-Dflash2")
+OUT_DIR = str(Path(__file__).resolve().parent / "ref_data")
 os.makedirs(OUT_DIR, exist_ok=True)
 
 print("Loading Qwen4-35B-A3B-oQ6e-mtp...")

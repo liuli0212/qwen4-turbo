@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Interactive / single-prompt streaming CLI for qwen4-turbo (Apple M4 Max native Metal engine)."""
+"""Interactive / single-prompt streaming CLI for qwen4-turbo (Apple Silicon native Metal engine)."""
 import argparse
 import os
 import subprocess
@@ -7,20 +7,35 @@ import sys
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 BINARY = os.path.join(SCRIPT_DIR, "qwen4_turbo")
+HOME = os.path.expanduser("~")
 
-DEFAULT_MODEL = "/Users/liuli/.omlx/models/mlx-community/Qwen4-35B-A3B-oQ6e-mtp"
-HERETIC_MODEL = "/Users/liuli/.omlx/models/dsif2012/Qwen4-35B-A3B-Heretic-oQ6e-mtp"
-DEFAULT_DRAFT = "/Users/liuli/.omlx/models/RadixArk/Qwen4-35B-A3B-Dflash2"
-TOKENIZER_DIR = "/Users/liuli/.omlx/models/mlx-community/Qwen4-35B-A3B-oQ6e-mtp/tokenizer-compat"
+DEFAULT_MODEL = os.getenv("Q4_MODEL_DIR") or os.path.join(
+    HOME, ".omlx/models/mlx-community/Qwen4-35B-A3B-oQ6e-mtp"
+)
+HERETIC_MODEL = os.path.join(
+    HOME, ".omlx/models/dsif2012/Qwen4-35B-A3B-Heretic-oQ6e-mtp"
+)
+DEFAULT_DRAFT = os.getenv("Q4_DRAFT_DIR") or os.path.join(
+    HOME, ".omlx/models/RadixArk/Qwen4-35B-A3B-Dflash2"
+)
 
 
-def load_tokenizer():
-    # Automatically add oMLX's site-packages for the native tokenizer
+def load_tokenizer(model_dir):
+    # Automatically add oMLX's site-packages for the native tokenizer if present
     omlx_sp = "/Applications/oMLX.app/Contents/Resources/Python/framework-mlx-base/lib/python3.11/site-packages"
     if omlx_sp not in sys.path and os.path.isdir(omlx_sp):
         sys.path.append(omlx_sp)
     from tokenizers import Tokenizer
-    return Tokenizer.from_file(os.path.join(TOKENIZER_DIR, "tokenizer.json"))
+
+    for candidate in (
+        os.path.join(model_dir, "tokenizer-compat", "tokenizer.json"),
+        os.path.join(model_dir, "tokenizer.json"),
+        os.path.join(DEFAULT_MODEL, "tokenizer-compat", "tokenizer.json"),
+        os.path.join(DEFAULT_MODEL, "tokenizer.json"),
+    ):
+        if os.path.isfile(candidate):
+            return Tokenizer.from_file(candidate)
+    raise FileNotFoundError(f"tokenizer.json not found in {model_dir}")
 
 
 def main():
@@ -48,7 +63,7 @@ def main():
             ap.error("Provide a prompt argument or pipe text via stdin.")
 
     model_dir = args.model or (HERETIC_MODEL if args.heretic else DEFAULT_MODEL)
-    tok = load_tokenizer()
+    tok = load_tokenizer(model_dir)
     from tokenizers.decoders import DecodeStream
 
     cmd = [BINARY, "--stream-ids", "--model", model_dir, "--draft", args.draft,

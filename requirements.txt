@@ -1,0 +1,8 @@
+# Runtime & API server dependencies
+tokenizers
+jsonschema
+httpx
+
+# Required for inline image inputs in agent_api.py
+numpy
+pillow

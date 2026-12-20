@@ -1,14 +1,24 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <cstdio>
+#include <filesystem>
 #include <vector>
 #include <algorithm>
-int main() {
+int main(int argc, char** argv) {
     @autoreleasepool {
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         id<MTLCommandQueue> q = [dev newCommandQueue];
         NSError* err = nil;
-        NSString* src = [NSString stringWithContentsOfFile:@"/Users/liuli/.gemini/antigravity/scratch/qwen4-turbo/bench/bench_steel_mma.metal" encoding:NSUTF8StringEncoding error:&err];
+        auto exe_dir = std::filesystem::weakly_canonical(argv[0]).parent_path();
+        NSString* src = nil;
+        for (const auto& cand : {exe_dir / "bench_steel_mma.metal", exe_dir / "bench" / "bench_steel_mma.metal",
+                                 std::filesystem::path("bench/bench_steel_mma.metal"), std::filesystem::path("bench_steel_mma.metal")}) {
+            if (std::filesystem::exists(cand)) {
+                src = [NSString stringWithContentsOfFile:[NSString stringWithUTF8String:cand.c_str()] encoding:NSUTF8StringEncoding error:&err];
+                break;
+            }
+        }
+        if (!src) { printf("Metal source not found: %s\n", err ? [[err localizedDescription] UTF8String] : "bench_steel_mma.metal"); return 1; }
         MTLCompileOptions* o = [MTLCompileOptions new]; o.mathMode = MTLMathModeFast;
         id<MTLLibrary> lib = [dev newLibraryWithSource:src options:o error:&err];
         if (!lib) { printf("Compile err: %s\n", [[err localizedDescription] UTF8String]); return 1; }

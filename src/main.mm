@@ -8,6 +8,7 @@
 #include <cmath>
 #include <csignal>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <filesystem>
@@ -105,9 +106,15 @@ static void compare_vec(const std::string& label, const float* got, const std::v
            label.c_str(), cos_sim, mae, max_abs, std::sqrt(n1 / n), std::sqrt(n2 / n));
 }
 
+static std::string env_or_home_path(const char* env_name, const char* home_rel) {
+    if (const char* v = std::getenv(env_name); v && *v) return v;
+    if (const char* home = std::getenv("HOME"); home && *home) return std::string(home) + home_rel;
+    return "";
+}
+
 int main(int argc, char** argv) try {
-    std::string model_dir = "/Users/liuli/.omlx/models/mlx-community/Qwen4-35B-A3B-oQ6e-mtp";
-    std::string draft_dir = "/Users/liuli/.omlx/models/RadixArk/Qwen4-35B-A3B-Dflash2";
+    std::string model_dir = env_or_home_path("Q4_MODEL_DIR", "/.omlx/models/mlx-community/Qwen4-35B-A3B-oQ6e-mtp");
+    std::string draft_dir = env_or_home_path("Q4_DRAFT_DIR", "/.omlx/models/RadixArk/Qwen4-35B-A3B-Dflash2");
     const auto root = std::filesystem::canonical(argv[0]).parent_path().string();
     std::string shader_path = root + "/shaders/qwen4.metal";
     std::string df_shader_path = root + "/shaders/dflash2.metal";
@@ -151,6 +158,8 @@ int main(int argc, char** argv) try {
 
     if (max_seq == 0) max_seq = mode == "agent" ? 524288 : 20480;
     if (max_tokens <= 0 || max_seq <= 0 || max_seq > 1048576) throw std::invalid_argument("Invalid length or above model limit");
+    if (model_dir.empty()) throw std::invalid_argument("Model path is empty; pass --model or set Q4_MODEL_DIR");
+    if (use_dflash && draft_dir.empty()) throw std::invalid_argument("Draft path is empty; pass --draft or set Q4_DRAFT_DIR");
     if (mode == "bench_omlx" && (bench_files.empty() || max_tokens < 2))
         throw std::invalid_argument("Benchmark requires input files and at least two output tokens");
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);

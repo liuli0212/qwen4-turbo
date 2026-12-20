@@ -1,15 +1,268 @@
 # Qwen4 Turbo
 
-面向 Apple Silicon 的本地 Qwen4 推理引擎。使用 Metal 和 DFlash2，提供 Hermes 可用的本机聊天接口，支持流式输出、工具调用、图像输入和增量缓存恢复。
+A native **Apple Silicon Metal** inference engine and local OpenAI-compatible HTTP server for **Qwen4-35B-A3B** (with **DFlash2** speculative decoding, **ToolDraft** history lookup, multi-slot cooperative scheduling, and persistent **SSD KV cache**).
 
-## 构建
+面向 **Apple Silicon** 的原生 **Metal** Qwen4-35B-A3B 推理引擎与本机 OpenAI 兼容服务，内置 **DFlash2** 投机采样、工具调用历史草稿查表、多槽位协同调度及 **SSD KV 磁盘缓存恢复**。
 
-在安装了 Xcode 命令行工具的 Mac 上，进入项目根目录运行 `make`。构建产物包括推理程序 `qwen4_turbo` 和 SSD 监控工具 `ssd_health`。
+---
 
-仓库保留了原开发机的模型和测试路径。换机运行前，请检查 `src/main.mm`、`qwen4_cli.py`、`agent_api.py` 和基准脚本的路径，另行准备模型权重、分词器、Hermes 运行环境和本机密钥。模型、密钥、编译产物、生成的参考张量和会话缓存均不随源码提交。
+## Features / 核心特性
 
-## 文档
+- **Native Metal Engine (`src/`, `shaders/`)**
+  - Custom C++20 / Objective-C++ runtime and Metal compute shaders (`qwen4.metal`, `dflash2.metal`, `vision.metal`) with zero Python/MLX dependency in the hot GPU loop.
+  - Supports Q6 quantized weights, Gated DeltaNet + sparse attention (QSA), PLE embeddings, and inline vision encoding (PNG / JPEG / WebP base64).
+- **Speculative Decoding & Tool Lookup (`src/dflash2.mm`, `src/tool_draft.hpp`)**
+  - Integrated DFlash2 speculative drafting with dynamic confidence budgets and shortlist vocab filtering.
+  - Greedy tool-call suffix lookup (`ToolDraft`) accelerates repeated/continued tool-call patterns with full target-model verification.
+- **Cooperative Scheduling & Multi-Slot KV Cache (`runtime.py`, `request_policy.py`)**
+  - Preemptible chunked prefill & decode scheduling across up to 16 concurrent admissions and 3 KV slots (`512K` primary, RAM-scaled `320K`/`256K`/`32K` secondary, `16K` short slot).
+  - Request priority (`foreground` / `normal` / `background`), read-only cache policies for background tasks (compression, titles, memory/review), and branch boundary protection.
+- **Incremental SSD KV & State Persistence (`src/page_store.hpp`, `src/cold_kv.hpp`)**
+  - Stores verified v7 KV pages and DeltaNet/model state snapshots incrementally on disk (`~/.cache/qwen4-turbo/pages/`), with hash/prefix verification, atomic index updates, and automatic stale/capacity eviction.
+- **Local OpenAI-Compatible API & Monitoring (`agent_api.py`, `status.py`, `monitor.html`)**
+  - Loopback-only (`127.0.0.1:8317`) `/v1/chat/completions`, `/v1/models`, `/v1/metrics`, `/v1/cache/{save,flush,trim,unload}`, and `/health`.
+  - Streaming SSE, JSON-Schema-validated tool calls, reasoning effort control (`none` / `low` / `high` / `xhigh` / `auto`), daily JSONL inference logs (`inference_log.py`), and macOS SMART SSD write telemetry (`src/ssd_health.c`).
 
-- [Hermes 配置、使用和监控](HERMES.md)
-- [本机验收与历史性能对照](HERMES_RESULTS.md)
-- [优化记录](OPTIMIZATION.md)
+---
+
+## Requirements / 运行环境与依赖
+
+- **Hardware / OS**: Apple Silicon Mac (macOS; long-context 512K + 320K multi-slot workloads target high-memory Macs such as 96–128 GiB Unified Memory)
+- **Toolchain**: Xcode Command Line Tools (`clang++`, `clang`, `make`, `Foundation`, `Metal`, `IOKit`, `CoreFoundation`)
+- **Python**: Python 3.11+ (dependencies listed in `requirements.txt`)
+
+### Model Weights / 模型准备
+
+Model weights and tokenizers are **not** included in this repository. By default, tools look under `~/.omlx/models/` (overridable via CLI flags or environment variables):
+
+- **Target model (`Q4_MODEL_DIR`)**: `~/.omlx/models/mlx-community/Qwen4-35B-A3B-oQ6e-mtp`
+- **Draft model (`Q4_DRAFT_DIR`)**: `~/.omlx/models/RadixArk/Qwen4-35B-A3B-Dflash2`
+
+> **Note**: `agent_api.py` loads `encoding_qwen4.py` and `tokenizer-compat/tokenizer.json` (falling back to `tokenizer.json`) from `Q4_MODEL_DIR`, and verifies the SHA-256 checksum of `encoding_qwen4.py` before execution.
+
+---
+
+## Build / 如何编译
+
+Requires macOS on Apple Silicon with Xcode Command Line Tools (`xcode-select --install`). From the repository root:
+
+在 Apple Silicon Mac 上安装 Xcode 命令行工具（`xcode-select --install`）后，在仓库根目录执行：
+
+```bash
+make
+```
+
+This compiles two native binaries (both must remain alongside the `shaders/` directory at runtime):
+- `qwen4_turbo` — C++20 / Objective-C++ Metal inference engine (`-O3`, links `Foundation` and `Metal`)
+- `ssd_health` — IOKit SMART SSD telemetry helper (`src/ssd_health.c`)
+
+To clean and rebuild / 清理并重编：
+
+```bash
+make clean && make
+```
+
+Install Python runtime dependencies for the HTTP API server, CLI wrapper, and monitoring tools:
+
+安装 HTTP 服务、CLI 包装与监控脚本所需的 Python 依赖（Python 3.11+）：
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+---
+
+## How to Run / 如何运行
+
+### 1. Standalone CLI (`qwen4_cli.py` / `./qwen4_turbo`)
+
+Single prompt or interactive resident mode in the terminal (keeps weights loaded across lines; `/exit` or `Ctrl-D` to quit):
+
+终端单次推理或常驻交互模式（`-i` 常驻加载权重，逐行独立请求，不保留多轮历史）：
+
+```bash
+# Single prompt
+python3 qwen4_cli.py "Implement binary search in Python"
+
+# Interactive resident mode
+python3 qwen4_cli.py -i --max-tokens 1024
+
+# Custom model/draft paths or pure target-only decoding (disable DFlash2)
+python3 qwen4_cli.py --model /path/to/model --draft /path/to/dflash2 --no-dflash "Hello"
+
+# Native binary diagnostic modes (requires local weights; --verify requires tests/ref_data)
+./qwen4_turbo --verify
+./qwen4_turbo --bench
+```
+
+### 2. Local OpenAI-Compatible API Server (`agent_api.py`)
+
+1. Create a local bearer key (`>= 32` characters) in `~/.hermes/qwen-turbo.key` (or set `Q4_API_KEY_FILE`):
+
+```bash
+mkdir -p ~/.hermes
+openssl rand -hex 32 > ~/.hermes/qwen-turbo.key
+chmod 600 ~/.hermes/qwen-turbo.key
+```
+
+2. Start the loopback server (binds strictly to `127.0.0.1:8317` by default; loads weights lazily on the first inference request):
+
+```bash
+# Optional: override model paths if not stored under ~/.omlx/models/
+export Q4_MODEL_DIR="$HOME/.omlx/models/mlx-community/Qwen4-35B-A3B-oQ6e-mtp"
+export Q4_DRAFT_DIR="$HOME/.omlx/models/RadixArk/Qwen4-35B-A3B-Dflash2"
+
+python3 agent_api.py
+```
+
+3. Verify & call the API / 验证与调用：
+
+```bash
+# Health check (no auth required)
+curl -sS http://127.0.0.1:8317/health
+
+# List models / Chat completion
+KEY="$(cat ~/.hermes/qwen-turbo.key)"
+curl -sS -H "Authorization: Bearer $KEY" http://127.0.0.1:8317/v1/models
+curl -sS -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
+  http://127.0.0.1:8317/v1/chat/completions \
+  -d '{
+    "model": "Qwen4-35B-A3B-oQ6e-mtp",
+    "messages": [{"role": "user", "content": "Say OK."}],
+    "temperature": 0,
+    "reasoning_effort": "none"
+  }'
+```
+
+For Hermes CLI (`hermes chat --provider custom:qwen_turbo ...`), LaunchAgent service deployment, request routing (`q4_task`, `q4_priority`, `q4_persist`), and API limits, see [HERMES.md](HERMES.md).
+
+### 3. Status & Performance Telemetry (`status.py`)
+
+```bash
+python3 status.py              # Current runtime & SSD write snapshot / 当前服务与写入状态
+python3 status.py --watch      # Live terminal refresh / 终端实时刷新
+python3 status.py --dashboard  # Local web dashboard (monitor.html) / 打开本机监控面板
+python3 status.py --last 10    # Last 10 requests from JSONL logs / 最近 10 次请求明细
+python3 status.py --perf 24    # 24h performance summary / 最近 24 小时性能汇总
+```
+
+Maintenance commands (when persistent disk cache is enabled):
+
+```bash
+python3 status.py --save       # Persist eligible branches immediately
+python3 status.py --flush      # Wait for queued background writes
+python3 status.py --trim       # Trim idle RAM KV cache while keeping weights
+python3 status.py --unload     # Unload model weights from memory
+```
+
+---
+
+## Typical Benchmarks & Resource Footprint / 典型数据与性能参考
+
+All numbers below are measured locally on **Apple M4 Max (128 GiB Unified Memory)** with `Qwen4-35B-A3B-oQ6e-mtp` + `DFlash2` (`temperature=0`, `thinking=off`; full conditions and caveats in [HERMES_RESULTS.md](HERMES_RESULTS.md) and [OPTIMIZATION.md](OPTIMIZATION.md)). Actual speed varies with chip tier, memory bandwidth, prompt compressibility, and reasoning length.
+
+以下为本机 **Apple M4 Max（128 GiB 统一内存）** 在 `Qwen4-35B-A3B-oQ6e-mtp` + `DFlash2`（`temperature=0`、关闭思考）下的实测典型值；完整测试口径与边界条件见 [HERMES_RESULTS.md](HERMES_RESULTS.md) 与 [OPTIMIZATION.md](OPTIMIZATION.md)。实际表现会随芯片带宽、文本可预测性和思考长度变化。
+
+### 1. Short/Medium Single-Request Code Generation (`512` generated tokens)
+
+| Input Context | Prefill Speed (incl. TTFT) | Decode Speed (Median) | TTFT | End-to-End |
+|---:|---:|---:|---:|---:|
+| `1,024` tokens | `~1,631 tok/s` | `156.2 tok/s` (`153.1–157.2`) | `628 ms` | `3.900 s` |
+| `4,096` tokens | `~1,775 tok/s` | `154.9 tok/s` (`124.9–170.0`) | `2,307 ms` | `5.605 s` |
+| `16,384` tokens | `~1,734 tok/s` | `186.8 tok/s` (`185.9–188.4`) | `9,450 ms` | `12.185 s` |
+
+> In sustained multi-turn / long-context active prefill (`prefill_tokens / prefill_active_ms`, excluding DFlash2 init), typical prompt processing reaches **`~1,740–1,950 tok/s`** from `1K` to `128K` context (`./qwen4_turbo --bench` also reports raw engine prefill at `1K / 4K / 16K`).
+
+### 2. Decode Throughput at `~208K` Context (`384` generated tokens, full KV hit)
+
+| Task Type | Decode Speed (`tok/s`) |
+|---|---:|
+| JSON task list | `203.33` |
+| Python & tests | `198.63` |
+| Chinese ops report | `106.96` |
+| Chinese prose | `86.19` |
+
+> Target-only `T=1` greedy reference decode (without DFlash2, short 22-token prompt): `~98.7 tok/s` wall (`~101.0 tok/s` GPU).
+
+### 3. Long-Context Prefill, Incremental Growth, Replay & 512K SSD Recovery
+
+End-to-end HTTP streaming timing (`bench/long_context.py`, memory-only comparison):
+
+| Stage / Operation | Context / New Tokens | Effective Rate | End-to-End Time |
+|---|---:|---:|---:|
+| Cold prefill (`grow128`, +16 tok) | `130,624` new tokens | `~1,948 tok/s` | `67.069 s` |
+| Incremental grow to 256K (+16 tok) | `+131,072` tokens (`-> 261,696`) | `~1,832 tok/s` | `71.562 s` |
+| Incremental grow to 512K (+16 tok) | `+262,144` tokens (`-> 523,840`) | `~1,670 tok/s` | `156.981 s` |
+| Exact KV replay (`128K` / `256K` / `512K`) | up to `523,840` cached | — | `0.037 s` / `0.048 s` / `0.073 s` |
+| Follow-up generation (`128` tok after `512K`) | `523,843` cached | — | `0.517 s` (`0.122 s` first visible text) |
+
+Cross-process v7 SSD checkpoint persistence (`524,224` tokens, synthetic transcript):
+- **Cold 512K prefill** (0 -> `524,224` tokens, with background SSD save): `351.56 s` TTFT (`~1,491 tok/s` average across the full 512K span)
+- **Cold restart & restore from SSD** (including loading model weights, `524,223 / 524,224` tokens reused): `8.28 s` TTFT (~42× faster than recompute)
+
+### 4. Tool Calling, Concurrency & Resource Usage
+
+- **Sequential tool calling (`bench/agent_turns.py`, 11 turns)**: `6.096 s` total (`3.648 s` for turns 2–11, greedy lookup + DFlash2).
+- **Multi-client concurrency**: 6 concurrent clients × 48 mixed SSE/JSON short requests passed (`median 348–395 ms`, `P95 867–879 ms`); a short interactive request inserted 100 ms into a long decode stream reached first visible token in `~97 ms`.
+- **Typical memory footprint**: `~31–35 GiB` with model weights loaded and standard sessions; `~43.6–44.5 GiB` when holding a full `512K` context.
+- **Typical v7 SSD checkpoint size**: `~11.9–12.6 GiB` for a full `512K` snapshot (incremental writes afterwards store only newly added 1,024-token pages + latest state).
+
+---
+
+## Key Environment Variables / 常用环境变量
+
+| Variable | Default | Description / 说明 |
+|---|---|---|
+| `Q4_MODEL_DIR` | `~/.omlx/models/mlx-community/Qwen4-35B-A3B-oQ6e-mtp` | Target model directory / 主模型目录 |
+| `Q4_DRAFT_DIR` | `~/.omlx/models/RadixArk/Qwen4-35B-A3B-Dflash2` | DFlash2 draft model directory / 草稿模型目录 |
+| `Q4_PORT` | `8317` | Loopback HTTP port / 本机 HTTP 端口 |
+| `Q4_API_KEY_FILE` | `~/.hermes/qwen-turbo.key` | Bearer key file path / Bearer 密钥文件路径 |
+| `Q4_DEFAULT_MAX_TOKENS` | `32768` | Default `max_tokens` reservation / 默认输出预留长度 |
+| `Q4_SECONDARY_LIMIT` | Auto (`327680` / `262144` / `32768`) | Secondary slot capacity by host RAM / 辅助槽上限 |
+| `Q4_AUTO_EFFORT` | `0` | Enable automatic reasoning effort (`1` to enable) / 自动思考档位 |
+| `Q4_PERSIST` | `1` | Enable v7 SSD KV persistence (`0` to disable) / 磁盘缓存开关 |
+| `Q4_CACHE_DIR` | `~/.cache/qwen4-turbo/pages` | SSD KV page store directory / 磁盘缓存目录 |
+| `Q4_CACHE_MAX_GB` | `32` | Per-namespace SSD cache budget (GiB) / 单命名空间缓存上限 |
+| `Q4_PERF_DIR` | `~/.local/state/qwen4-turbo/performance` | Daily inference JSONL log directory / 推理日志目录 |
+
+See [HERMES.md](HERMES.md) and [OPTIMIZATION.md](OPTIMIZATION.md) for additional tuning flags (`Q4_CHUNK`, `Q4_BUDGET`, `Q4_DRAFT_VOCAB`, `Q4_ADAPTIVE`, `Q4_IDLE_INT8`, cache/idle timers).
+
+---
+
+## Tests & Benchmarks / 测试与基准
+
+Unit tests without loading model weights:
+
+```bash
+clang++ -std=c++20 tests/tool_draft.cpp -o /tmp/q4-tool-draft && /tmp/q4-tool-draft
+clang++ -std=c++20 tests/page_store_lru.cpp -o /tmp/q4-page-store-lru && /tmp/q4-page-store-lru
+clang++ -std=c++20 tests/stage_lease.cpp -o /tmp/q4-stage-lease && /tmp/q4-stage-lease
+
+Q4_PERF_DIR=/tmp/q4-test-perf python3 tests/inference_log_test.py
+python3 tests/policy_unit.py
+python3 tests/decode_metrics.py
+python3 tests/write_monitor_test.py
+```
+
+Engine, Metal, and live API tests (requires local weights / running server):
+
+- `tests/metal_smoke.py`, `tests/test_agent.py --metal`, `tests/page_store.py`, `tests/balanced_cache.py`, `tests/review_cache.py`, `tests/secondary_320k.py`
+- `tests/api_regression.py`, `tests/protocol_extended.py`, `tests/policy_live.py`, `tests/review_api.py`, `tests/retry_api.py`, `tests/scheduler.py`
+- Reference tensor dump & verify: `python3 tests/dump_ref.py && ./qwen4_turbo --verify`
+
+---
+
+## Documentation / 详细文档
+
+- [HERMES.md](HERMES.md) — Hermes CLI/gateway integration, request policy, cache rules, API limits, and monitoring
+- [OPTIMIZATION.md](OPTIMIZATION.md) — Metal kernel, speculative decoding, and prefill/decode optimization notes
+- [HERMES_RESULTS.md](HERMES_RESULTS.md) — Local verification runs, long-context & concurrency benchmarks
+- [HERMES_RESULTS_20261218.md](HERMES_RESULTS_20261218.md) — Earlier Dec 18 baseline evaluation records
+
+---
+
+## License
+
+Released under the [MIT License](LICENSE).
