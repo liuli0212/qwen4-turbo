@@ -5,6 +5,7 @@ from write_monitor import WriteMonitor
 from collections import deque
 from pathlib import Path
 import ctypes
+import hashlib
 import os
 import select
 import signal
@@ -31,9 +32,25 @@ CAPACITY = (LIMIT, secondary_limit(), 16384)
 CLOCK = time.monotonic
 
 
+def prefix_blocks(ids):
+    # Scheduling hints only. Reuse is always decided by full native comparison.
+    # Keep no conversation content after the job and no hashes in logs.
+    if len(ids) < 1024:
+        return ()
+    data = memoryview(array("i", ids)).cast("B")
+    return tuple(hashlib.blake2s(data[i:i+4096], digest_size=12).digest()
+                 for i in range(0, len(data)-4095, 4096))
+
+
 class Job:
     def __init__(self, ids, budget, visual, temperature):
         self.length = len(ids)
+        self.priority = "normal"
+        self.task = "chat"
+        self.transient = False
+        self.blocks = () if visual else prefix_blocks(ids)
+        self.new_tokens = self.length
+        self.preferred = None
         self.need = len(ids) + budget
         self.visual = visual
         self.greedy = temperature == 0
@@ -58,6 +75,30 @@ class Queue:
         self.waiting = []
         self.next = None
         self.yields = 0
+        self.prefixes = {}
+
+    def estimate(self, job):
+        # Called once at admission, never in the per-token preemption loop.
+        best = 0
+        for slot, blocks in self.prefixes.items():
+            if job.need > CAPACITY[slot]:
+                continue
+            match = 0
+            for a, b in zip(blocks, job.blocks):
+                if a != b:
+                    break
+                match += 1024
+            if match > best:
+                best = match
+                job.preferred = slot
+        job.new_tokens = job.length - best
+        if job.trace is not None and job.trace.jobs[0] is job:
+            job.trace.row["estimated_new_tokens"] = job.new_tokens
+
+    def remember(self, job):
+        if not job.visual and job.slot is not None:
+            with self.cv:
+                self.prefixes[job.slot] = () if job.cancelled else job.blocks
 
     def eligible(self, candidate, held):
         if candidate.slot is not None:
@@ -74,8 +115,11 @@ class Queue:
             held.add(extra)
 
         def rank(job):
-            # Bounded priority boost for short requests. Older jobs age out.
-            return job.queued + min(6, job.length / 2048)
+            # Age out both boosts. Time already spent waiting still counts
+            # while newer short requests arrive. Resume uses its own clock.
+            cost = 0 if job.generated else min(4, job.new_tokens / 2048)
+            bias = {"foreground": 0, "normal": 2, "background": 7}[job.priority]
+            return job.queued + cost + bias
 
         ready = [j for j in self.waiting if self.eligible(j, held)]
         return min(ready, key=rank, default=None)
@@ -87,6 +131,8 @@ class Queue:
                 self.active = None
                 self.yields += 1
                 self.cv.notify_all()
+            else:
+                self.estimate(job)
             job.queued = CLOCK()
             self.waiting.append(job)
             try:
@@ -106,8 +152,8 @@ class Queue:
                 if held and job.slot is None:
                     job.slot = next(
                         i
-                        for i in (2, 1, 0)
-                        if i not in held and job.need <= CAPACITY[i]
+                        for i in (job.preferred, 2, 1, 0)
+                        if i is not None and i not in held and job.need <= CAPACITY[i]
                     )
                 self.active = job
                 job.wait += CLOCK() - job.queued
@@ -127,16 +173,21 @@ class Queue:
             other = self.choose(slot)
             if other is None:
                 return False
-            # A fresh interactive request need not wait a full time slice.
-            # Resumed or long requests retain the normal fairness interval.
-            if elapsed < 1.0:
-                if other.slices or other.length > 1024:
-                    return False
-                # Only the first decode slice can yield this quickly. After
-                # resuming, leave enough time to amortize a cache switch.
+            # Bound the time a foreground turn yields to a background
+            # summary. A waiting summary still advances one GPU chunk after
+            # at most a 5 s foreground quantum (plus the in-flight chunk).
+            if other.priority == "background" and job.priority != "background":
+                minimum = 5.0 if job.priority == "foreground" else 2.0
+            elif job.priority == "background" and other.priority != "background":
+                minimum = 0.25
+            elif not other.slices and other.new_tokens <= 1024:
                 minimum = 0.10 if job.generated and job.slices == 1 else 0.25
-                if elapsed < minimum:
-                    return False
+            elif job.priority == "normal" and other.priority == "foreground":
+                minimum = 0.25
+            else:
+                minimum = 1.0
+            if elapsed < minimum:
+                return False
             self.next = other
             return True
 
@@ -172,6 +223,7 @@ class Worker:
         self.encoding = threading.Lock()
         self.queue = Queue()
         self.admit = threading.BoundedSemaphore(16)
+        self.background = threading.BoundedSemaphore(14)
         self.proc = None
         self.used = CLOCK()
         self.last_trim = 0
@@ -221,6 +273,9 @@ class Worker:
                 loaded=proc is not None and proc.poll() is None,
                 active=isinstance(running, Job),
                 queued=len(self.queue.waiting),
+                active_priority=running.priority if isinstance(running, Job) else None,
+                queued_by_priority={k:sum(job.priority==k for job in self.queue.waiting)
+                                    for k in ("foreground","normal","background")},
                 slot_limits=list(CAPACITY),
                 yields=self.queue.yields,
                 completed=self.completed,
@@ -251,6 +306,8 @@ class Worker:
                 p.wait()
             p.stdout.close()
         self.mem = 0
+        with self.queue.cv:
+            self.queue.prefixes.clear()
         with self.encoding:
             self.encoder.clear()
 
@@ -350,6 +407,10 @@ class Worker:
                 reserve = "" if job.slot is None else f"R {job.slot} "
                 if job.anchor:
                     reserve = f"ANCHOR {job.anchor} " + reserve
+                if output and not job.anchor and job.length >= 2048:
+                    reserve = f"BASE {job.length} " + reserve
+                if job.transient:
+                    reserve = "TRANSIENT " + reserve
                 seed_arg = -1 if seed is None else seed
                 hdr = f"{reserve}S {n - len(output)} 1 {temp:.6g} {top_p:.6g} {top_k} {seed_arg} @{input_count}\n"
                 pipe = self.proc.stdin
@@ -391,6 +452,8 @@ class Worker:
                         raise AgentRequestError(line[4:])
                     if line.startswith("SLOT "):
                         job.slot = int(line.split()[1])
+                    if line.startswith("CANDIDATES ") and job.trace and job.slices == 1:
+                        job.trace.row.setdefault("ssd_candidates", int(line.split()[1]))
                     if line.startswith("PERF1 "):
                         perf = line.split()[1:]
                     if line.startswith("TOK "):
@@ -426,6 +489,24 @@ class Worker:
                             )
                         if job.cached is None:
                             job.cached = int(cached)
+                            if job.trace and job.trace.jobs[0] is job:
+                                row = job.trace.row
+                                if job.visual:
+                                    reason = "vision"
+                                elif job.cached:
+                                    restored = cur_store.get("restored_tokens", 0) > prev_restored
+                                    reason = "ssd" if restored else "ram"
+                                elif job.transient:
+                                    reason = "transient"
+                                elif cur_store.get("errors", 0) > prev_store_errors:
+                                    reason = "store_error"
+                                elif row.get("ssd_candidates"):
+                                    reason = "prefix_mismatch"
+                                elif "ssd_candidates" in row:
+                                    reason = "no_candidate"
+                                else:
+                                    reason = "ram_miss"
+                                row["cache_result"] = reason
                         self.mem = float(mem)
                         print(
                             f"prompt={input_count} cached={cached} ttft_ms={ttft} decode_ms={decode} accepted={al} GB={mem} slot={job.slot}",
@@ -446,6 +527,7 @@ class Worker:
                 except (ConnectionError, OSError):
                     job.cancelled = True
                     break
+            self.queue.remember(job)
             if not job.cancelled:
                 self.completed += 1
                 self.stops += int(job.stopped)
@@ -465,6 +547,8 @@ class Worker:
             self.recent.append(
                 dict(
                     prompt=job.length,
+                    priority=job.priority, task=job.task, transient=job.transient,
+                    estimated_new_tokens=job.new_tokens,
                     cached=job.cached or 0,
                     generated=job.generated,
                     decode_tokens=decode_tokens,
@@ -532,6 +616,8 @@ class Worker:
                     self.retry_save = CLOCK() + 60
                 if trimming:
                     self.last_trim = CLOCK()
+                    with self.queue.cv:
+                        self.queue.prefixes.clear()
                     with self.encoding:
                         self.encoder.clear()
                     self.trims += 1

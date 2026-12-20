@@ -82,6 +82,11 @@ with (
             with patch.object(api, "parse_call", side_effect=reject_once) as checked:
                 r = post("required")
                 assert checked.call_count == 2
+            usage = r["usage"]
+            original, retry = api.worker.info()["recent"]
+            assert usage["initial_prompt_tokens"] == original["prompt"]
+            assert usage["initial_cached_tokens"] == original["cached"]
+            assert usage["prompt_tokens"] == original["prompt"] + retry["prompt"]
             msg = r["choices"][0]["message"]
             (call,) = msg["tool_calls"]
             assert json.loads(call["function"]["arguments"]) == {"id": 73}

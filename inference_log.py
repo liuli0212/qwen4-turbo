@@ -460,6 +460,9 @@ def report(hours):
     cold_note = f"    冷启动 {res['cold_starts']} 次（峰值加载 {res['max_load_ms']:.1f} ms）" if res["cold_starts"] else ""
     print(f"最近 {hours} 小时    共 {len(all_rows)} 次    成功 {len(success)} 次    缺少性能计数 {len(success)-len(rows)} 次{cold_note}    {directory()}")
     print("结束原因", dict(Counter(r.get("finish_reason", "unknown") for r in all_rows)))
+    outcomes = Counter(r["cache_result"] for r in rows if r.get("cache_result"))
+    if outcomes:
+        print("首轮缓存", dict(outcomes))
     builds = Counter(r.get("build") for r in rows if r.get("build"))
     if builds:
         print("服务版本及样本数", dict(builds))
@@ -484,6 +487,10 @@ def report(hours):
         "全部": rows,
         "工具调用": [r for r in rows if r.get("finish_reason") == "tool_calls"],
     }
+    for name, key in (("前台", "foreground"), ("普通", "normal"), ("后台", "background")):
+        matched = [r for r in rows if r.get("priority") == key]
+        if matched:
+            groups[name] = matched
     for lo, hi in zip((0, 16, 128, 256), (16, 128, 256, 513)):
         groups[f"{lo}–{min(hi, 512)}K"] = [
             r for r in rows if lo * 1024 <= (r.get("context_tokens") or 0) < hi * 1024

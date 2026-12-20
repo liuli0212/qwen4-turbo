@@ -30,7 +30,7 @@ def test_slices():
     def lines(heartbeat, check):
         chunk, elapsed = segments[len(before)]
         pipe.seek(0)
-        reserve = "R 0 " if before else ""
+        reserve = "BASE 210000 R 0 " if before else ""
         prefix = ids + [t for previous in before for t in previous]
         n = job.need - len(prefix)
         assert pipe.readline() == f"{reserve}S {n} 1 0 1 0 -1 @{len(prefix)}\n".encode()

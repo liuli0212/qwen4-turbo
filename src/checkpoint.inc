@@ -2,7 +2,7 @@
     static constexpr size_t bytes_per_page = 10*(2*K_PAGE_BYTES+IK_PAGE_BYTES+IBLK_PAGE_BYTES);
     static constexpr size_t state_floats = 30*(3*8192+32*128*128)+9*8192;
     bool cacheable(int n) const {
-        return store.enabled && image_key.empty() && n>=int(store.minimum);
+        return store.enabled && !transient && image_key.empty() && n>=int(store.minimum);
     }
     bool settle_save() {
         if (!ticket) return true;
@@ -81,10 +81,17 @@
         // a shared filesystem lock so collect() cannot unlink files mid-restore.
         store.flush();
         std::shared_lock<std::shared_mutex> flk(store.fs_mu);
-        for (int n:store.candidates_unlocked(min_pos,int(tokens.size()))) {
+        const auto candidates=store.candidates_unlocked(min_pos,int(tokens.size()));
+        if (!min_pos && std::getenv("Q4_PERF_STATS"))
+            printf("CANDIDATES %zu\n",candidates.size());
+        for (int n:candidates) {
             auto file=store.index(tokens.data(),n);
             PageStore::Manifest m;
-            if (!store.manifest_unlocked(file,n,m,tokens.data())) continue;
+            if (!store.manifest_unlocked(file,n,m,tokens.data())) {
+                std::error_code ec;
+                if (fs::is_regular_file(file,ec)) ++store.faults;
+                continue;
+            }
             Snapshot s{};
             s.pos=n; s.next=m.h.next;
             s.hist[0]=tokens[n-2]; s.hist[1]=tokens[n-1];

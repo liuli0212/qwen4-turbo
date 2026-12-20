@@ -95,7 +95,7 @@ public:
     StepResult prefill_cached(const std::vector<int>& tokens, int& reused, int budget, bool want_logits = false, const std::atomic<bool>* cancel = nullptr);
     void persist_cache();
     void discard_staging();
-    void set_prompt_boundary(int position);
+    void set_prompt_boundary(int position, bool transient=false, int original=0);
     bool maintenance(bool trim, int spacing);
     void pack_idle();
     void report_store();

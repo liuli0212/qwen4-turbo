@@ -1,0 +1,198 @@
+"""No Metal, no HTTP, no user data. Run with the local Hermes Python."""
+
+import io
+import sys
+import os
+from pathlib import Path
+from unittest.mock import patch
+import json
+import tempfile
+import threading
+from types import SimpleNamespace
+import httpx
+import openai
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import agent_api as api  # noqa: E402
+from request_policy import policy_for  # noqa: E402
+from runtime import Job, Queue  # noqa: E402
+
+
+def policy(text, **kw):
+    req = dict(
+        messages=[dict(role="user", content=text)],
+        reasoning={"enabled": True, "effort": "medium"},
+    )
+    req.update(kw)
+    return policy_for(req, req.get("tools"), api.reasoning_level(req))
+
+
+def decisions():
+    assert policy("请读取当前文件").effort == "off"
+    assert (
+        policy(
+            "请用 read_file 读取 /tmp/qwen4-test-xx/test.txt，仅回复验证码。请勿修改文件。"
+        ).effort
+        == "off"
+    )
+    assert (
+        policy("文件 /tmp/qwen4-test-xx/test.txt 已更新，请重新调用 read_file。").effort
+        == "off"
+    )
+    assert policy("请读取文件后修改 Python 代码").effort == "low"
+    assert policy("请用 read_file 读取日志并排查死锁").effort == "high"
+    assert policy("帮我写一个 Python 函数").effort == "low"
+    assert policy("排查并发死锁的根因").effort == "high"
+    assert policy("诊断问题", reasoning_effort="none").effort == "off"
+    assert policy("hi", reasoning_effort="xhigh").effort == "xhigh"
+    assert (
+        policy(
+            "hi",
+            reasoning_effort="high",
+            chat_template_kwargs={"enable_thinking": False},
+        ).effort
+        == "off"
+    )
+    assert policy("hi", q4_priority="background").priority == "background"
+    assert (
+        policy(
+            "You are a focused subagent working on a specific delegated task."
+        ).priority
+        == "normal"
+    )
+    assert (
+        policy("[IMPORTANT: You are running as a scheduled cron job. test").priority
+        == "background"
+    )
+    assert policy("You name chat sessions. Given the user's opening message").transient
+    assert not policy("anything", q4_task="compression", q4_persist=True).transient
+    assert policy("title", q4_task="memory").transient
+    with patch.dict(os.environ, Q4_AUTO_EFFORT="0"):
+        assert policy("hi").effort == "high"
+    q = Queue()
+    fg = Job(range(200000), 200, False, 0)
+    fg.priority = "foreground"
+    fg.slot = 0
+    q.remember(fg)
+    hot = Job(range(200017), 200, False, 0)
+    hot.priority = "foreground"
+    q.estimate(hot)
+    assert hot.new_tokens < 1024 and hot.preferred == 0
+    bg = Job(range(65000), 200, False, 0)
+    bg.priority = "background"
+    q.active = bg
+    q.waiting = [hot]
+    assert q.yield_to_waiter(bg, 1, 0.25)
+    q.next = None
+    q.active = fg
+    q.waiting = [bg]
+    assert not q.yield_to_waiter(fg, 0, 4.99)
+    assert q.yield_to_waiter(fg, 0, 5)
+    q.waiting = [bg, hot]
+    bg.queued = hot.queued
+    assert q.choose() is hot
+    bg.queued -= 12
+    assert q.choose() is bg
+    print("Effort, priorities, prefix estimates, admission and aging passed")
+
+
+def interfaces():
+    sys.path.append(str(Path(sys.prefix).parent))
+    from agent.error_classifier import classify_api_error
+    from agent.auxiliary_client import _is_structured_output_rejection
+
+    enc = api.Encoder()
+    outputs = []
+
+    def generate(job, ids, *args, **kwargs):
+        job.cached = len(ids) - 50
+        yield from enc.tok.encode(outputs.pop(0), add_special_tokens=False).ids
+        yield 248046
+
+    worker = SimpleNamespace(
+        encoder=enc,
+        encoding=threading.Lock(),
+        queue=Queue(),
+        admit=threading.BoundedSemaphore(16),
+        background=threading.BoundedSemaphore(14),
+        invalid_calls=0,
+        generate=generate,
+    )
+
+    def call(**options):
+        req = dict(
+            model=api.MODEL,
+            messages=[dict(role="user", content=" a" * 3072)],
+            **options,
+        )
+        h = object.__new__(api.Handler)
+        h.started = False
+        h.path = "/v1/chat/completions"
+        body = json.dumps(req).encode()
+        h.rfile = io.BytesIO(body)
+        h.wfile = io.BytesIO()
+        h.request_version = "HTTP/1.1"
+        h.requestline = "POST /v1/chat/completions HTTP/1.1"
+        h.headers = {"Content-Length": str(len(body))}
+        h.auth = lambda: True
+        h.send_json = lambda status, data: setattr(h, "result", (status, data))
+        h.do_POST()
+        if h.started:
+            events = [
+                json.loads(s[6:])
+                for s in h.wfile.getvalue().splitlines()
+                if s.startswith(b"data: {")
+            ]
+            assert events[-2]["choices"][0]["finish_reason"] == "tool_calls"
+            return 200, events[-1]
+        return h.result
+
+    def error(**kwargs):
+        code, payload = call(stream=True, **kwargs)
+        assert code == 400
+        resp = httpx.Response(
+            code,
+            request=httpx.Request("POST", "http://127.0.0.1/v1/chat/completions"),
+            json=payload,
+        )
+        return openai.BadRequestError(
+            str(payload), response=resp, body=payload["error"]
+        )
+
+    with (
+        tempfile.TemporaryDirectory() as d,
+        patch.dict(os.environ, Q4_PERF_DIR=d),
+        patch.object(api, "worker", worker, create=True),
+    ):
+        assert not classify_api_error(error(reasoning_effort="bad")).should_compress
+        with patch.object(api, "LIMIT", 100):
+            assert classify_api_error(error()).should_compress
+        for kind in ("json_object", "json_schema"):
+            exc = error(response_format={"type": kind})
+            assert _is_structured_output_rejection(exc)
+            assert not classify_api_error(exc).should_compress
+        for stream in (True, False):
+            outputs.extend(["oops", "<tool_call><function=f></function></tool_call>"])
+            status, result = call(
+                stream=stream,
+                stream_options=dict(include_usage=True),
+                tool_choice="required",
+                tools=[dict(type="function", function=dict(name="f"))],
+            )
+            assert status == 200
+            u = openai.types.CompletionUsage(**result["usage"])
+            assert 3000 < u.initial_prompt_tokens < 4000 and u.prompt_tokens > 6000
+            assert u.initial_cached_tokens == u.initial_prompt_tokens - 50
+            assert u.prompt_tokens_details.cached_tokens == u.prompt_tokens - 100
+    print(
+        "Hermes overflow classification, structured output fallback, SSE and JSON retry usage passed"
+    )
+
+
+if __name__ == "__main__":
+    decisions()
+    with (
+        tempfile.TemporaryDirectory() as home,
+        patch.dict(os.environ, HERMES_HOME=home),
+    ):
+        interfaces()

@@ -553,10 +553,15 @@ int main(int argc, char** argv) try {
                             fflush(stdout);
                             continue;
                         }
+                        const bool transient=first=="TRANSIENT";
+                        if (transient && !(input>>first)) throw std::invalid_argument("Missing transient request");
+                        int original=0;
+                        if (first=="BASE" && (!(input>>original>>first) || original<=0 || original>=max_seq))
+                            throw std::invalid_argument("Invalid original prompt length");
                         int boundary=0;
                         if (first=="ANCHOR" && (!(input>>boundary>>first) || boundary<=0 || boundary>=max_seq))
                             throw std::invalid_argument("Invalid prompt boundary");
-                        eng.set_prompt_boundary(boundary);
+                        eng.set_prompt_boundary(boundary,transient,original);
                         if (first=="R") {
                             int slot;
                             if (!(input>>slot>>first) || first!="S" || slot<0 || slot>2)

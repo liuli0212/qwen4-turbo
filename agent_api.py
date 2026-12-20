@@ -1,6 +1,7 @@
 """Loopback-only Qwen4 chat completions for Hermes. All inference is local."""
 
 from runtime import Worker, Job
+from request_policy import policy_for
 from inference_log import Trace
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
@@ -116,6 +117,10 @@ def image_bundle(messages):
     return images
 
 
+class ContextOverflow(ValueError):
+    pass
+
+
 def reasoning_level(req):
     settings = req.get("reasoning") or {}
     if isinstance(settings, str):
@@ -124,7 +129,7 @@ def reasoning_level(req):
     effort = {
         "none": "off",
         "minimal": "low",
-        "medium": "high",
+        "medium": "auto" if os.getenv("Q4_AUTO_EFFORT", "1") == "1" else "high",
         "max": "xhigh",
         "ultra": "xhigh",
     }.get(effort, effort)
@@ -133,9 +138,9 @@ def reasoning_level(req):
     )
     if enabled is False or settings.get("type") == "disabled":
         return "off"
-    if enabled is True and effort == "off":
+    if enabled is True and effort == "off" and not (req.get("reasoning_effort") or settings.get("effort")):
         return "high"
-    if effort not in ("off", "low", "high", "xhigh"):
+    if effort not in ("off", "low", "high", "xhigh", "auto"):
         raise ValueError("Bad effort")
     return effort
 
@@ -224,7 +229,7 @@ class Encoder:
             messages, tools, reasoning_effort=effort, add_generation_prompt=True
         )
         if len(ids) >= LIMIT:
-            raise ValueError("Context overflow")
+            raise ContextOverflow("Context overflow")
         return ids
 
 
@@ -454,7 +459,7 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(buf)
 
-    def error(self, status, msg):
+    def error(self, status, msg, code=None):
         if getattr(self, "trace", None):
             self.trace.row.update(status=status, finish_reason="error")
         payload = dict(
@@ -463,6 +468,8 @@ class Handler(BaseHTTPRequestHandler):
                 type="invalid_request_error" if status < 500 else "server_error",
             )
         )
+        if code:
+            payload["error"]["code"] = code
         if self.started:
             self.sse(payload)
             self.wfile.write(b"data: [DONE]\n\n")
@@ -547,12 +554,31 @@ class Handler(BaseHTTPRequestHandler):
                 or n_choices != 1
             ):
                 return self.error(400, "Require messages and n=1")
-            if not worker.admit.acquire(blocking=False):
-                return self.error(503, "Local GPU busy")
+            if not isinstance(req["messages"], list):
+                return self.error(400, "Invalid messages")
+            tools = [] if req.get("tool_choice") == "none" else req.get("tools", [])
+            requested = reasoning_level(req)
+            self.trace.row["requested_effort"] = requested
+            policy = policy_for(req, tools, requested)
+            self.trace.row.update(priority=policy.priority, task=policy.task,
+                                  transient=policy.transient)
+            # Leave two admission slots for interactive traffic under load.
+            background = policy.priority == "background"
+            if background and not worker.background.acquire(blocking=False):
+                return self.error(503, "Background queue full")
             try:
-                self.chat(req)
+                if not worker.admit.acquire(blocking=False):
+                    return self.error(503, "Local GPU busy")
+                try:
+                    self.chat(req, policy)
+                finally:
+                    worker.admit.release()
             finally:
-                worker.admit.release()
+                if background:
+                    worker.background.release()
+        except ContextOverflow:
+            self.error(400, f"Maximum context length is {LIMIT} tokens including output.",
+                       "context_length_exceeded")
         except (
             AttributeError,
             TypeError,
@@ -565,7 +591,7 @@ class Handler(BaseHTTPRequestHandler):
         ):
             self.error(
                 400,
-                "Invalid messages, tools or generation parameters. Check the message parts and context length.",
+                "Invalid messages, tools or generation parameters.",
             )
         except (ConnectionError, socket.timeout):
             if self.trace.row["status"] == 500:
@@ -577,7 +603,13 @@ class Handler(BaseHTTPRequestHandler):
             self.trace.finish()
             self.trace = None
 
-    def chat(self, req):
+    def chat(self, req, policy):
+        fmt = req.get("response_format")
+        if fmt is not None and fmt != {"type": "text"}:
+            # Hermes recognizes this exact rejection and retries without the
+            # constraint. Reject before opening SSE or consuming any GPU time.
+            return self.error(400, "response_format unavailable except for text",
+                              "unsupported_parameter")
         try:
             images = (
                 image_bundle(req["messages"]) if has_vision(req["messages"]) else []
@@ -586,7 +618,6 @@ class Handler(BaseHTTPRequestHandler):
             return self.error(
                 400, "Use inline base64 PNG, JPEG or WebP within the image limits"
             )
-        effort = reasoning_level(req)
         choice = req.get("tool_choice") or "auto"
         raw_tools = req.get("tools") or []
         if choice == "none":
@@ -602,6 +633,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.error(400, f"Unknown tool_choice function: {fname}")
         else:
             return self.error(400, "Unsupported tool_choice")
+        effort = policy.effort
         schemas = {t["function"]["name"]: t["function"] for t in tools}
         if len(schemas) != len(tools) or any(
             not isinstance(k, str) or not k for k in schemas
@@ -669,6 +701,20 @@ class Handler(BaseHTTPRequestHandler):
             return self.error(400, "Invalid tool count or message list")
         with worker.encoding:
             ids = worker.encoder.encode(messages, tools, effort)
+            # The model places the effort instruction BEFORE the tools. For
+            # long adaptive chats keep the same high header on every turn.
+            # Close the native thinking block at the tail for direct answers.
+            stable = (self.trace.row["requested_effort"] == "auto" and len(ids) >= 16384 and
+                      policy.task == "chat" and not images)
+            if stable and effort != "high":
+                ids = worker.encoder.encode(messages, tools, "high")
+                if effort == "off":
+                    ids.append(248069)
+                    if len(ids) >= LIMIT:
+                        raise ContextOverflow()
+                else:
+                    effort = "high"
+            self.trace.row["template_effort"] = "high" if stable else effort
         if images:
             expanded = []
             it = iter(images)
@@ -678,8 +724,10 @@ class Handler(BaseHTTPRequestHandler):
                     expanded.extend([tok] * (gh * gw // 4))
                 else:
                     expanded.append(tok)
-            if next(it, None) is not None or len(expanded) >= LIMIT:
-                return self.error(400, "Image placement or context overflow")
+            if len(expanded) >= LIMIT:
+                raise ContextOverflow()
+            if next(it, None) is not None:
+                return self.error(400, "Invalid image placement")
             ids = expanded
         print(
             f"request prompt={len(ids)} tools={len(tools)} effort={effort} stream={bool(req.get('stream'))} temp={temp}",
@@ -734,6 +782,9 @@ class Handler(BaseHTTPRequestHandler):
             decoder = Decoder(worker.encoder.tok, schemas, effort != "off", stops=stops)
             job = Job(ids, n, bool(images), temp)
             job.anchor = anchor
+            job.priority = policy.priority
+            job.transient = policy.transient
+            job.task = policy.task
             job.trace = self.trace
             self.trace.jobs.append(job)
             gen = worker.generate(
@@ -804,7 +855,10 @@ class Handler(BaseHTTPRequestHandler):
                 and n > count
             ):
                 with worker.encoding:
-                    ids = worker.encoder.encode(repair_input(messages), tools, effort)
+                    ids = worker.encoder.encode(repair_input(messages), tools,
+                                                "high" if stable else effort)
+                    if stable and effort == "off":
+                        ids.append(248069)
                 n = min(n - count, LIMIT - len(ids))
                 if n > 0:
                     continue
@@ -840,6 +894,12 @@ class Handler(BaseHTTPRequestHandler):
             total_tokens=prompt_count + count,
             prompt_tokens_details=dict(cached_tokens=cached),
         )
+        if len(self.trace.jobs) > 1:
+            # Aggregate compute remains visible for accounting. Hermes uses
+            # these first-attempt fields for its window and compression meter.
+            first = self.trace.jobs[0]
+            usage.update(initial_prompt_tokens=first.length,
+                         initial_cached_tokens=first.cached or 0)
         if streaming:
             chunk({}, finish)
             if (req.get("stream_options") or {}).get("include_usage"):

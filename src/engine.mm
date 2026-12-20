@@ -386,6 +386,7 @@ struct Qwen4Engine::Impl {
     struct Branch {
         bool approximate=false;
         int saved_pos=0, prompt_anchor=-1;
+        bool transient=false;
         uint64_t branch_uid=0;
         int dflash_valid_pos=0;
         PageStore::Lease lease;
@@ -401,7 +402,8 @@ struct Qwen4Engine::Impl {
     int active = 0;
     int reserved = -1;
     int return_slot = -1;
-    int prompt_boundary = 0;
+    int prompt_boundary = 0, original_length = 0;
+    bool transient = false, request_transient = false;
     int input_end = -1;
     int prompt_anchor = -1;
 
@@ -416,6 +418,7 @@ struct Qwen4Engine::Impl {
         std::swap(approximate,slot.approximate);
         std::swap(saved_pos,slot.saved_pos);
         std::swap(prompt_anchor,slot.prompt_anchor);
+        std::swap(transient,slot.transient);
         std::swap(branch_uid,slot.branch_uid);
         std::swap(dflash_valid_pos,slot.dflash_valid_pos);
         dflash_cap_end_pos = -1;
@@ -489,7 +492,9 @@ struct Qwen4Engine::Impl {
             const auto& secondary = active == 1 ? prefix : parked[1].prefix;
             // Keep two independent long conversations even when the newer
             // one is longer. Prefer an empty bank before evicting a prefix.
-            if (needed <= limits[2] && (ids.size() <= 1024 ||
+            if (request_transient && needed <= limits[1]) {
+                selected = needed <= limits[2] ? 2 : 1;
+            } else if (needed <= limits[2] && (ids.size() <= 1024 ||
                 (main.size() > size_t(limits[2]) && secondary.size() > size_t(limits[2])))) {
                 selected = 2;
             } else if (needed <= limits[1] && !main.empty() &&
@@ -1810,7 +1815,11 @@ void Qwen4Engine::reset_cache() {
     }
 }
 
-void Qwen4Engine::set_prompt_boundary(int position) { impl_->prompt_boundary=position; }
+void Qwen4Engine::set_prompt_boundary(int position, bool transient, int original) {
+    impl_->prompt_boundary=position;
+    impl_->request_transient=transient;
+    impl_->original_length=original;
+}
 void Qwen4Engine::discard_staging() {
     auto& x=*impl_;
     // An interrupted prefill is not an idle-save candidate.
@@ -1926,14 +1935,20 @@ StepResult Qwen4Engine::prefill_cached(const std::vector<int>& tokens, int& reus
     x.wait_pending_rollback();
     x.pending.clear();
     x.select_branch(tokens, int(tokens.size()) + budget, cfg_.max_seq_len);
+    // Assignment must follow slot selection. Idle/manual saves visit parked slots too.
+    x.transient=x.request_transient;
+    if (x.transient) x.store.abandon(x.lease);
     x.settle_save();
     if (cancel) printf("SLOT %d\n",x.active);
     // Hermes may restore a response containing reasoning even when this
     // request used thinking=off. The template then changes the last token.
     const int length = int(tokens.size());
-    const bool split = length >= 2048 && tokens[length-2] == 248068 && tokens.back() == 248069;
+    // A resumed frame includes generated tokens. Do not advance the durable
+    // checkpoint into the generated suffix simply because this job yielded.
+    const int base = x.original_length>0 && x.original_length<=length ? x.original_length : length;
+    const bool split = base >= 2048 && tokens[base-2] == 248068 && tokens[base-1] == 248069;
     x.input_end=length;
-    x.prompt_anchor = split ? length - 1 : length;
+    x.prompt_anchor = split ? base - 1 : base;
     // Protect the shared tool boundary instead of allocating an extra
     // snapshot. The server uses the same boundary across a repair and resume.
     if (x.prompt_boundary>0 && x.prompt_boundary<length &&
@@ -1965,7 +1980,10 @@ StepResult Qwen4Engine::prefill_cached(const std::vector<int>& tokens, int& reus
     x.dflash_valid_pos = std::min(x.dflash_valid_pos, reused);
     StepResult result{};
     result.next_token = x.next_id;
-    const int step_chunk = (cancel ? 1 : 8) * cfg_.max_batch_tokens;
+    // A summary must reach a preemption boundary even during long prefill.
+    // Preserve the usual larger batch on the main conversation.
+    const int step_chunk = cancel && x.transient ? std::min(2048, cfg_.max_batch_tokens)
+                                                : (cancel ? 1 : 8) * cfg_.max_batch_tokens;
     while (x.cur_pos < length) {
         // Periodic rewind points even during a single long prefill.
         int end = std::min(length, x.cur_pos + step_chunk);
