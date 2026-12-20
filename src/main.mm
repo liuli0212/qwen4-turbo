@@ -481,11 +481,11 @@ int main(int argc, char** argv) try {
                     else if (g_reason.load()!=SIGUSR2) eng.discard_staging();
                     eng.report_store();
                     if (std::getenv("Q4_PERF_STATS")) {
-                        printf("PERF1 %d %d %d %d %d %d %.3f %.3f %.3f %.3f %.3f\n",
+                        printf("PERF1 %d %d %d %d %d %d %.3f %.3f %.3f %.3f %.3f %.3f\n",
                                st.prefill_tokens, st.total_steps, st.draft_proposed, st.draft_accepted,
                                st.lookup_proposed, st.lookup_accepted, st.prefill_gpu_ms,
                                st.total_draft_gpu_ms, st.total_verify_gpu_ms, st.total_rollback_gpu_ms,
-                               vision_ms);
+                               vision_ms, st.ssd_restore_ms);
                     }
                     printf("DONE %d %.3f %.3f %.3f %.2f\n", st.cached_tokens, st.prefill_wall_ms,
                            st.total_wall_ms, st.avg_accept_len, phys_footprint_gb());

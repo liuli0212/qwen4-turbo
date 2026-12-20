@@ -31,4 +31,23 @@ int main() {
     std::vector<int> distant = history;
     distant.resize(40000);
     assert(q4t::ToolDraft(distant).propose({begin}, draft, 8) == 0);
+
+    // Thinking mode: prompt ends with <think> (248068). Ignore everything
+    // (including quoted <tool_call>) until </think> (248069), then match even
+    // when DFlash2 emits <tool_call> plus initial body tokens in one batch,
+    // and keep working across a second tool call in the same response.
+    constexpr int think_open = 248068, think_close = 248069;
+    std::vector<int> think_prompt = history;
+    think_prompt.push_back(think_open);
+    q4t::ToolDraft after_think(think_prompt);
+    std::vector<int> think_out = {101, begin, 1, 2};
+    assert(after_think.propose(think_out, draft, 8) == 0);
+    think_out.insert(think_out.end(), {think_close, 500, begin, 1, 2});
+    assert(after_think.propose(think_out, draft, 8) == 7);
+    assert((draft == std::vector<int>{3, 4, 5, 6, 7, 8, 10}));
+    think_out.insert(think_out.end(), {3, 4, 5, 6, 7, 8, 10, end});
+    assert(after_think.propose(think_out, draft, 8) == 0);
+    think_out.insert(think_out.end(), {501, begin});
+    assert(after_think.propose(think_out, draft, 8) == 7);
+    assert((draft == std::vector<int>{1, 2, 3, 4, 5, 6, 7}));
 }

@@ -900,6 +900,7 @@ SpeculativeStats DFlash2Engine::generate(Qwen4Engine& target,
     st.prefill_tokens = std::max(0, target.current_pos() - st.cached_tokens);
     st.prefill_wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     st.prefill_gpu_ms = pre.gpu_ms;
+    st.ssd_restore_ms = pre.ssd_restore_ms;
     if (cancel && cancel->load(std::memory_order_relaxed)) return st;
     int bonus = pre.next_token;
     if (do_sample) {
@@ -916,8 +917,12 @@ SpeculativeStats DFlash2Engine::generate(Qwen4Engine& target,
     auto wall0 = std::chrono::steady_clock::now();
     int ctx_len = 0;
     int cap_row_offset = 0;
+    bool rows_ready = false;
     auto prepare_draft = [&]() {
-        impl_->init_rows(prompt_ids);
+        if (!rows_ready) {
+            impl_->init_rows(prompt_ids);
+            rows_ready = true;
+        }
         if (reuse) {
             int slot = target.active_slot();
             impl_->active_bank = (slot >= 0 && slot < 3) ? slot : 3;
@@ -960,10 +965,11 @@ SpeculativeStats DFlash2Engine::generate(Qwen4Engine& target,
 
     };
 
-    // Use lookup only for a contiguous tool prefix. Align per-branch
-    // draft KV once on fallback, even if several target calls have committed.
+    // Reuse recent tool-call templates even after </think> or across multiple
+    // tool calls. When lookup yields back to DFlash2, prepare_draft() resyncs
+    // per-branch draft KV incrementally from the committed hidden-state tail.
     ToolDraft tool_draft(prompt_ids);
-    bool lookup = reuse && !do_sample && stop_on_eos;
+    const bool allow_lookup = reuse && !do_sample && stop_on_eos;
     bool prepared = false;
     std::vector<int> draft7(7), cand8(8), pred8;
 
@@ -994,14 +1000,15 @@ SpeculativeStats DFlash2Engine::generate(Qwen4Engine& target,
 
         auto t0 = std::chrono::steady_clock::now();
         const int cap = std::min({8, rem, target.config().max_seq_len - target.current_pos()});
-        const int proposed = lookup ? tool_draft.propose(out_tokens, draft7, cap) : 0;
+        const int proposed = allow_lookup ? tool_draft.propose(out_tokens, draft7, cap) : 0;
         float costs[7] = {};
         int block = 1;
         if (proposed) {
             // The target verifies every position, including arguments and EOS.
+            // Mark draft KV stale so the next neural step resyncs incrementally.
             block += proposed;
+            prepared = false;
         } else {
-            lookup = false;
             if (!prepared) {
                 prepare_draft();
                 prepared = true;

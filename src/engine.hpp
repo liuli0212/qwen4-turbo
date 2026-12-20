@@ -76,6 +76,7 @@ struct StepResult {
     float max_logit = 0.0f;
     double gpu_ms = 0.0;
     double wall_ms = 0.0;
+    double ssd_restore_ms = 0.0;
 };
 
 // Callback invoked during verification to inspect GPU activations (name, float* data, count)

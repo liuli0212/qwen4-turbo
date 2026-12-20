@@ -8,23 +8,36 @@ namespace q4t {
 // No cross-request state. The target must score and accept every position.
 class ToolDraft {
     static constexpr int open = 248058, close = 248059, end = 248046;
+    static constexpr int think_open = 248068, think_close = 248069;
     const std::vector<int>& prompt;
     struct Span { int first, last; };
     std::vector<Span> calls;
     int processed = 0, start = -1;
+    bool in_think = false, scanned = false;
 
 public:
-    explicit ToolDraft(const std::vector<int>& ids) : prompt(ids) {}
+    explicit ToolDraft(const std::vector<int>& ids)
+        : prompt(ids), in_think(!ids.empty() && ids.back() == think_open) {}
 
     int propose(const std::vector<int>& output, std::vector<int>& draft, int cap) {
         for (; processed < int(output.size()); ++processed) {
             int token = output[processed];
+            if (in_think) {
+                if (token == think_close) in_think = false;
+                continue;
+            }
+            if (token == think_open) {
+                in_think = true;
+                start = -1;
+                continue;
+            }
             if (token == open) start = processed;
             if (token == close || token == end) start = -1;
         }
         if (start < 0 || cap <= 1) return 0;
         int length = processed - start;
-        if (length == 1 && calls.empty()) {
+        if (!scanned) {
+            scanned = true;
             int last = -1;
             for (int i = int(prompt.size()) - 1; i >= std::max(0, int(prompt.size()) - 32768); --i) {
                 if (prompt[i] == close) {

@@ -166,6 +166,10 @@ def interfaces():
         patch.object(api, "worker", worker, create=True),
     ):
         assert not classify_api_error(error(reasoning_effort="bad")).should_compress
+        assert api.default_max_tokens(76991, [{}], "chat") == api.DEFAULT_MAX_TOKENS
+        assert api.default_max_tokens(68847, [], "compression") == api.DEFAULT_MAX_TOKENS
+        assert 500 + api.default_max_tokens(500, [], "title") <= api.SHORT_SLOT_LIMIT
+        assert 500 + api.default_max_tokens(500, [], "chat") <= api.SHORT_SLOT_LIMIT
         with patch.object(api, "LIMIT", 100):
             assert classify_api_error(error()).should_compress
         for kind in ("json_object", "json_schema"):

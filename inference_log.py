@@ -38,6 +38,7 @@ _INT_STAT_KEYS = (
 _FLOAT_STAT_KEYS = (
     "load_ms",
     "vision_ms",
+    "ssd_restore_ms",
     "prefill_ms",
     "prefill_active_ms",
     "resume_ms",
@@ -174,7 +175,7 @@ class Trace:
         # A missing, truncated or incompatible optional telemetry frame must
         # never abort a generation. DONE still supplies the decode duration.
         try:
-            if not fields or len(fields) not in (10, 11):
+            if not fields or len(fields) not in (10, 11, 12):
                 raise ValueError("missing or incompatible PERF1")
             new, steps, proposed, accepted, lookups, hits = map(int, fields[:6])
             if (min(new, steps, proposed, accepted, lookups, hits) < 0
@@ -184,12 +185,14 @@ class Trace:
                 self.row["perf_complete"] = False
             pg, dg, vg, rg = (_finite(v) for v in fields[6:10])
             vis = _finite(fields[10]) if len(fields) > 10 else 0.0
+            ssd = _finite(fields[11]) if len(fields) > 11 else 0.0
         except (TypeError, ValueError, OverflowError):
             self.row["perf_complete"] = False
             new = steps = proposed = accepted = lookups = hits = 0
-            pg = dg = vg = rg = vis = 0.0
+            pg = dg = vg = rg = vis = ssd = 0.0
         prefill_val = max(0.0, _finite(prefill))
         decode_val = max(0.0, _finite(decode))
+        ssd_val = max(0.0, ssd)
         if is_resume:
             self._ints["resume_tokens"] += max(0, new)
             self._floats["resume_ms"] += prefill_val
@@ -198,7 +201,8 @@ class Trace:
             self._ints["prefill_tokens"] += max(0, new)
             self._floats["prefill_ms"] += prefill_val
             if new:
-                self._floats["prefill_active_ms"] += prefill_val
+                compute_ms = max(0.0, prefill_val - ssd_val)
+                self._floats["prefill_active_ms"] += compute_ms if compute_ms > 0.0 else prefill_val
             self._floats["prefill_gpu_ms"] += max(0.0, pg)
         self._ints["engine_tokens"] += emitted
         self._ints["decode_tokens"] += max(0, int(emitted) - 1)
@@ -211,6 +215,7 @@ class Trace:
         self._ints["ssd_restored_tokens"] += max(0, int(ssd_restored))
         self._ints["ssd_errors"] += max(0, int(ssd_errors))
         self._floats["vision_ms"] += max(0.0, vis)
+        self._floats["ssd_restore_ms"] += ssd_val
         self._floats["decode_ms"] += decode_val
         self._floats["draft_gpu_ms"] += max(0.0, dg)
         self._floats["verify_gpu_ms"] += max(0.0, vg)
@@ -415,6 +420,18 @@ def resource_summary(rows):
     lookup_prop = sum(int(r.get("lookup_proposed") or 0) for r in rows)
     lookup_acc = sum(int(r.get("lookup_accepted") or 0) for r in rows)
     vision_rows = [float(r["vision_ms"]) for r in rows if (r.get("vision_ms") or 0) > 0]
+    ssd_restored_tokens = sum(int(r.get("ssd_restored_tokens") or 0) for r in rows)
+    ssd_restore_ms = round(sum(float(r.get("ssd_restore_ms") or 0.0) for r in rows), 1)
+    ssd_timed_tokens = sum(
+        int(r.get("ssd_restored_tokens") or 0)
+        for r in rows
+        if (r.get("ssd_restore_ms") or 0) > 0
+    )
+    ssd_restore_tps = (
+        ratio(ssd_timed_tokens, ssd_restore_ms, 1000)
+        if ssd_timed_tokens and ssd_restore_ms > 0
+        else None
+    )
     return dict(
         count=n,
         cold_starts=len(cold),
@@ -431,7 +448,9 @@ def resource_summary(rows):
         lookup_accepted=lookup_acc,
         lookup_pct=ratio(lookup_acc, lookup_prop, 100),
         ssd_written_bytes=sum(int(r.get("ssd_written_bytes") or 0) for r in rows),
-        ssd_restored_tokens=sum(int(r.get("ssd_restored_tokens") or 0) for r in rows),
+        ssd_restored_tokens=ssd_restored_tokens,
+        ssd_restore_ms=ssd_restore_ms,
+        ssd_restore_tps=ssd_restore_tps,
         ssd_errors=sum(int(r.get("ssd_errors") or 0) for r in rows),
     )
 
@@ -540,9 +559,13 @@ def report(hours):
             if res["lookup_pct"] is not None
             else "-"
         )
+        ssd_restore_txt = f"{res['ssd_restored_tokens']:,} tok"
+        if res["ssd_restore_ms"] > 0:
+            tps_part = f", {res['ssd_restore_tps']:,.0f} tok/s" if res["ssd_restore_tps"] is not None else ""
+            ssd_restore_txt += f" ({res['ssd_restore_ms']:.1f} ms{tps_part})"
         print(f"资源与GPU    内存 {mem_txt}    每请求阶段均值(ms) {gpu_txt}")
         print(
-            f"缓存与查表   Lookup {lookup_txt}    SSD恢复 {res['ssd_restored_tokens']:,} tok"
+            f"缓存与查表   Lookup {lookup_txt}    SSD恢复 {ssd_restore_txt}"
             f"    观测到缓存写入增量 {_fmt_bytes(res['ssd_written_bytes'])}    缓存错误 {res['ssd_errors']}"
         )
 

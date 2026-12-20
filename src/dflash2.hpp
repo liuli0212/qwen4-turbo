@@ -18,6 +18,7 @@ struct SpeculativeStats {
     double avg_accept_len = 0.0;
     double prefill_wall_ms = 0.0;
     double prefill_gpu_ms = 0.0;
+    double ssd_restore_ms = 0.0;
     double total_wall_ms = 0.0;
     double total_draft_gpu_ms = 0.0;
     double total_verify_gpu_ms = 0.0;

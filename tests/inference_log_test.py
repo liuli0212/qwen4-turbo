@@ -410,6 +410,63 @@ def test_missing_counters_and_tail_boundaries():
         assert path.stat().st_mode & 0o077 == 0
 
 
+def test_ssd_restore_timing_separation():
+    import contextlib
+    import io
+
+    with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, Q4_PERF_DIR=tmp):
+        il._cleaned = None
+        t = il.Trace("Qwen4-test")
+        t.row.update(status=200, finish_reason="stop", context_tokens=201000, stream=True)
+        # 12-field PERF1: 4000ms SSD restore inside 4200ms prefill wall -> 200ms compute for 1000 tokens = 5000 tok/s
+        t.segment(
+            "1000 4 20 10 0 0 180.0 5.0 40.0 1.0 0.0 4000.0".split(),
+            4200.0,
+            100.0,
+            11,
+            32.0,
+            ssd_restored=200000,
+        )
+        t.finish()
+
+        # 11-field legacy PERF1 still works with ssd_restore_ms=0 (and its
+        # untimed ssd_restored_tokens must not inflate cross-version ssd_restore_tps)
+        t_old = il.Trace("Qwen4-test")
+        t_old.row.update(status=200, finish_reason="stop", context_tokens=500, stream=True)
+        t_old.segment(
+            "500 2 10 5 0 0 80.0 3.0 20.0 0.5 0.0".split(),
+            100.0,
+            50.0,
+            6,
+            31.5,
+            ssd_restored=500000,
+        )
+        t_old.finish()
+
+        r_ssd, r_old = read_rows(tmp)
+        assert r_ssd["perf_complete"] is True
+        assert r_ssd["prefill_ms"] == 4200.0
+        assert r_ssd["ssd_restore_ms"] == 4000.0
+        assert r_ssd["prefill_active_ms"] == 200.0
+        assert r_ssd["prefill_tps"] == 5000.0
+        assert il.summary([r_ssd])["prefill"] == 5000.0
+        res = il.resource_summary([r_ssd, r_old])
+        assert res["ssd_restored_tokens"] == 700000
+        assert res["ssd_restore_ms"] == 4000.0
+        assert res["ssd_restore_tps"] == 50000.0
+
+        assert r_old["perf_complete"] is True
+        assert r_old["ssd_restore_ms"] == 0.0
+        assert r_old["prefill_active_ms"] == 100.0
+        assert r_old["prefill_tps"] == 5000.0
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            il.report(24)
+        out = buf.getvalue()
+        assert "SSD恢复 700,000 tok (4000.0 ms, 50,000 tok/s)" in out
+
+
 if __name__ == "__main__":
     test_request_clocks_and_speculation()
     test_missing_counters_and_tail_boundaries()
@@ -418,4 +475,5 @@ if __name__ == "__main__":
     test_streaming_visible_ttft_and_retry_cache_rate()
     test_reverse_tail_retention_and_offline_status_cli()
     test_agent_api_handler_tracing()
+    test_ssd_restore_timing_separation()
     print("All inference_log and status CLI tests passed")

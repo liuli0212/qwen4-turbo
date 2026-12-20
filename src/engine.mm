@@ -1965,7 +1965,13 @@ StepResult Qwen4Engine::prefill_cached(const std::vector<int>& tokens, int& reus
         x.disk_groups.resize(std::min(x.disk_groups.size(),size_t(mem_pos/PageStore::group)));
         if (mem_pos<x.saved_pos) x.saved_pos=0;
     }
-    if (!x.load_ssd_checkpoint(tokens, mem_pos)) {
+    auto ssd_t0 = std::chrono::steady_clock::now();
+    const bool ssd_loaded = x.load_ssd_checkpoint(tokens, mem_pos);
+    double ssd_restore_ms = 0.0;
+    if (ssd_loaded) {
+        ssd_restore_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - ssd_t0).count();
+    } else {
         if (x.points.empty()) reset_cache();
         else {
             x.activate();
@@ -1980,6 +1986,7 @@ StepResult Qwen4Engine::prefill_cached(const std::vector<int>& tokens, int& reus
     x.dflash_valid_pos = std::min(x.dflash_valid_pos, reused);
     StepResult result{};
     result.next_token = x.next_id;
+    result.ssd_restore_ms = ssd_restore_ms;
     // A summary must reach a preemption boundary even during long prefill.
     // Preserve the usual larger batch on the main conversation.
     const int step_chunk = cancel && x.transient ? std::min(2048, cfg_.max_batch_tokens)
