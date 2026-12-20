@@ -18,6 +18,7 @@
 #include <ctime>
 #include <memory>
 #include <algorithm>
+#include <cerrno>
 #include <unistd.h>
 
 namespace q4t {
@@ -62,6 +63,22 @@ struct PageStore {
     uint64_t unreported=0, commits=0;
     std::string day;
     uint32_t idle_stride=4096;
+    uint32_t touch_debounce_sec=600;
+    uint64_t stale_namespace_sec=7ULL*86400;
+    static bool is_namespace_name(const std::string& name) {
+        if (name.size()<4 || name[0]!='v') return false;
+        size_t i=1;
+        while (i<name.size() && name[i]>='0' && name[i]<='9') ++i;
+        if (i==1 || i>=name.size() || name[i]!='-') return false;
+        ++i;
+        if (i>=name.size()) return false;
+        for (; i<name.size(); ++i) {
+            unsigned char c=static_cast<unsigned char>(name[i]);
+            bool hex_ok=(c>='0' && c<='9') || (c>='a' && c<='f') || (c>='A' && c<='F');
+            if (!hex_ok) return false;
+        }
+        return true;
+    }
     void record(bool force=false) {
         if (ledger.empty() || (!unreported && !commits) ||
             (!force && unreported < (256ULL<<20))) return;
@@ -108,6 +125,9 @@ struct PageStore {
         if (auto v=getenv("Q4_CACHE_MIN")) minimum=std::clamp(atoi(v),256,524288);
         if (auto v=getenv("Q4_CACHE_STRIDE")) stride=std::clamp(atoi(v),1,65536);
         if (auto v=getenv("Q4_IDLE_STRIDE")) idle_stride=std::clamp(atoi(v),1,65536);
+        if (auto v=getenv("Q4_CACHE_TOUCH_SECONDS")) touch_debounce_sec=uint32_t(std::clamp(atoi(v),0,86400));
+        if (auto v=getenv("Q4_CACHE_STALE_DAYS")) stale_namespace_sec=uint64_t(std::clamp(atoi(v),0,365))*86400ULL;
+        if (auto v=getenv("Q4_CACHE_STALE_SECONDS")) stale_namespace_sec=uint64_t(std::max(0,atoi(v)));
         if (auto v=getenv("Q4_WRITE_LEDGER"); v && *v) ledger=v;
         enabled=true;
         io=std::thread([this] {
@@ -127,7 +147,10 @@ struct PageStore {
                 working=false; cv.notify_all();
             }
         });
-        schedule([this]{collect();});
+        schedule([this]{
+            collect();
+            prune_stale_namespaces();
+        });
     }
     ~PageStore() {
         { std::lock_guard<std::mutex> lk(mu); exit=true; }
@@ -294,6 +317,65 @@ struct PageStore {
     std::vector<int> candidates(int low,int high) {
         std::shared_lock<std::shared_mutex> flk(fs_mu);
         return candidates_unlocked(low, high);
+    }
+    void touch_unlocked(const fs::path& file) const {
+        struct stat st{};
+        if (lstat(file.c_str(),&st)!=0 || !S_ISREG(st.st_mode)) return;
+        const std::time_t now=std::time(nullptr);
+        if (touch_debounce_sec>0 && now>=st.st_mtime &&
+            uint64_t(now-st.st_mtime)<touch_debounce_sec) return;
+        utimensat(AT_FDCWD,file.c_str(),nullptr,AT_SYMLINK_NOFOLLOW);
+    }
+    void prune_stale_namespaces() {
+        if (!stale_namespace_sec || dir.empty()) return;
+        const std::string self_name=dir.filename().string();
+        if (!is_namespace_name(self_name)) return;
+        const fs::path parent=dir.parent_path();
+        if (parent.empty()) return;
+        const std::time_t now=std::time(nullptr);
+        std::error_code ec;
+        for (const auto& entry:fs::directory_iterator(parent,ec)) {
+            const fs::path sib=entry.path();
+            const std::string name=sib.filename().string();
+            if (name==self_name || !is_namespace_name(name)) continue;
+            auto st=fs::symlink_status(sib,ec);
+            if (ec || fs::is_symlink(st) || !fs::is_directory(st)) continue;
+            struct stat dst{};
+            if (lstat(sib.c_str(),&dst)!=0 || !S_ISDIR(dst.st_mode)) continue;
+            std::time_t newest=dst.st_mtime;
+            bool safe=true;
+            std::vector<fs::path> files;
+            for (const auto& item:fs::directory_iterator(sib,ec)) {
+                if (ec) { safe=false; break; }
+                struct stat fst{};
+                if (lstat(item.path().c_str(),&fst)!=0 || !S_ISREG(fst.st_mode)) {
+                    safe=false; break;
+                }
+                if (fst.st_mtime>newest) newest=fst.st_mtime;
+                const std::string fname=item.path().filename().string();
+                const std::string ext=item.path().extension().string();
+                if (fname==".lock" || ext==".idx" || ext==".kv" || ext==".state" || ext==".tmp") {
+                    if (fname!=".lock") files.push_back(item.path());
+                } else {
+                    safe=false; break;
+                }
+            }
+            if (!safe || ec) continue;
+            if (now<newest || uint64_t(now-newest)<stale_namespace_sec) continue;
+            const fs::path lock_path=sib/".lock";
+            int sfd=::open(lock_path.c_str(),O_RDWR|O_NOFOLLOW);
+            if (sfd>=0) {
+                if (flock(sfd,LOCK_EX|LOCK_NB)!=0) { close(sfd); continue; }
+            } else if (errno!=ENOENT) {
+                continue;
+            }
+            for (const auto& f:files) fs::remove(f,ec);
+            if (sfd>=0) {
+                fs::remove(lock_path,ec);
+                close(sfd);
+            }
+            fs::remove(sib,ec);
+        }
     }
     // Run only on the writer. Reference-count by walking committed manifests
     // newest first. Unpublished/torn checkpoints are never needed on restart.

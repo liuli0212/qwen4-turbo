@@ -129,7 +129,7 @@ def reasoning_level(req):
     effort = {
         "none": "off",
         "minimal": "low",
-        "medium": "auto" if os.getenv("Q4_AUTO_EFFORT", "1") == "1" else "high",
+        "medium": "auto" if os.getenv("Q4_AUTO_EFFORT", "0") == "1" else "high",
         "max": "xhigh",
         "ultra": "xhigh",
     }.get(effort, effort)

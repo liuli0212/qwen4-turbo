@@ -21,7 +21,7 @@ from runtime import Job, Queue  # noqa: E402
 def policy(text, **kw):
     req = dict(
         messages=[dict(role="user", content=text)],
-        reasoning={"enabled": True, "effort": "medium"},
+        reasoning={"enabled": True, "effort": "auto"},
     )
     req.update(kw)
     return policy_for(req, req.get("tools"), api.reasoning_level(req))
@@ -67,8 +67,9 @@ def decisions():
     assert policy("You name chat sessions. Given the user's opening message").transient
     assert not policy("anything", q4_task="compression", q4_persist=True).transient
     assert policy("title", q4_task="memory").transient
-    with patch.dict(os.environ, Q4_AUTO_EFFORT="0"):
-        assert policy("hi").effort == "high"
+    assert policy("hi", reasoning={"enabled": True, "effort": "medium"}).effort == "high"
+    with patch.dict(os.environ, Q4_AUTO_EFFORT="1"):
+        assert policy("请读取当前文件", reasoning={"enabled": True, "effort": "medium"}).effort == "off"
     q = Queue()
     fg = Job(range(200000), 200, False, 0)
     fg.priority = "foreground"

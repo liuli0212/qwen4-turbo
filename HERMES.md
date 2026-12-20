@@ -24,7 +24,7 @@ hermes chat --provider custom:qwen_turbo -m Qwen4-35B-A3B-oQ6e-mtp --reasoning n
 
 服务版本 `20261220-092208` 与同目录的 Python 和 Metal 程序配套使用。上一版运行目录为 `20261220-082831`，升级前的工程、启动配置和两个命令备份在 `../qwen4-turbo-before-policy-20261220-091915/`。全局 Hermes 模型配置保持原样。只读任务分类修正前的版本为 `20261220-091915`，备份在 `../qwen4-turbo-before-policy-20261220-092208/`。
 
-- `hermes-turbo` 默认传入 `--reasoning medium`。可用 `--reasoning none` 直答、`--reasoning low` 轻量思考、`--reasoning high` 或 `--reasoning xhigh` 深度思考。HTTP 的 `medium` 和 `auto` 进入自动策略，未指定思考选项时仍默认关闭。设置服务环境变量 `Q4_AUTO_EFFORT=0` 可将 medium 恢复为 high。
+- `hermes-turbo` 默认传入 `--reasoning medium`。可用 `--reasoning none` 直答、`--reasoning low` 轻量思考、`--reasoning high` 或 `--reasoning xhigh` 深度思考。默认关闭自动切档（`Q4_AUTO_EFFORT=0`），`medium` 固定映射为 `high` 以避免多轮对话切换思维强度导致 KV Cache 前缀失效；未指定思考选项时仍默认关闭。如需按轮自动切档，可显式传 `auto` 或设置服务环境变量 `Q4_AUTO_EFFORT=1`。
 - 自动策略根据本轮用户文本的关键词和长度、任务类型及强制工具选择判断。简单查询、读取文件、指定工具、摘要通常直答，普通代码走 low，复杂调试和长问题走 high。它是启发式规则。工具返回的内容不参与关键词判断。自动模式的纯文本主对话达到 16,384 token 后保持 high 模板，直答时预填结束思考标记，原本判为 low 的请求提升到 high。此举保留模型开头的思考指令，降低长会话重算风险。跨过阈值、显式更换档位、切换图片、变更工具说明或系统消息都可能引起一次重算。
 - 流式聊天、带工具的主任务优先，独立非流式请求和可识别的子任务为普通级，Hermes 压缩、标题、定时任务及技能整理为后台级。识别依赖特定的 Hermes 提示开头，不能保证覆盖所有客户端或自定义模板。请求体可用 `q4_task` 指定 chat、subagent、compression、title、memory、curator 或 cron，用 `q4_priority` 强制 foreground、normal 或 background。两者仅供本地接口使用。
 - 后台最多占 14 个准入位置，总数仍为 16。按每 1,024 个输入 token 的局部摘要估算新增量，只用于排队。真正复用仍需原生引擎逐 token 比较。前台和普通任务遇到后台等待时，通常分别在运行 5 秒和 2 秒后让出 GPU。后台遇到其他级别任务时，运行 250 毫秒后即可请求让出，须等当前计算块结束。等待越久优先级越高。图片、非贪心生成及没有可用缓存槽的任务仍会阻塞。

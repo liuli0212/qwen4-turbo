@@ -31,7 +31,8 @@ def text_test():
     assert not decode(sample.replace('days','bad'))[0]
     assert len(decode(sample+sample)[0])==2
 
-    assert reasoning_level({'reasoning':{'effort':'medium'}})=='auto'
+    assert reasoning_level({'reasoning':{'effort':'medium'}})=='high'
+    assert reasoning_level({'reasoning':{'effort':'auto'}})=='auto'
     assert reasoning_level({'reasoning':{'enabled':False,'effort':'high'}})=='off'
     assert reasoning_level({'reasoning_effort':'xhigh'})=='xhigh'
     calls, _, _ = decode(sample.replace('重庆','a</parameter>b'))

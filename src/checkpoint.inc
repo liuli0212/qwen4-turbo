@@ -136,6 +136,7 @@
             disk_groups=std::move(m.pages);
             if (n%PageStore::group) disk_groups.pop_back();
             points.push_back(std::move(s));
+            store.touch_unlocked(file);
             store.restored+=n;
             return true;
         }
