@@ -26,13 +26,17 @@ hermes chat --provider custom:qwen_turbo -m Qwen4-35B-A3B-oQ6e-mtp --reasoning n
 
 - `hermes-turbo` 默认传入 `--reasoning medium`。可用 `--reasoning none` 直答、`--reasoning low` 轻量思考、`--reasoning high` 或 `--reasoning xhigh` 深度思考。默认关闭自动切档（`Q4_AUTO_EFFORT=0`），`medium` 固定映射为 `high` 以避免多轮对话切换思维强度导致 KV Cache 前缀失效；未指定思考选项时仍默认关闭。如需按轮自动切档，可显式传 `auto` 或设置服务环境变量 `Q4_AUTO_EFFORT=1`。
 - 自动策略根据本轮用户文本的关键词和长度、任务类型及强制工具选择判断。简单查询、读取文件、指定工具、摘要通常直答，普通代码走 low，复杂调试和长问题走 high。它是启发式规则。工具返回的内容不参与关键词判断。自动模式的纯文本主对话达到 16,384 token 后保持 high 模板，直答时预填结束思考标记，原本判为 low 的请求提升到 high。此举保留模型开头的思考指令，降低长会话重算风险。跨过阈值、显式更换档位、切换图片、变更工具说明或系统消息都可能引起一次重算。
-- 流式聊天、带工具的主任务优先，独立非流式请求和可识别的子任务为普通级，Hermes 压缩、标题、定时任务及技能整理为后台级。识别依赖特定的 Hermes 提示开头，不能保证覆盖所有客户端或自定义模板。请求体可用 `q4_task` 指定 chat、subagent、compression、title、memory、curator 或 cron，用 `q4_priority` 强制 foreground、normal 或 background。两者仅供本地接口使用。
+- 流式聊天、带工具的主任务优先，独立非流式请求和可识别的子任务为普通级，Hermes 压缩、标题、定时任务及技能整理为后台级。识别依赖特定的 Hermes 提示开头，不能保证覆盖所有客户端或自定义模板。请求体可用 `q4_task` 指定 chat、subagent、compression、title、memory、review、curator 或 cron，用 `q4_priority` 强制 foreground、normal 或 background。两者仅供本地接口使用。
+- Hermes 的记忆复查、技能复查和联合复查归为 `review`。带工具的请求须同时匹配最新一条用户消息的模板开头与末尾工具限制。工具续轮沿用该消息，出现新用户消息后重新判断。带有明确用户指定复查重点的指令跳过自动识别。未提供重点的手动 `/refine` 可能与自动复查完全相同，模板变更也可能导致漏判。指定 `q4_task=chat` 可绕过模板分类，`q4_priority` 只覆盖优先级。分类不改写对话、工具或客户端明确指定的思考强度。
 - 后台最多占 14 个准入位置，总数仍为 16。按每 1,024 个输入 token 的局部摘要估算新增量，只用于排队。真正复用仍需原生引擎逐 token 比较。前台和普通任务遇到后台等待时，通常分别在运行 5 秒和 2 秒后让出 GPU。后台遇到其他级别任务时，运行 250 毫秒后即可请求让出，须等当前计算块结束。等待越久优先级越高。图片、非贪心生成及没有可用缓存槽的任务仍会阻塞。
-- 压缩、标题及显式标为 memory 的任务默认使用临时缓存，预填充分块上限为 2,048，优先使用辅助槽或短槽。正常、暂停恢复、手动保存、空闲、卸载均跳过这类分支的磁盘持久化。可用布尔值 `q4_persist` 覆盖单次策略，服务关闭持久化时无法强制开启。这个选项不控制 Hermes 会话记录，也不阻止后续请求将相同内容作为新历史保存。普通请求继续使用原有保存间距。默认策略下，解码暂停重送的后缀不再推进磁盘恢复点。
+- 压缩、标题、复查及显式标为 memory 的任务默认只读磁盘缓存，预填充分块上限为 2,048。先复用已有内存前缀，保留父会话的可用边界时不让更长的 SSD 恢复点覆盖它。没有可用父边界时允许从 SSD 恢复，不更新索引时间。正常、暂停恢复、手动保存、空闲、卸载均跳过这类分支的磁盘持久化。请求头 `X-oMLX-Cache-Store: off` 可单独禁用写入。请求体布尔值 `q4_persist` 优先于该请求头与任务默认值，服务关闭持久化时无法强制开启。这个选项不控制 Hermes 会话记录，也不阻止后续请求将相同内容作为新历史保存。普通请求继续使用原有保存间距。默认策略下，解码暂停重送的后缀不再推进磁盘恢复点。
+- 各槽在原有快照预算内优先保留普通文本请求的稳定输入和已提交输出末端。复查分支可以继续追加并调用工具，主会话回到共同前缀时按 token 比对回退。超过容量时最旧的边界仍可淘汰。整槽被替换、前缀更改、清理内存或重启后不保证内存命中。此保护与客户端名称无关。
 - 只有真实溢出返回 `context_length_exceeded`。工具修复重试保留累计 usage，同时给出 `initial_prompt_tokens` 和 `initial_cached_tokens` 供 Hermes 计算窗口。仅支持文本 response_format。json_object 与 json_schema 在开启 SSE 前返回 400 unsupported_parameter，支持降级的 Hermes 辅助调用可去掉约束重试。需要强制结构化结果时可使用带参数校验的工具。
 - `qwen-turbo-status --perf 24` 按优先级和首轮缓存结果汇总。JSONL 中的 `requested_effort` 是映射后的策略，`template_effort` 为模板，`effort` 为实际生成档。另有 `priority`、`task`、`transient`、`estimated_new_tokens`。缓存结果包括 ram、ssd、vision、transient、ram_miss、no_candidate、prefix_mismatch、store_error。ssd_candidates 是本轮可尝试的不同索引长度数。可用 `python3 bench/cache_diff.py OLD.idx NEW.idx` 只读比较两个 v7 索引，只输出计数。索引本身包含消息 token，请妥善保管。
 
 使用本机 Hermes 虚拟环境依次运行 `tests/policy_unit.py`、`tests/policy_live.py`、`tests/stable_resume.py` 和 `tests/mixed_service.py`。第一项验证 Hermes 错误分类、格式降级和两种重试计数，后三项使用独立进程、临时缓存和合成输入。
+
+使用相同环境运行 `tests/review_policy_live.py` 检查 HTTP 复查分类和只读恢复，运行 `tests/branch_protection.py` 检查真实 Metal 长解码后的两槽回退。两项均使用临时目录和合成输入。
 
 ## 接口与限制
 

@@ -254,6 +254,9 @@ struct Qwen4Engine::Impl {
     static constexpr size_t row = 5 * 2048;
     struct Snapshot {
         int pos = 0, next = 0;
+        // RAM only. A reviewed branch must not age out its parent's state
+        // simply by decoding more than one rolling window.
+        bool turn_boundary = false;
         int64_t hist[2] = {0, 0};
         RawFloatBuf states, tail;
         // Last committed normalized hidden state: 8 KiB instead of a full
@@ -560,6 +563,20 @@ struct Qwen4Engine::Impl {
         else std::copy_n(point.hist, 2, ple_tok_hist);
     }
 
+    // Keep the newest completed turn boundaries in the existing budget.
+    // Never evict this frame's anchor/input. When a short slot runs out of
+    // space, sacrifice the oldest boundary first. A mismatch still invalidates
+    // every descendant before any KV rows are overwritten.
+    auto eviction_candidate() {
+        auto oldest = points.end();
+        for (auto it = points.begin(); it != points.end(); ++it) {
+            if (it->pos == prompt_anchor || it->pos == input_end) continue;
+            if (!it->turn_boundary) return it;
+            if (oldest == points.end()) oldest = it;
+        }
+        return oldest;
+    }
+
     void checkpoint_from(const float* recent_data, size_t recent_total_floats) {
         wait_pending_rollback();
         if (cur_pos != int(prefix.size())) throw std::logic_error("Prefix state mismatch");
@@ -571,8 +588,7 @@ struct Qwen4Engine::Impl {
         // before copying so we avoid fresh mmap + page faults.
         Snapshot s;
         if (snap_pool.empty() && points.size() >= limit) {
-            auto drop = points.begin();
-            while (drop != points.end() && (drop->pos == prompt_anchor || drop->pos == input_end)) ++drop;
+            auto drop = eviction_candidate();
             if (drop != points.end() && (drop + 1) != points.end()) {
                 s = std::move(*drop);
                 points.erase(drop);
@@ -585,6 +601,7 @@ struct Qwen4Engine::Impl {
             s = acquire_snap();
         }
 
+        s.turn_boundary = false; // recycled storage
         s.pos = cur_pos;
         s.next = next_id;
         std::memcpy(s.hidden, static_cast<const float*>(mixed_buf.contents) + 2048u * hidden_index, sizeof(s.hidden));
@@ -599,13 +616,14 @@ struct Qwen4Engine::Impl {
         }
         transfer(s, true);
 
-        points.push_back(std::move(s));
-        if (points.size() > limit) {
-            auto drop = points.begin();
-            while (drop->pos == prompt_anchor || drop->pos == input_end) ++drop;
+        // Copy the draft tail before dropping the previous last point.
+        // Choose before insertion so the new point is never a victim.
+        if (points.size() >= limit) {
+            auto drop = eviction_candidate();
             release_snap(std::move(*drop));
             points.erase(drop);
         }
+        points.push_back(std::move(s));
     }
 
     std::string cache_namespace;
@@ -1830,7 +1848,13 @@ void Qwen4Engine::discard_staging() {
 void Qwen4Engine::persist_cache() {
     auto& x=*impl_;
     x.wait_pending_rollback();
-    if (!x.store.enabled || x.points.empty()) return;
+    if (x.points.empty() || x.transient || !x.image_key.empty()) return;
+    // Preserve both the committed suffix and the stable input (e.g. if
+    // Hermes re-renders reasoning). Works even with SSD caching disabled.
+    x.points.back().turn_boundary = true;
+    for (auto& point : x.points)
+        if (point.pos == x.prompt_anchor) point.turn_boundary = true;
+    if (!x.store.enabled) return;
     if (x.store.stride==1) x.save_ssd_checkpoint(x.points.back());
     else {
         // Persist the common prompt boundary even when the model chooses a
@@ -1966,7 +1990,11 @@ StepResult Qwen4Engine::prefill_cached(const std::vector<int>& tokens, int& reus
         if (mem_pos<x.saved_pos) x.saved_pos=0;
     }
     auto ssd_t0 = std::chrono::steady_clock::now();
-    const bool ssd_loaded = x.load_ssd_checkpoint(tokens, mem_pos);
+    // An SSD restore replaces the whole branch, including recurrent states.
+    // A read-only fork with a live parent must keep that exact KV history.
+    const bool protect_parent = x.transient && std::any_of(
+        x.points.begin(), x.points.end(), [](const auto& s) { return s.turn_boundary; });
+    const bool ssd_loaded = !protect_parent && x.load_ssd_checkpoint(tokens, mem_pos);
     double ssd_restore_ms = 0.0;
     if (ssd_loaded) {
         ssd_restore_ms = std::chrono::duration<double, std::milli>(
@@ -2021,7 +2049,7 @@ StepResult Qwen4Engine::prefill_cached(const std::vector<int>& tokens, int& reus
         // A disconnect can arrive while the GPU is computing a whole
         // chunk. Preserve the RAM checkpoint for a yield, skip new I/O.
         if (cancelled_now) return result;
-        if (x.cacheable(length) && x.store.stride>1 && end%PageStore::group==0 && end<length) {
+        if (x.can_write_ssd(length) && x.store.stride>1 && end%PageStore::group==0 && end<length) {
             if (did_cp) x.save_ssd_checkpoint(x.points.back(),0,true);
             else {
                 Impl::Snapshot stage_s{};

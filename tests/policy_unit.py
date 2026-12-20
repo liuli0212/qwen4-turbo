@@ -27,6 +27,42 @@ def policy(text, **kw):
     return policy_for(req, req.get("tools"), api.reasoning_level(req))
 
 
+def reviews():
+    tools = [{"type": "function", "function": {"name": "memory"}}]
+    history = [dict(role="user", content="Check my project"),
+               dict(role="assistant", content="Done")]
+    tail = ("\n\nYou can only call {} management tools. "
+            "Other tools will be denied at runtime — do not attempt them.")
+    for opening, allowed in [
+        ("consider saving to memory if appropriate.", "memory"),
+        ("update the skill library.", "skill"),
+        ("update two things:", "memory and skill"),
+    ]:
+        start = "Review the conversation above and " + opening
+        text = start + " Details." + tail.format(allowed)
+        messages = history + [dict(role="user", content=text)]
+        request = dict(messages=messages, tools=tools, stream=True)
+        for continuation in ([], [dict(role="assistant", content=""),
+                                  dict(role="tool", content="result")]):
+            req = dict(request, messages=messages + continuation)
+            decision = policy_for(req, tools, "high")
+            assert decision.task == "review" and decision.priority == "background"
+            assert decision.transient and decision.effort == "high"
+        custom = text + " Exception — these configured tools are also allowed: foo."
+        assert policy([dict(type="text", text=custom)], tools=tools).task == "review"
+        for other in (start, "Quote: " + text, text + " Explain this.",
+                      start + " The user explicitly requested this review" + tail.format(allowed)):
+            assert policy(other, tools=tools).task == "chat"
+        assert policy(text).task == "chat"
+        assert policy_for(dict(request, q4_task="chat"), tools, "high").priority == "foreground"
+        override = policy_for(dict(request, q4_priority="normal", q4_persist=True), tools, "high")
+        assert override.priority == "normal" and not override.transient
+        for extra in ([dict(role="tool", content=text)],
+                      messages + [dict(role="user", content="Back to my project")]):
+            assert policy_for(dict(request, messages=history + extra), tools, "high").task == "chat"
+    print("Review templates, continuations, false positives and explicit overrides passed")
+
+
 def decisions():
     assert policy("请读取当前文件").effort == "off"
     assert (
@@ -213,6 +249,7 @@ def interfaces():
 
 
 if __name__ == "__main__":
+    reviews()
     decisions()
     with (
         tempfile.TemporaryDirectory() as home,

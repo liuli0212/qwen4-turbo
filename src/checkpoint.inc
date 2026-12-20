@@ -1,8 +1,11 @@
     // Called only for committed states, never for speculative KV rows.
     static constexpr size_t bytes_per_page = 10*(2*K_PAGE_BYTES+IK_PAGE_BYTES+IBLK_PAGE_BYTES);
     static constexpr size_t state_floats = 30*(3*8192+32*128*128)+9*8192;
-    bool cacheable(int n) const {
-        return store.enabled && !transient && image_key.empty() && n>=int(store.minimum);
+    bool can_read_ssd(int n) const {
+        return store.enabled && image_key.empty() && n>=int(store.minimum);
+    }
+    bool can_write_ssd(int n) const {
+        return !transient && can_read_ssd(n);
     }
     bool settle_save() {
         if (!ticket) return true;
@@ -17,7 +20,7 @@
     bool save_ssd_checkpoint(const Snapshot& s, int spacing=0, bool stage_only=false) {
         settle_save();
         int n=s.pos;
-        if (approximate || !cacheable(n) || n>int(prefix.size()) || n<=saved_pos) return true;
+        if (approximate || !can_write_ssd(n) || n>int(prefix.size()) || n<=saved_pos) return true;
         if (!spacing) spacing=int(store.stride);
         if (saved_pos>0 && n-saved_pos<spacing) return true;
         size_t num_pages=(n+255)/256;
@@ -76,7 +79,7 @@
         return true;
     }
     bool load_ssd_checkpoint(const std::vector<int>& tokens,int min_pos) {
-        if (!cacheable(int(tokens.size())) || min_pos>=int(tokens.size())) return false;
+        if (!can_read_ssd(int(tokens.size())) || min_pos>=int(tokens.size())) return false;
         // Drain any cross-branch background writes/collections first, then hold
         // a shared filesystem lock so collect() cannot unlink files mid-restore.
         store.flush();
@@ -93,6 +96,7 @@
                 continue;
             }
             Snapshot s{};
+            s.turn_boundary=true;
             s.pos=n; s.next=m.h.next;
             s.hist[0]=tokens[n-2]; s.hist[1]=tokens[n-1];
             size_t tail=std::min(2047,n)*row;
@@ -136,7 +140,7 @@
             disk_groups=std::move(m.pages);
             if (n%PageStore::group) disk_groups.pop_back();
             points.push_back(std::move(s));
-            store.touch_unlocked(file);
+            if (!transient) store.touch_unlocked(file);
             store.restored+=n;
             return true;
         }

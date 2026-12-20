@@ -567,6 +567,10 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(req["messages"], list):
                 return self.error(400, "Invalid messages")
             tools = [] if req.get("tool_choice") == "none" else req.get("tools", [])
+            # oMLX compatibility: disable writes only. Native per-request
+            # controls take precedence and cannot enable a disabled store.
+            if self.headers.get("X-oMLX-Cache-Store", "").strip().lower() == "off":
+                req.setdefault("q4_persist", False)
             requested = reasoning_level(req)
             self.trace.row["requested_effort"] = requested
             policy = policy_for(req, tools, requested)
@@ -715,7 +719,7 @@ class Handler(BaseHTTPRequestHandler):
             # long adaptive chats keep the same high header on every turn.
             # Close the native thinking block at the tail for direct answers.
             stable = (self.trace.row["requested_effort"] == "auto" and len(ids) >= 16384 and
-                      policy.task == "chat" and not images)
+                      policy.task in ("chat", "review") and not images)
             if stable and effort != "high":
                 ids = worker.encoder.encode(messages, tools, "high")
                 if effort == "off":

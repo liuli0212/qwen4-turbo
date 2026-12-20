@@ -25,6 +25,34 @@ def text_part(message):
     return ""
 
 
+# Hermes sends a review as a new user turn on the full parent transcript.
+# Require both a known opening and the dispatcher's tool restriction. Never
+# infer a review from a tool name, quoted transcript or previous user turn.
+_REVIEW_OPENINGS = (
+    "Review the conversation above and consider saving to memory if appropriate.",
+    "Review the conversation above and update the skill library.",
+    "Review the conversation above and update two things:",
+)
+_REVIEW_TAIL = re.compile(
+    r"\n\nYou can only call (?:memory and skill|skill|memory) management tools\. "
+    r"Other tools will be denied at runtime — do not attempt them\."
+    r"(?: Exception — these configured tools are also allowed: [^\n]+\.)?\Z"
+)
+
+
+def is_review(messages):
+    for message in reversed(messages):
+        if message.get("role") != "user":
+            continue
+        text = text_part(message).strip()
+        return (
+            text.startswith(_REVIEW_OPENINGS)
+            and "The user explicitly requested this review" not in text
+            and _REVIEW_TAIL.search(text) is not None
+        )
+    return False
+
+
 def task_kind(messages, tools):
     # Match Hermes' control preambles only, never arbitrary tool results.
     first = messages[0]
@@ -36,6 +64,8 @@ def task_kind(messages, tools):
             return "compression"
         if lead.startswith("You name chat sessions. Given the user's opening message"):
             return "title"
+    if tools and is_review(messages):
+        return "review"
     for m in messages:
         if m.get("role") not in ("system", "developer", "user"):
             continue
@@ -94,12 +124,13 @@ def policy_for(req, tools, requested):
         "compression",
         "title",
         "memory",
+        "review",
         "cron",
         "curator",
         "subagent",
     ):
         raise ValueError("Bad task")
-    temporary = task in ("compression", "title", "memory")
+    temporary = task in ("compression", "title", "memory", "review")
     if temporary or task in ("cron", "curator"):
         priority = "background"
     elif task == "subagent":
@@ -122,7 +153,7 @@ def policy_for(req, tools, requested):
         sample = user if len(user) <= 4096 else user[:2048] + "\n" + user[-2048:]
         sample = _READ_ONLY.sub(" ", _PATH.sub(" ", sample))
         if (
-            temporary
+            (temporary and task != "review")
             or req.get("tool_choice") == "required"
             or isinstance(req.get("tool_choice"), dict)
         ):
