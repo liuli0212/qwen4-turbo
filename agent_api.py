@@ -1,6 +1,7 @@
 """Loopback-only Qwen4 chat completions for Hermes. All inference is local."""
 
 from runtime import Worker, Job
+from inference_log import Trace
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
 from referencing import Registry
@@ -454,6 +455,8 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(buf)
 
     def error(self, status, msg):
+        if getattr(self, "trace", None):
+            self.trace.row.update(status=status, finish_reason="error")
         payload = dict(
             error=dict(
                 message=msg,
@@ -529,6 +532,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(200, worker.info())
         if self.path.rstrip("/") != "/v1/chat/completions":
             return self.error(404, "Use /v1/chat/completions")
+        self.trace = Trace(MODEL)
         try:
             size = int(self.headers.get("Content-Length", 0))
             if not 0 < size <= 32 * 1024 * 1024:
@@ -564,10 +568,14 @@ class Handler(BaseHTTPRequestHandler):
                 "Invalid messages, tools or generation parameters. Check the message parts and context length.",
             )
         except (ConnectionError, socket.timeout):
-            pass
+            if self.trace.row["status"] == 500:
+                self.trace.row.update(status=499, finish_reason="cancelled")
         except Exception as exc:
             print("worker error:", type(exc).__name__, file=sys.stderr)
             self.error(500, "Local inference failed")
+        finally:
+            self.trace.finish()
+            self.trace = None
 
     def chat(self, req):
         try:
@@ -687,8 +695,18 @@ class Handler(BaseHTTPRequestHandler):
             return self.error(400, "Invalid output limit")
         n = min(n, LIMIT - len(ids))
         streaming = bool(req.get("stream"))
+        self.trace.row.update(
+            context_tokens=len(ids),
+            tools=len(tools),
+            images=len(images),
+            effort=effort,
+            stream=streaming,
+            temperature=temp,
+            max_tokens=n,
+            prepare_ms=self.trace.elapsed(),
+        )
         meta = dict(
-            id="chatcmpl-" + uuid.uuid4().hex,
+            id=self.trace.row["id"],
             model=MODEL,
             created=int(time.time()),
             object="chat.completion.chunk" if streaming else "chat.completion",
@@ -716,6 +734,8 @@ class Handler(BaseHTTPRequestHandler):
             decoder = Decoder(worker.encoder.tok, schemas, effort != "off", stops=stops)
             job = Job(ids, n, bool(images), temp)
             job.anchor = anchor
+            job.trace = self.trace
+            self.trace.jobs.append(job)
             gen = worker.generate(
                 job,
                 ids,
@@ -739,6 +759,10 @@ class Handler(BaseHTTPRequestHandler):
                 visible = True
                 if streaming:
                     chunk(delta)
+                    if delta.get("reasoning_content"):
+                        self.trace.reasoning()
+                    if delta.get("content"):
+                        self.trace.visible()
                 else:
                     for k, v in delta.items():
                         msg[k] = msg.get(k, "") + v
@@ -797,6 +821,7 @@ class Handler(BaseHTTPRequestHandler):
             if req.get("parallel_tool_calls") is False:
                 decoder.calls = decoder.calls[:1]
             finish = "tool_calls"
+            self.trace.row["tool_calls"] = len(decoder.calls)
             if streaming:
                 chunk(
                     {
@@ -805,6 +830,7 @@ class Handler(BaseHTTPRequestHandler):
                         ]
                     }
                 )
+                self.trace.visible()
             else:
                 msg["tool_calls"] = decoder.calls
                 msg["content"] = msg["content"] or None
@@ -828,6 +854,7 @@ class Handler(BaseHTTPRequestHandler):
                     usage=usage,
                 ),
             )
+        self.trace.row.update(status=200, finish_reason=finish)
 
 
 if __name__ == "__main__":

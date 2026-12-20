@@ -43,6 +43,7 @@ class Job:
         self.cancelled = self.stopped = False
         self.anchor = 0
         self.first = None
+        self.trace = None
         self.slices = 0
         self.generated = 0
         self.wait = 0
@@ -289,7 +290,7 @@ class Worker:
             return
         if self.proc:
             self.stop()
-        env = dict(os.environ)
+        env = dict(os.environ, Q4_PERF_STATS="1")
         env["Q4_SECONDARY_LIMIT"] = str(CAPACITY[1])
         if self.enabled:
             env["Q4_CACHE_DIR"] = str(self.cache)
@@ -333,7 +334,17 @@ class Worker:
             # one contiguous token stream, with the emitted suffix after it.
             prompt = array("i", ids)
             while True:
+                cold = bool(job.trace) and (not self.proc or self.proc.poll() is not None)
+                started_load = CLOCK() if cold else 0.0
                 self.start(pulse)
+                if cold:
+                    job.trace.add_load_ms((CLOCK() - started_load) * 1000.0)
+                perf = None
+                prev_store = getattr(self, "store", None) or {}
+                prev_written = prev_store.get("written_bytes", 0)
+                prev_restored = prev_store.get("restored_tokens", 0)
+                prev_store_errors = prev_store.get("errors", 0)
+                is_resume = bool(output)
                 input_count = len(prompt) + len(output)
                 slice_tokens = 0
                 reserve = "" if job.slot is None else f"R {job.slot} "
@@ -380,10 +391,14 @@ class Worker:
                         raise AgentRequestError(line[4:])
                     if line.startswith("SLOT "):
                         job.slot = int(line.split()[1])
+                    if line.startswith("PERF1 "):
+                        perf = line.split()[1:]
                     if line.startswith("TOK "):
                         slice_tokens += 1
                         if job.first is None:
                             job.first = CLOCK()
+                            if job.trace:
+                                job.trace.first_token(job)
                         if job.cancelled or job.stopped:
                             continue
                         output.append(int(line[4:]))
@@ -396,6 +411,19 @@ class Worker:
                         if slice_tokens > 1:
                             decode_tokens += slice_tokens - 1
                             decode_ms += float(decode)
+                        if job.trace:
+                            cur_store = getattr(self, "store", None) or {}
+                            job.trace.segment(
+                                perf,
+                                ttft,
+                                decode,
+                                slice_tokens,
+                                mem,
+                                is_resume=is_resume,
+                                ssd_written=max(0, cur_store.get("written_bytes", 0) - prev_written),
+                                ssd_restored=max(0, cur_store.get("restored_tokens", 0) - prev_restored),
+                                ssd_errors=max(0, cur_store.get("errors", 0) - prev_store_errors),
+                            )
                         if job.cached is None:
                             job.cached = int(cached)
                         self.mem = float(mem)

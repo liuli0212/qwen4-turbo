@@ -12,6 +12,9 @@ struct SpeculativeStats {
     int total_generated = 0;
     int total_verified = 0;
     int total_steps = 0;
+    int prefill_tokens = 0;
+    int draft_proposed = 0, draft_accepted = 0;
+    int lookup_proposed = 0, lookup_accepted = 0;
     double avg_accept_len = 0.0;
     double prefill_wall_ms = 0.0;
     double prefill_gpu_ms = 0.0;

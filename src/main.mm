@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <csignal>
 #include <cstdio>
@@ -466,7 +467,7 @@ int main(int argc, char** argv) try {
         DFlash2Engine df;
         if (use_dflash) df.load(draft_dir, df_shader_path, eng);
         SamplingParams sp{};
-        auto generate = [&](const std::vector<int>& pids) {
+        auto generate = [&](const std::vector<int>& pids, double vision_ms = 0.0) {
             if (max_tokens > max_seq || pids.empty() || pids.size() > size_t(max_seq - max_tokens))
                 throw std::invalid_argument("Empty prompt or generation exceeds --max-seq");
             if (use_dflash) {
@@ -479,6 +480,13 @@ int main(int argc, char** argv) try {
                     if (!g_cancel.load() || g_reason.load()==SIGURG) eng.persist_cache();
                     else if (g_reason.load()!=SIGUSR2) eng.discard_staging();
                     eng.report_store();
+                    if (std::getenv("Q4_PERF_STATS")) {
+                        printf("PERF1 %d %d %d %d %d %d %.3f %.3f %.3f %.3f %.3f\n",
+                               st.prefill_tokens, st.total_steps, st.draft_proposed, st.draft_accepted,
+                               st.lookup_proposed, st.lookup_accepted, st.prefill_gpu_ms,
+                               st.total_draft_gpu_ms, st.total_verify_gpu_ms, st.total_rollback_gpu_ms,
+                               vision_ms);
+                    }
                     printf("DONE %d %.3f %.3f %.3f %.2f\n", st.cached_tokens, st.prefill_wall_ms,
                            st.total_wall_ms, st.avg_accept_len, phys_footprint_gb());
                     return;
@@ -609,8 +617,16 @@ int main(int argc, char** argv) try {
                         beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical
                         reason:@"Local Metal inference"];
                     try {
-                        if (mode == "agent") eng.set_images(ids,images,model_dir,root+"/shaders/vision.metal");
-                        generate(ids);
+                        double vision_ms = 0.0;
+                        if (mode == "agent") {
+                            auto vt0 = std::chrono::steady_clock::now();
+                            eng.set_images(ids,images,model_dir,root+"/shaders/vision.metal");
+                            if (!images.empty()) {
+                                vision_ms = std::chrono::duration<double, std::milli>(
+                                    std::chrono::steady_clock::now() - vt0).count();
+                            }
+                        }
+                        generate(ids, vision_ms);
                     } catch (...) {
                         [[NSProcessInfo processInfo] endActivity:busy];
                         throw;

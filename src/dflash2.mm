@@ -897,9 +897,10 @@ SpeculativeStats DFlash2Engine::generate(Qwen4Engine& target,
     // 1. Prefill prompt with DFlash2 hidden capture enabled on last chunk!
     auto pre = reuse ? target.prefill_cached(prompt_ids, st.cached_tokens, max_new_tokens, do_sample, cancel)
                      : target.forward_greedy(prompt_ids, nullptr, true, do_sample);
-    if (cancel && cancel->load(std::memory_order_relaxed)) return st;
+    st.prefill_tokens = std::max(0, target.current_pos() - st.cached_tokens);
     st.prefill_wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     st.prefill_gpu_ms = pre.gpu_ms;
+    if (cancel && cancel->load(std::memory_order_relaxed)) return st;
     int bonus = pre.next_token;
     if (do_sample) {
         build_probs(target.logits_ptr(), vocab_sz, sampling, probs);
@@ -1047,6 +1048,14 @@ SpeculativeStats DFlash2Engine::generate(Qwen4Engine& target,
                 build_probs(all_logits + size_t(matched) * vocab_sz, vocab_sz, sampling, probs);
                 next_bonus = sample_from_probs(probs, rng);
             }
+        }
+        // Exclude the target bonus and keep prompt lookup separate from DFlash.
+        if (proposed) {
+            st.lookup_proposed += block - 1;
+            st.lookup_accepted += matched;
+        } else {
+            st.draft_proposed += block - 1;
+            st.draft_accepted += matched;
         }
         int accepted = matched + 1;
         if (adaptive && block>1) {

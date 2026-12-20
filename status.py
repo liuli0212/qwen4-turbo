@@ -2,19 +2,28 @@
 
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import argparse, json, secrets, time, webbrowser
-import httpx
+import argparse, json, secrets, sys, time, webbrowser
 
 BASE = "http://127.0.0.1:8317/v1"
 KEY = Path.home() / ".hermes/qwen-turbo.key"
-client = httpx.Client(
-    trust_env=False,
-    timeout=60,
-    headers={"Authorization": "Bearer " + KEY.read_text().strip()},
-)
+_client = None
+
+
+def get_client():
+    global _client
+    if _client is None:
+        import httpx
+
+        _client = httpx.Client(
+            trust_env=False,
+            timeout=60,
+            headers={"Authorization": "Bearer " + KEY.read_text().strip()},
+        )
+    return _client
 
 
 def sample(action=None):
+    client = get_client()
     r = (
         client.post(BASE + "/cache/" + action)
         if action
@@ -116,7 +125,39 @@ if __name__ == "__main__":
     opts = p.add_mutually_exclusive_group()
     for k in ("watch", "dashboard", "json", "trim", "save", "flush", "unload"):
         opts.add_argument("--" + k, action="store_true")
+    opts.add_argument(
+        "--perf",
+        nargs="?",
+        const=24,
+        type=int,
+        metavar="HOURS",
+        help="summarize local inference logs (default: 24 hours)",
+    )
+    opts.add_argument(
+        "--last",
+        nargs="?",
+        const=10,
+        type=int,
+        metavar="N",
+        help="show the last N inference requests (default: 10)",
+    )
     a = p.parse_args()
+    if a.last is not None:
+        if not 1 <= a.last <= 10000:
+            p.error("count must be 1..10000")
+        from inference_log import last_requests
+
+        last_requests(a.last)
+        sys.exit(0)
+    if a.perf is not None:
+        if not 1 <= a.perf <= 720:
+            p.error("hours must be 1..720")
+        from inference_log import report
+
+        report(a.perf)
+        sys.exit(0)
+    import httpx
+
     try:
         if a.dashboard:
             dashboard()
@@ -137,5 +178,5 @@ if __name__ == "__main__":
                 time.sleep(2)
     except KeyboardInterrupt:
         pass
-    except (RuntimeError, httpx.HTTPError) as e:
+    except (OSError, RuntimeError, httpx.HTTPError) as e:
         raise SystemExit(str(e))
