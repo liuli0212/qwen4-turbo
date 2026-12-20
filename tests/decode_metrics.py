@@ -11,9 +11,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from runtime import Job, Worker
 
 
-def test_slices():
-    ids = [8, 12, 45] * 70000
+def test_slices(repeats=70000, anchor=0):
+    ids = [8, 12, 45] * repeats
     job = Job(ids, 8, False, 0)
+    job.anchor = anchor
     pipe = BytesIO()
     worker = object.__new__(Worker)
     worker.proc = Mock(stdin=pipe)
@@ -30,7 +31,9 @@ def test_slices():
     def lines(heartbeat, check):
         chunk, elapsed = segments[len(before)]
         pipe.seek(0)
-        reserve = "BASE 210000 R 0 " if before else ""
+        reserve = f"ANCHOR {anchor} " if anchor else ""
+        if before:
+            reserve = f"BASE {len(ids)} {reserve}R 0 "
         prefix = ids + [t for previous in before for t in previous]
         n = job.need - len(prefix)
         assert pipe.readline() == f"{reserve}S {n} 1 0 1 0 -1 @{len(prefix)}\n".encode()
@@ -61,4 +64,6 @@ def test_slices():
 
 if __name__ == "__main__":
     test_slices()
+    test_slices(100, 280)
+    test_slices(20)
     print("Long prompt, binary resume, weighted decode speed and single-token reply passed")

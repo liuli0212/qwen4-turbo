@@ -35,38 +35,36 @@ int main() {
     const std::time_t now = std::time(nullptr);
     const std::time_t ten_days_ago = now - 10 * 86400;
 
-    // 1. Prepare sibling namespaces before opening active v7-aaaa1111
-    const fs::path active = root / "v7-aaaa1111";
-    const fs::path stale_v6 = root / "v6-98976603";
-    const fs::path fresh_v7 = root / "v7-bbbb2222";
-    const fs::path locked_v7 = root / "v7-cccc3333";
-    const fs::path foreign_v7 = root / "v7-dddd4444";
-    const fs::path monitor_dir = root / ".monitor";
-
-    for (const auto& d : {stale_v6, fresh_v7, locked_v7, foreign_v7, monitor_dir}) {
+    const auto v7 = [&](char tag) { return root / ("v7-" + std::string(64,tag)); };
+    const std::string digest(64,'a');
+    const auto active=v7('a'), fresh_v7=v7('b'), locked_v7=v7('c'), foreign_v7=v7('d');
+    const auto stale_v6=root/"v6-9897660301909928090", stale_v7=v7('e');
+    const auto missing_lock=v7('f'), short_name=root/"v1-abc", monitor_dir=root/".monitor";
+    const auto linked=v7('1'), bad_index=v7('2'), unknown=v7('3'), bad_lock=v7('4');
+    for (const auto& d : {stale_v6,stale_v7,fresh_v7,locked_v7,foreign_v7,monitor_dir,
+                          missing_lock,short_name,linked,bad_index,unknown,bad_lock}) {
         fs::create_directories(d);
+        if (d!=missing_lock && d!=bad_lock)
+            write_dummy(d/".lock","",ten_days_ago);
+        write_dummy(d/(digest+".kv"),"kv",ten_days_ago);
+        write_dummy(d/(digest+".state"),"state",ten_days_ago);
+        write_dummy(d/("256-"+digest+".idx"),"idx",ten_days_ago);
+        write_dummy(d/(digest+".kv.tmp"),"tmp",ten_days_ago);
     }
-    write_dummy(stale_v6 / "256-deadbeef.idx", "idx", ten_days_ago);
-    write_dummy(stale_v6 / "01.kv", "kv", ten_days_ago);
-    write_dummy(stale_v6 / "02.state", "st", ten_days_ago);
-    write_dummy(stale_v6 / ".lock", "", ten_days_ago);
-    set_mtime(stale_v6, ten_days_ago);
-
-    write_dummy(fresh_v7 / "256-fresh.idx", "idx", now - 60);
-    set_mtime(fresh_v7, now - 60);
-
-    write_dummy(locked_v7 / ".lock", "", ten_days_ago);
-    write_dummy(locked_v7 / "256-locked.idx", "idx", ten_days_ago);
-    set_mtime(locked_v7, ten_days_ago);
+    write_dummy(fresh_v7/(digest+".kv"),"kv",now-60);
+    write_dummy(foreign_v7/"notes.tmp","keep",ten_days_ago);
+    write_dummy(unknown/"other.kv","keep",ten_days_ago);
+    write_dummy(bad_index/("999999-"+digest+".idx"),"keep",ten_days_ago);
+    fs::create_symlink(stale_v6/".lock",bad_lock/".lock");
+    fs::create_symlink(foreign_v7/"notes.tmp",linked/(std::string(64,'b')+".state"));
+    fs::create_directory_symlink(foreign_v7,v7('5'));
+    for (const auto& d:fs::directory_iterator(root))
+        if (!d.is_symlink()) set_mtime(d.path(),ten_days_ago);
     int held_fd = ::open((locked_v7 / ".lock").c_str(), O_RDWR | O_NOFOLLOW);
-    assert(held_fd >= 0);
-    assert(flock(held_fd, LOCK_EX | LOCK_NB) == 0);
-
-    write_dummy(foreign_v7 / "notes.txt", "keep", ten_days_ago);
-    set_mtime(foreign_v7, ten_days_ago);
-
-    write_dummy(monitor_dir / "writes-2026-12-01.log", "1 1\n", ten_days_ago);
-    set_mtime(monitor_dir, ten_days_ago);
+    assert(held_fd>=0 && flock(held_fd,LOCK_EX|LOCK_NB)==0);
+    fs::create_directories(active);
+    for (const auto* name:{"notes.tmp","other.idx","data.state","blob.kv"})
+        write_dummy(active/name,"keep",ten_days_ago);
 
     setenv("Q4_CACHE_STALE_DAYS", "7", 1);
     setenv("Q4_CACHE_TOUCH_SECONDS", "600", 1);
@@ -77,12 +75,14 @@ int main() {
         assert(s.enabled);
         s.flush();
 
-        // Stale v6 namespace must be removed; all protected siblings must survive.
-        assert(!fs::exists(stale_v6));
-        assert(fs::exists(fresh_v7));
-        assert(fs::exists(locked_v7));
-        assert(fs::exists(foreign_v7));
-        assert(fs::exists(monitor_dir));
+        assert(!fs::exists(stale_v6) && !fs::exists(stale_v7));
+        for (const auto& d:{fresh_v7,locked_v7,foreign_v7,monitor_dir,missing_lock,
+                             short_name,linked,bad_index,unknown,bad_lock})
+            assert(fs::exists(d/(digest+".kv")));
+        assert(fs::is_symlink(v7('5')) && fs::exists(foreign_v7/"notes.tmp"));
+        for (const auto* name:{"notes.tmp","other.idx","data.state","blob.kv"})
+            assert(fs::exists(active/name));
+        assert(!fs::exists(missing_lock/".lock"));
 
         // 2. Test LRU touch + debounce + eviction order
         std::vector<int> idsA(256, 1), idsB(256, 2), idsC(256, 3);

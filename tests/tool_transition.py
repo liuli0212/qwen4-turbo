@@ -11,7 +11,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from agent_api import Decoder, Encoder, tool_boundary
+from agent_api import Decoder, Encoder, tool_boundary  # noqa: E402
 
 
 def run():
@@ -38,6 +38,11 @@ def run():
         anchor = tool_boundary(ids, False)
         assert anchor and 248058 in ids
         requests.append(f"ANCHOR {anchor} 96 1 " + " ".join(map(str, ids)) + "\n")
+    # Resume immediately after the opening tool token. Only BASE can tell
+    # lookup that the token belongs to this generation despite the anchor.
+    requests.append(f"BASE {len(ids)} ANCHOR {anchor} 95 1 " +
+                    " ".join(map(str, ids + [248058])) + "\n")
+    cases.append(cases[-1])
     env = os.environ.copy()
     env.pop("Q4_CACHE_DIR", None)
     result = subprocess.run([ROOT / "qwen4_turbo", "--agent", "--trace", "--max-seq", "8192"],
@@ -45,8 +50,10 @@ def run():
                             env=env, check=True, timeout=90)
     turns = result.stdout.split("DONE ")
     assert len(turns) == len(cases) + 1
-    for turn, (name, key, value) in zip(turns, cases):
+    for i, (turn, (name, key, value)) in enumerate(zip(turns, cases)):
         decoder = Decoder(enc.tok, schemas, False)
+        if i == len(cases) - 1:
+            decoder.push(248058)
         proposals = []
         for line in turn.splitlines():
             if line.startswith("TOK "):
@@ -58,7 +65,7 @@ def run():
         assert not decoder.invalid and len(decoder.calls) == 1
         fn = decoder.calls[0]["function"]
         assert fn["name"] == name and json.loads(fn["arguments"]) == {key: value}
-    print("Verified new function, changed arguments and fallback to DFlash")
+    print("Verified new function, changed arguments, anchored resume and fallback to DFlash")
 
 
 if __name__ == "__main__":

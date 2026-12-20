@@ -33,7 +33,7 @@ ROOT = Path(__file__).resolve().parent
 MODEL = "Qwen4-35B-A3B-oQ6e-mtp"
 DIR = Path.home() / ".omlx/models/mlx-community" / MODEL
 LIMIT = 524288
-SHORT_SLOT_LIMIT = 16384
+TITLE_MAX_TOKENS = 256
 DEFAULT_MAX_TOKENS = max(1, int(os.getenv("Q4_DEFAULT_MAX_TOKENS", "32768")))
 END = (248044, 248046)
 PORT = int(os.getenv("Q4_PORT", "8317"))
@@ -41,8 +41,10 @@ KEY = Path.home() / ".hermes/qwen-turbo.key"
 
 
 def default_max_tokens(prompt_len, tools, task):
-    if task in ("title", "memory") or (not tools and prompt_len <= 4096):
-        return min(DEFAULT_MAX_TOKENS, max(1, SHORT_SLOT_LIMIT - prompt_len))
+    # Reserve the requested output first. Slot selection must follow the
+    # budget, even for short prompts that may trigger long reasoning.
+    if task == "title":
+        return min(DEFAULT_MAX_TOKENS, TITLE_MAX_TOKENS)
     return DEFAULT_MAX_TOKENS
 
 

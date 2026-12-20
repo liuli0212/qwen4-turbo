@@ -876,7 +876,10 @@ SpeculativeStats DFlash2Engine::generate(Qwen4Engine& target,
                                          bool is_causal,
                                          std::function<void(int)> on_token,
                                          bool reuse,
-                                         const std::atomic<bool>* cancel) {
+                                         const std::atomic<bool>* cancel,
+                                         int original_length) {
+    if (original_length < 0 || original_length > int(prompt_ids.size()))
+        throw std::invalid_argument("Bad resume boundary");
     if (max_new_tokens < 1 || max_new_tokens > target.config().max_seq_len ||
         prompt_ids.empty() || prompt_ids.size() > size_t(target.config().max_seq_len - max_new_tokens))
         throw std::invalid_argument("Check prompt length, --max-tokens and --max-seq");
@@ -968,7 +971,7 @@ SpeculativeStats DFlash2Engine::generate(Qwen4Engine& target,
     // Reuse recent tool-call templates even after </think> or across multiple
     // tool calls. When lookup yields back to DFlash2, prepare_draft() resyncs
     // per-branch draft KV incrementally from the committed hidden-state tail.
-    ToolDraft tool_draft(prompt_ids);
+    ToolDraft tool_draft(prompt_ids, original_length);
     const bool allow_lookup = reuse && !do_sample && stop_on_eos;
     bool prepared = false;
     std::vector<int> draft7(7), cand8(8), pred8;

@@ -10,18 +10,25 @@ class ToolDraft {
     static constexpr int open = 248058, close = 248059, end = 248046;
     static constexpr int think_open = 248068, think_close = 248069;
     const std::vector<int>& prompt;
+    const int base;
     struct Span { int first, last; };
     std::vector<Span> calls;
     int processed = 0, start = -1;
     bool in_think = false, scanned = false;
 
 public:
-    explicit ToolDraft(const std::vector<int>& ids)
-        : prompt(ids), in_think(!ids.empty() && ids.back() == think_open) {}
+    // BASE is the original prompt length. The remainder of a resume frame
+    // belongs to the current output, never to the historical call catalog.
+    explicit ToolDraft(const std::vector<int>& ids, int original_length = 0)
+        : prompt(ids), base(original_length > 0 && original_length <= int(ids.size())
+                            ? original_length : int(ids.size())),
+          in_think(base > 0 && ids[base - 1] == think_open) {}
 
     int propose(const std::vector<int>& output, std::vector<int>& draft, int cap) {
-        for (; processed < int(output.size()); ++processed) {
-            int token = output[processed];
+        const int replay = int(prompt.size()) - base;
+        auto emitted = [&](int i) { return i < replay ? prompt[base + i] : output[i - replay]; };
+        for (; processed < replay + int(output.size()); ++processed) {
+            int token = emitted(processed);
             if (in_think) {
                 if (token == think_close) in_think = false;
                 continue;
@@ -39,10 +46,10 @@ public:
         if (!scanned) {
             scanned = true;
             int last = -1;
-            for (int i = int(prompt.size()) - 1; i >= std::max(0, int(prompt.size()) - 32768); --i) {
+            for (int i = base - 1; i >= std::max(0, base - 32768); --i) {
                 if (prompt[i] == close) {
                     last = i + 1;
-                    if (last < int(prompt.size()) && prompt[last] == end) ++last;
+                    if (last < base && prompt[last] == end) ++last;
                 } else if (prompt[i] == open && last > i) {
                     if (last - i <= 512) calls.push_back({i, last});
                     last = -1;
@@ -55,11 +62,11 @@ public:
             for (int i = first; i + 1 < last; ++i) {
                 // After a long match, the target may have changed one
                 // argument token. Try resuming at the following position.
-                bool changed = prompt[i] != output.back();
+                bool changed = prompt[i] != emitted(processed - 1);
                 if (changed && length < 6) continue;
                 int n = 1;
                 while (n < std::min(length, 16) && i-n >= first &&
-                       prompt[i-n] == output[processed-1-n]) ++n;
+                       prompt[i-n] == emitted(processed-1-n)) ++n;
                 if (changed && n < 6) continue;
                 if (n < 5 && n != length) continue;
                 int score = 2 * n - int(changed);

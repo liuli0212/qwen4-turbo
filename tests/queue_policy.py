@@ -1,4 +1,4 @@
-"""Check admission and time slices without an actual 256K prefill."""
+"""Check admission and time slices without a long prefill."""
 from pathlib import Path
 import sys
 import os
@@ -8,7 +8,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from runtime import Job, Queue, secondary_limit
 
 with patch.dict(os.environ, clear=True):
-    for gib, expected in [(64, 32768), (96, 262144), (128, 262144)]:
+    for gib, expected in [(64, 32768), (96, 262144), (128, 327680)]:
         with patch("runtime.os.sysconf", side_effect=[gib * 65536, 16384]):
             assert secondary_limit() == expected
     with patch("runtime.os.sysconf", side_effect=OSError):
@@ -55,4 +55,12 @@ with patch("runtime.CAPACITY", (524288, 262144, 16384)):
     assert not q.eligible(job(262144), {0})  # output budget also counts
     secondary.visual = True
     assert not q.eligible(secondary, {0})
+
+with patch("runtime.CAPACITY", (524288, 327680, 16384)):
+    for length in (237613, 294912):
+        assert q.eligible(Job(range(length), 32768, False, 0), {0})
+    assert not q.eligible(Job(range(294913), 32768, False, 0), {0})
+    assert not q.eligible(Job(range(500), 32768, False, 0), {0, 1})
+    assert q.eligible(Job(range(500), 256, False, 0), {0, 1})
+
 print("Interactive slice, fairness, output budget and reservations passed")

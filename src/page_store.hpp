@@ -19,6 +19,9 @@
 #include <memory>
 #include <algorithm>
 #include <cerrno>
+#include <charconv>
+#include <dirent.h>
+#include <string_view>
 #include <unistd.h>
 
 namespace q4t {
@@ -65,19 +68,30 @@ struct PageStore {
     uint32_t idle_stride=4096;
     uint32_t touch_debounce_sec=600;
     uint64_t stale_namespace_sec=7ULL*86400;
-    static bool is_namespace_name(const std::string& name) {
-        if (name.size()<4 || name[0]!='v') return false;
-        size_t i=1;
-        while (i<name.size() && name[i]>='0' && name[i]<='9') ++i;
-        if (i==1 || i>=name.size() || name[i]!='-') return false;
-        ++i;
-        if (i>=name.size()) return false;
-        for (; i<name.size(); ++i) {
-            unsigned char c=static_cast<unsigned char>(name[i]);
-            bool hex_ok=(c>='0' && c<='9') || (c>='a' && c<='f') || (c>='A' && c<='F');
-            if (!hex_ok) return false;
-        }
-        return true;
+    static bool digest_name(std::string_view s) {
+        return s.size()==64 && s.find_first_not_of("0123456789abcdef")==s.npos;
+    }
+    static bool decimal(std::string_view s, uint64_t lo, uint64_t hi) {
+        if (s.empty() || (s.size()>1 && s.front()=='0')) return false;
+        uint64_t n=0;
+        auto end=s.data()+s.size();
+        auto r=std::from_chars(s.data(),end,n);
+        return r.ec==std::errc{} && r.ptr==end && n>=lo && n<=hi;
+    }
+    static bool is_namespace_name(std::string_view s) {
+        return (s.starts_with("v7-") && digest_name(s.substr(3))) ||
+               (s.starts_with("v6-") && decimal(s.substr(3),0,UINT64_MAX));
+    }
+    // Accept only names produced by index(), state(), page() and put().
+    static bool cache_filename(std::string_view name) {
+        if (name.ends_with(".tmp")) name.remove_suffix(4);
+        if (name.ends_with(".kv")) return digest_name(name.substr(0,name.size()-3));
+        if (name.ends_with(".state")) return digest_name(name.substr(0,name.size()-6));
+        if (!name.ends_with(".idx")) return false;
+        name.remove_suffix(4);
+        auto dash=name.find('-');
+        return dash!=name.npos && decimal(name.substr(0,dash),256,524288) &&
+               digest_name(name.substr(dash+1));
     }
     void record(bool force=false) {
         if (ledger.empty() || (!unreported && !commits) ||
@@ -326,55 +340,71 @@ struct PageStore {
             uint64_t(now-st.st_mtime)<touch_debounce_sec) return;
         utimensat(AT_FDCWD,file.c_str(),nullptr,AT_SYMLINK_NOFOLLOW);
     }
+    void prune_one(const fs::path& sibling, std::time_t now) const {
+        // Pin the directory and its existing lock before trusting any metadata.
+        // Never create a lock in a directory whose ownership is uncertain.
+        int fd=::open(sibling.c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+        if (fd<0) return;
+        std::unique_ptr<DIR,decltype(&closedir)> listing(fdopendir(fd),closedir);
+        if (!listing) { close(fd); return; }
+        struct Lock {
+            int fd;
+            ~Lock() { if (fd>=0) close(fd); }
+        } lock{openat(fd,".lock",O_RDWR|O_NONBLOCK|O_NOFOLLOW|O_CLOEXEC)};
+        if (lock.fd<0 || flock(lock.fd,LOCK_EX|LOCK_NB)!=0) return;
+
+        struct stat directory{}, owner{};
+        auto stale=[&](const struct stat& st) {
+            return st.st_uid==geteuid() && now>=st.st_mtime &&
+                   uint64_t(now-st.st_mtime)>=stale_namespace_sec;
+        };
+        if (fstat(fd,&directory) || !stale(directory) || fstat(lock.fd,&owner) ||
+            !S_ISREG(owner.st_mode) || owner.st_size!=0 || !stale(owner)) return;
+
+        struct File { std::string name; ino_t inode; };
+        std::vector<File> files;
+        bool saw_lock=false;
+        for (;;) {
+            errno=0;
+            auto item=readdir(listing.get());
+            if (!item) { if (errno) return; break; }
+            std::string name=item->d_name;
+            if (name=="." || name=="..") continue;
+            struct stat st{};
+            if (fstatat(fd,name.c_str(),&st,AT_SYMLINK_NOFOLLOW) ||
+                !S_ISREG(st.st_mode) || st.st_nlink!=1 || !stale(st)) return;
+            if (name==".lock") {
+                if (owner.st_ino!=st.st_ino || owner.st_dev!=st.st_dev) return;
+                saw_lock=true;
+            } else {
+                if (!cache_filename(name)) return;
+                files.push_back({name,st.st_ino});
+            }
+        }
+        struct stat current{};
+        if (!saw_lock || lstat(sibling.c_str(),&current) ||
+            directory.st_dev!=current.st_dev || directory.st_ino!=current.st_ino ||
+            !stale(current)) return;
+        for (const auto& f:files) {
+            if (fstatat(fd,f.name.c_str(),&current,AT_SYMLINK_NOFOLLOW) ||
+                current.st_ino!=f.inode || !stale(current) ||
+                unlinkat(fd,f.name.c_str(),0)) return;
+        }
+        if (fstatat(fd,".lock",&current,AT_SYMLINK_NOFOLLOW) ||
+            current.st_ino!=owner.st_ino || unlinkat(fd,".lock",0)) return;
+        if (!lstat(sibling.c_str(),&current) && directory.st_dev==current.st_dev &&
+            directory.st_ino==current.st_ino) ::rmdir(sibling.c_str());
+    }
     void prune_stale_namespaces() {
-        if (!stale_namespace_sec || dir.empty()) return;
-        const std::string self_name=dir.filename().string();
-        if (!is_namespace_name(self_name)) return;
-        const fs::path parent=dir.parent_path();
+        if (!enabled || !stale_namespace_sec || !is_namespace_name(dir.filename().string())) return;
+        auto parent=dir.parent_path();
         if (parent.empty()) return;
-        const std::time_t now=std::time(nullptr);
+        const auto now=std::time(nullptr);
         std::error_code ec;
         for (const auto& entry:fs::directory_iterator(parent,ec)) {
-            const fs::path sib=entry.path();
-            const std::string name=sib.filename().string();
-            if (name==self_name || !is_namespace_name(name)) continue;
-            auto st=fs::symlink_status(sib,ec);
-            if (ec || fs::is_symlink(st) || !fs::is_directory(st)) continue;
-            struct stat dst{};
-            if (lstat(sib.c_str(),&dst)!=0 || !S_ISDIR(dst.st_mode)) continue;
-            std::time_t newest=dst.st_mtime;
-            bool safe=true;
-            std::vector<fs::path> files;
-            for (const auto& item:fs::directory_iterator(sib,ec)) {
-                if (ec) { safe=false; break; }
-                struct stat fst{};
-                if (lstat(item.path().c_str(),&fst)!=0 || !S_ISREG(fst.st_mode)) {
-                    safe=false; break;
-                }
-                if (fst.st_mtime>newest) newest=fst.st_mtime;
-                const std::string fname=item.path().filename().string();
-                const std::string ext=item.path().extension().string();
-                if (fname==".lock" || ext==".idx" || ext==".kv" || ext==".state" || ext==".tmp") {
-                    if (fname!=".lock") files.push_back(item.path());
-                } else {
-                    safe=false; break;
-                }
-            }
-            if (!safe || ec) continue;
-            if (now<newest || uint64_t(now-newest)<stale_namespace_sec) continue;
-            const fs::path lock_path=sib/".lock";
-            int sfd=::open(lock_path.c_str(),O_RDWR|O_NOFOLLOW);
-            if (sfd>=0) {
-                if (flock(sfd,LOCK_EX|LOCK_NB)!=0) { close(sfd); continue; }
-            } else if (errno!=ENOENT) {
-                continue;
-            }
-            for (const auto& f:files) fs::remove(f,ec);
-            if (sfd>=0) {
-                fs::remove(lock_path,ec);
-                close(sfd);
-            }
-            fs::remove(sib,ec);
+            const auto& sibling=entry.path();
+            if (sibling!=dir && is_namespace_name(sibling.filename().string()))
+                prune_one(sibling,now);
         }
     }
     // Run only on the writer. Reference-count by walking committed manifests
@@ -384,6 +414,8 @@ struct PageStore {
         std::error_code ec;
         std::vector<std::pair<fs::file_time_type,fs::path>> manifests;
         for (auto& e:fs::directory_iterator(dir,ec)) {
+            if (!cache_filename(e.path().filename().string()) ||
+                !fs::is_regular_file(e.symlink_status(ec))) continue;
             if (e.path().extension()==".idx") manifests.emplace_back(e.last_write_time(ec),e.path());
             if (e.path().extension()==".tmp" && e.is_regular_file(ec)) fs::remove(e.path(),ec);
         }
@@ -413,7 +445,9 @@ struct PageStore {
         }
         for (auto& e:fs::directory_iterator(dir,ec)) {
             auto ext=e.path().extension();
-            if ((ext==".state" || ext==".kv") && !keep.count(e.path().string())) fs::remove(e.path(),ec);
+            if ((ext==".state" || ext==".kv") && !keep.count(e.path().string()) &&
+                cache_filename(e.path().filename().string()) &&
+                fs::is_regular_file(e.symlink_status(ec))) fs::remove(e.path(),ec);
         }
     }
 };

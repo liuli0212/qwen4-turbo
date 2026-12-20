@@ -104,8 +104,10 @@ def interfaces():
 
     enc = api.Encoder()
     outputs = []
+    budgets = []
 
     def generate(job, ids, *args, **kwargs):
+        budgets.append(job.need - job.length)
         job.cached = len(ids) - 50
         yield from enc.tok.encode(outputs.pop(0), add_special_tokens=False).ids
         yield 248046
@@ -168,8 +170,24 @@ def interfaces():
         assert not classify_api_error(error(reasoning_effort="bad")).should_compress
         assert api.default_max_tokens(76991, [{}], "chat") == api.DEFAULT_MAX_TOKENS
         assert api.default_max_tokens(68847, [], "compression") == api.DEFAULT_MAX_TOKENS
-        assert 500 + api.default_max_tokens(500, [], "title") <= api.SHORT_SLOT_LIMIT
-        assert 500 + api.default_max_tokens(500, [], "chat") <= api.SHORT_SLOT_LIMIT
+        with patch.object(api, "DEFAULT_MAX_TOKENS", 32768):
+            for length in (500, 4096, 4097, 16383, 16384, 20000):
+                for task in ("chat", "memory", "compression"):
+                    assert api.default_max_tokens(length, [], task) == 32768
+                assert api.default_max_tokens(length, [], "title") == 256
+            for opts, budget in [
+                (dict(reasoning_effort="high"), 32768),
+                (dict(q4_task="title"), 256),
+                (dict(q4_task="memory"), 32768),
+                (dict(q4_task="title", max_tokens=800), 800),
+                (dict(max_tokens=800, max_completion_tokens=1500), 1500),
+            ]:
+                outputs.append("ok")
+                assert call(**opts)[0] == 200 and budgets[-1] == budget
+            with patch.object(api, "LIMIT", 4096):
+                outputs.append("ok")
+                status, result = call()
+                assert status == 200 and budgets[-1] + result["usage"]["prompt_tokens"] == 4096
         with patch.object(api, "LIMIT", 100):
             assert classify_api_error(error()).should_compress
         for kind in ("json_object", "json_schema"):

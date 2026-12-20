@@ -467,7 +467,7 @@ int main(int argc, char** argv) try {
         DFlash2Engine df;
         if (use_dflash) df.load(draft_dir, df_shader_path, eng);
         SamplingParams sp{};
-        auto generate = [&](const std::vector<int>& pids, double vision_ms = 0.0) {
+        auto generate = [&](const std::vector<int>& pids, double vision_ms = 0.0, int original = 0) {
             if (max_tokens > max_seq || pids.empty() || pids.size() > size_t(max_seq - max_tokens))
                 throw std::invalid_argument("Empty prompt or generation exceeds --max-seq");
             if (use_dflash) {
@@ -475,7 +475,7 @@ int main(int argc, char** argv) try {
                 auto st = df.generate(eng, pids, max_tokens, out, sp, stop_on_eos, false, [](int tok) {
                     printf("TOK %d\n", tok);
                     fflush(stdout);
-                }, mode == "agent", &g_cancel);
+                }, mode == "agent", &g_cancel, original);
                 if (mode == "agent") {
                     if (!g_cancel.load() || g_reason.load()==SIGURG) eng.persist_cache();
                     else if (g_reason.load()!=SIGUSR2) eng.discard_staging();
@@ -539,6 +539,7 @@ int main(int argc, char** argv) try {
                     fflush(stdout);
                 };
                 try {
+                    int original=0;
                     std::istringstream input(line);
                     if (mode == "agent") {
                         std::string first;
@@ -555,7 +556,6 @@ int main(int argc, char** argv) try {
                         }
                         const bool transient=first=="TRANSIENT";
                         if (transient && !(input>>first)) throw std::invalid_argument("Missing transient request");
-                        int original=0;
                         if (first=="BASE" && (!(input>>original>>first) || original<=0 || original>=max_seq))
                             throw std::invalid_argument("Invalid original prompt length");
                         int boundary=0;
@@ -631,7 +631,7 @@ int main(int argc, char** argv) try {
                                     std::chrono::steady_clock::now() - vt0).count();
                             }
                         }
-                        generate(ids, vision_ms);
+                        generate(ids, vision_ms, original);
                     } catch (...) {
                         [[NSProcessInfo processInfo] endActivity:busy];
                         throw;

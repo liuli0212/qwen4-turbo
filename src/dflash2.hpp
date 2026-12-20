@@ -58,7 +58,8 @@ public:
                               bool is_causal = false,
                               std::function<void(int)> on_token = nullptr,
                               bool reuse = false,
-                              const std::atomic<bool>* cancel = nullptr);
+                              const std::atomic<bool>* cancel = nullptr,
+                              int original_length = 0);
 
 private:
     struct Impl;

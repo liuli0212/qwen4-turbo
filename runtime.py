@@ -24,7 +24,7 @@ def secondary_limit():
         ram = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
     except (ValueError, OSError):
         ram = 0
-    default = 262144 if ram >= 96 * 2**30 else 32768
+    default = 327680 if ram >= 128 * 2**30 else (262144 if ram >= 96 * 2**30 else 32768)
     return min(LIMIT, max(32768, int(os.environ.get("Q4_SECONDARY_LIMIT", default))))
 
 
@@ -407,7 +407,9 @@ class Worker:
                 reserve = "" if job.slot is None else f"R {job.slot} "
                 if job.anchor:
                     reserve = f"ANCHOR {job.anchor} " + reserve
-                if output and not job.anchor and job.length >= 2048:
+                # BASE separates the original template from replayed output.
+                # ANCHOR is a different boundary used only for checkpoints.
+                if output:
                     reserve = f"BASE {job.length} " + reserve
                 if job.transient:
                     reserve = "TRANSIENT " + reserve
