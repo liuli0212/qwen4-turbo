@@ -1,5 +1,7 @@
 # Qwen4 Turbo 接入 Hermes
 
+> 以下记录了一台已配置好的 Mac。`hermes-turbo`、`qwen-turbo-status`、`custom:qwen_turbo` 和 LaunchAgent 均为本机配置，仓库没有提供这些启动脚本、提供商注册或服务安装程序。首次运行请按 [README](README.md) 启动 `python3 agent_api.py`，监控命令可用 `python3 status.py` 加相同参数。
+
 这台 Mac 上运行的本地模型是 Qwen4-35B-A3B-oQ6e-mtp 标准版，使用 DFlash2 和 Metal。Hermes 已注册提供商 `custom:qwen_turbo`。专用命令只影响当前会话，普通 `hermes` 与现有聊天网关继续使用原设置。
 
 [查看本机验收结果与历史 oMLX 对照](HERMES_RESULTS.md)

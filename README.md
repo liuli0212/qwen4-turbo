@@ -29,7 +29,7 @@ A native **Apple Silicon Metal** inference engine and local OpenAI-compatible HT
 
 - **Hardware / OS**: Apple Silicon Mac (macOS; long-context 512K + 320K multi-slot workloads target high-memory Macs such as 96–128 GiB Unified Memory)
 - **Toolchain**: Xcode Command Line Tools (`clang++`, `clang`, `make`, `Foundation`, `Metal`, `IOKit`, `CoreFoundation`)
-- **Python**: Python 3.11+ (dependencies listed in `requirements.txt`)
+- **Python**: Python 3.11 recommended (tested with `tokenizers==0.22.2`, see `requirements.txt`)
 
 ### Model Weights / 模型准备
 
@@ -99,12 +99,28 @@ python3 qwen4_cli.py --model /path/to/model --draft /path/to/dflash2 --no-dflash
 
 ### 2. Local OpenAI-Compatible API Server (`agent_api.py`)
 
-1. Create a local bearer key (`>= 32` characters) in `~/.hermes/qwen-turbo.key` (or set `Q4_API_KEY_FILE`):
+**Local privacy / 本机隐私** — By default, long text requests can persist recoverable token IDs and model state under `~/.cache/qwen4-turbo/pages/` without separate encryption. Keep this directory private and outside synced folders. Set `Q4_PERSIST=0` before starting the server to disable disk KV caching. Existing cache files and separate performance logs remain on disk.
+
+长文本请求默认可能把可还原对话的 token 和模型状态保存到本机，缓存文件未单独加密。请勿分享或同步缓存目录。启动前设置 `Q4_PERSIST=0` 可关闭磁盘 KV 缓存，已有缓存和独立的性能日志仍会保留。详见 [HERMES.md](HERMES.md)。
+
+1. Create a private bearer key on first use. If the key already exists, reuse it. The server requires at least 32 characters.
 
 ```bash
-mkdir -p ~/.hermes
-openssl rand -hex 32 > ~/.hermes/qwen-turbo.key
-chmod 600 ~/.hermes/qwen-turbo.key
+export Q4_API_KEY_FILE="${Q4_API_KEY_FILE:-$HOME/.hermes/qwen-turbo.key}"
+python3 - <<'PYKEY'
+import os, secrets
+from pathlib import Path
+
+key = Path(os.environ["Q4_API_KEY_FILE"]).expanduser()
+key.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+try:
+    fd = os.open(key, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+except FileExistsError:
+    print("Keeping existing key file. Check that only you can read it.")
+else:
+    with os.fdopen(fd, "w") as f:
+        print(secrets.token_hex(32), file=f)
+PYKEY
 ```
 
 2. Start the loopback server (binds strictly to `127.0.0.1:8317` by default; loads weights lazily on the first inference request):
@@ -124,7 +140,7 @@ python3 agent_api.py
 curl -sS http://127.0.0.1:8317/health
 
 # List models / Chat completion
-KEY="$(cat ~/.hermes/qwen-turbo.key)"
+KEY="$(cat "${Q4_API_KEY_FILE:-$HOME/.hermes/qwen-turbo.key}")"
 curl -sS -H "Authorization: Bearer $KEY" http://127.0.0.1:8317/v1/models
 curl -sS -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
   http://127.0.0.1:8317/v1/chat/completions \
@@ -136,7 +152,7 @@ curl -sS -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
   }'
 ```
 
-For Hermes CLI (`hermes chat --provider custom:qwen_turbo ...`), LaunchAgent service deployment, request routing (`q4_task`, `q4_priority`, `q4_persist`), and API limits, see [HERMES.md](HERMES.md).
+For notes on an existing Hermes CLI and LaunchAgent setup, request routing (`q4_task`, `q4_priority`, `q4_persist`), and API limits, see [HERMES.md](HERMES.md).
 
 ### 3. Status & Performance Telemetry (`status.py`)
 
@@ -241,15 +257,21 @@ clang++ -std=c++20 tests/page_store_lru.cpp -o /tmp/q4-page-store-lru && /tmp/q4
 clang++ -std=c++20 tests/stage_lease.cpp -o /tmp/q4-stage-lease && /tmp/q4-stage-lease
 
 Q4_PERF_DIR=/tmp/q4-test-perf python3 tests/inference_log_test.py
-python3 tests/policy_unit.py
+python3 tests/schema_cache.py
 python3 tests/decode_metrics.py
 python3 tests/write_monitor_test.py
 ```
 
+Additional prerequisites for integration tests
+
+- `python3 tests/protocol_extended.py` uses the target model’s encoder and tokenizer. It can validate the installed tokenizer API without loading weights.
+- `tests/policy_unit.py` also imports `openai` and Hermes Agent modules. Run it with the Python interpreter in the Hermes Agent checkout’s own `venv` (for example, `~/.hermes/hermes-agent/venv/bin/python tests/policy_unit.py`).
+- `tests/dump_ref.py` requires `mlx` and a compatible `mlx_vlm` with the Qwen4 and DFlash2 modules.
+
 Engine, Metal, and live API tests (requires local weights / running server):
 
 - `tests/metal_smoke.py`, `tests/test_agent.py --metal`, `tests/page_store.py`, `tests/balanced_cache.py`, `tests/review_cache.py`, `tests/secondary_320k.py`
-- `tests/api_regression.py`, `tests/protocol_extended.py`, `tests/policy_live.py`, `tests/review_api.py`, `tests/retry_api.py`, `tests/scheduler.py`
+- `tests/api_regression.py`, `tests/policy_live.py`, `tests/review_api.py`, `tests/retry_api.py`, `tests/scheduler.py`
 - Reference tensor dump & verify: `python3 tests/dump_ref.py && ./qwen4_turbo --verify`
 
 ---
@@ -265,4 +287,4 @@ Engine, Metal, and live API tests (requires local weights / running server):
 
 ## License
 
-Released under the [MIT License](LICENSE).
+Released under the [MIT License](LICENSE). The benchmark prompts include tokenized MLX-VLM source code. See [third-party notices](THIRD_PARTY_NOTICES.md).

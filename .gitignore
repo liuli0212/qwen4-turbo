@@ -8,6 +8,7 @@ __pycache__/
 *.key
 *.pem
 *.log
+inference-*.jsonl
 *.safetensors
 *.gguf
 *.kv

@@ -1,5 +1,6 @@
 # Runtime & API server dependencies
-tokenizers
+# The encoder and DecodeStream use the 0.22 API.
+tokenizers==0.22.2
 jsonschema
 httpx
 
