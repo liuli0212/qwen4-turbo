@@ -110,7 +110,8 @@
             memcpy(s.states.data(),buf.data()+sizeof(s.hidden),state_floats*4);
             memcpy(s.tail.data(),buf.data()+sizeof(s.hidden)+state_floats*4,tail*4);
             PageStore::Bytes().swap(buf);
-            ensure_kv_pages(n);
+            // Avoid moving the just-restored prefix again on the first chunk.
+            ensure_kv_pages(!transient && tokens.size() >= kv::threshold ? int(tokens.size()) : n);
             bool valid=true;
             for (size_t g=0;g<m.pages.size();++g) {
                 size_t first=g*(PageStore::group/256);

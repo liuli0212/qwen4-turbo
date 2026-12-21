@@ -4,6 +4,7 @@
 #include "engine.hpp"
 #include "page_store.hpp"
 #include "cold_kv.hpp"
+#include "kv_growth.hpp"
 #include "safetensors.hpp"
 
 #include <algorithm>
@@ -70,20 +71,24 @@ struct RawFloatBuf {
     bool empty() const noexcept { return len == 0; }
 };
 
-static inline void parallel_memcpy_floats(float* dst, const float* src, size_t n_floats) {
-    if (n_floats == 0) return;
-    if (n_floats < 262144u) {
-        std::memcpy(dst, src, n_floats * sizeof(float));
+static inline void parallel_copy(void* dst, const void* src, size_t bytes) {
+    if (bytes == 0) return;
+    if (bytes < 1024 * 1024) {
+        std::memcpy(dst, src, bytes);
         return;
     }
-    constexpr size_t parts = 8u;
-    size_t chunk = (n_floats + parts - 1u) / parts;
+    constexpr size_t parts = 8;
+    const size_t chunk = (bytes + parts - 1) / parts;
     dispatch_apply(parts, DISPATCH_APPLY_AUTO, ^(size_t p) {
-        size_t start = p * chunk;
-        if (start >= n_floats) return;
-        size_t len = std::min(chunk, n_floats - start);
-        std::memcpy(dst + start, src + start, len * sizeof(float));
+        const size_t start = p * chunk;
+        if (start < bytes)
+            std::memcpy(static_cast<char*>(dst) + start, static_cast<const char*>(src) + start,
+                        std::min(chunk, bytes - start));
     });
+}
+
+static inline void parallel_memcpy_floats(float* dst, const float* src, size_t n_floats) {
+    parallel_copy(dst, src, n_floats * sizeof(float));
 }
 
 struct QLinearBuf {
@@ -331,7 +336,7 @@ struct Qwen4Engine::Impl {
     size_t max_rows = 4096;
     uint32_t qsa_scores_cap_blocks = 0;
 
-    static constexpr uint32_t QSA_PAGE_TOKENS = 256u;
+    static constexpr uint32_t QSA_PAGE_TOKENS = kv::page_tokens;
     static constexpr size_t K_PAGE_BYTES    = 2u * QSA_PAGE_TOKENS * 256u * sizeof(uint16_t);   // 256 KB
     static constexpr size_t IK_PAGE_BYTES   = QSA_PAGE_TOKENS * 128u * sizeof(uint16_t);        // 64 KB
     static constexpr size_t IBLK_PAGE_BYTES = (QSA_PAGE_TOKENS / 4u) * 128u * sizeof(uint16_t); // 16 KB
@@ -345,32 +350,29 @@ struct Qwen4Engine::Impl {
     }
 
     void ensure_kv_pages(int needed_tokens) {
-        uint32_t need_pages = uint32_t((needed_tokens + int(QSA_PAGE_TOKENS) - 1) / int(QSA_PAGE_TOKENS));
-        if (need_pages == 0u) need_pages = 1u;
-        uint32_t max_pages = uint32_t((active_limit + int(QSA_PAGE_TOKENS) - 1) / int(QSA_PAGE_TOKENS) + 1);
-        if (need_pages > max_pages) need_pages = max_pages;
         for (auto& lc : caches) {
             if (lc.is_linear) continue;
-            if (need_pages <= lc.cap_pages) continue;
-            uint32_t new_pages = std::min(max_pages, std::max(need_pages, lc.cap_pages * 2u));
-            id<MTLBuffer> nk    = alloc_buf(size_t(new_pages) * K_PAGE_BYTES);
-            id<MTLBuffer> nv    = alloc_buf(size_t(new_pages) * K_PAGE_BYTES);
-            id<MTLBuffer> nik   = alloc_buf(size_t(new_pages) * IK_PAGE_BYTES);
-            id<MTLBuffer> niblk = alloc_buf(size_t(new_pages) * IBLK_PAGE_BYTES);
-            size_t copy_pages = std::min(uint32_t((cur_pos + int(QSA_PAGE_TOKENS) - 1) / int(QSA_PAGE_TOKENS) + 1), lc.cap_pages);
-            if (copy_pages > 0 && lc.k_cache) {
-                std::memcpy(nk.contents,    lc.k_cache.contents,    copy_pages * K_PAGE_BYTES);
-                std::memcpy(nv.contents,    lc.v_cache.contents,    copy_pages * K_PAGE_BYTES);
-                std::memcpy(nik.contents,   lc.ik_cache.contents,   copy_pages * IK_PAGE_BYTES);
-                std::memcpy(niblk.contents, lc.iblk_cache.contents, copy_pages * IBLK_PAGE_BYTES);
+            const uint32_t new_pages = kv::pages(lc.cap_pages, needed_tokens, active_limit);
+            if (new_pages == lc.cap_pages) continue;
+            // Drain temporary Metal references before growing the next layer.
+            @autoreleasepool {
+                id<MTLBuffer> nk    = alloc_buf(size_t(new_pages) * K_PAGE_BYTES);
+                id<MTLBuffer> nv    = alloc_buf(size_t(new_pages) * K_PAGE_BYTES);
+                id<MTLBuffer> nik   = alloc_buf(size_t(new_pages) * IK_PAGE_BYTES);
+                id<MTLBuffer> niblk = alloc_buf(size_t(new_pages) * IBLK_PAGE_BYTES);
+                size_t copy_pages = std::min(uint32_t((cur_pos + int(QSA_PAGE_TOKENS) - 1) / int(QSA_PAGE_TOKENS) + 1), lc.cap_pages);
+                if (copy_pages > 0 && lc.k_cache) {
+                    parallel_copy(nk.contents,    lc.k_cache.contents,    copy_pages * K_PAGE_BYTES);
+                    parallel_copy(nv.contents,    lc.v_cache.contents,    copy_pages * K_PAGE_BYTES);
+                    parallel_copy(nik.contents,   lc.ik_cache.contents,   copy_pages * IK_PAGE_BYTES);
+                    parallel_copy(niblk.contents, lc.iblk_cache.contents, copy_pages * IBLK_PAGE_BYTES);
+                }
+                lc.k_cache = nk; lc.v_cache = nv; lc.ik_cache = nik; lc.iblk_cache = niblk;
+                lc.cap_pages = new_pages;
             }
-            lc.k_cache = nk; lc.v_cache = nv; lc.ik_cache = nik; lc.iblk_cache = niblk;
-            lc.cap_pages = new_pages;
         }
-        uint32_t need_blocks = uint32_t(needed_tokens / 4 + 2);
-        if (need_blocks > qsa_scores_cap_blocks) {
-            uint32_t max_blocks = uint32_t(active_limit / 4 + 2);
-            uint32_t new_blocks = std::min(max_blocks, std::max(need_blocks, qsa_scores_cap_blocks * 2u));
+        const uint32_t new_blocks = kv::score_blocks(qsa_scores_cap_blocks, needed_tokens, active_limit);
+        if (new_blocks > qsa_scores_cap_blocks) {
             qsa_scores_buf = alloc_buf(max_rows * size_t(new_blocks) * sizeof(uint16_t));
             qsa_scores_cap_blocks = new_blocks;
         }
@@ -1702,7 +1704,7 @@ void Qwen4Engine::load(const std::string& model_dir, const std::string& shader_p
         impl_->attn_y_buf = impl_->alloc_buf(Tmax * 4096 * sizeof(float));
         impl_->qsa_Q_buf = impl_->alloc_buf(Tmax * 16 * 256 * sizeof(float));
         impl_->qsa_IQ_buf = impl_->alloc_buf(Tmax * 4 * 128 * sizeof(float));
-        impl_->qsa_scores_cap_blocks = std::min(uint32_t(max_seq_len / 4 + 2), 32768u);
+        impl_->qsa_scores_cap_blocks = std::min(uint32_t(max_seq_len / 4 + 2), 32768u + 2);
         impl_->qsa_scores_buf = impl_->alloc_buf(Tmax * size_t(impl_->qsa_scores_cap_blocks) * sizeof(uint16_t));
         impl_->qsa_sel_buf = impl_->alloc_buf(Tmax * 512 * sizeof(int));
         impl_->qsa_flash_buf = impl_->alloc_buf(16 * 16 * 32 * 258 * sizeof(float));
@@ -2015,6 +2017,11 @@ StepResult Qwen4Engine::prefill_cached(const std::vector<int>& tokens, int& reus
     StepResult result{};
     result.next_token = x.next_id;
     result.ssd_restore_ms = ssd_restore_ms;
+    // Reserve the known prompt once, without charging unused output budget.
+    // Background forks stay incremental so a yield need not pin a large bank.
+    if (!x.transient && length >= int(kv::threshold) && reused < length &&
+        !(cancel && cancel->load(std::memory_order_relaxed)))
+        x.ensure_kv_pages(length);
     // A summary must reach a preemption boundary even during long prefill.
     // Preserve the usual larger batch on the main conversation.
     const int step_chunk = cancel && x.transient ? std::min(2048, cfg_.max_batch_tokens)
