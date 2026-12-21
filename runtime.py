@@ -6,6 +6,7 @@ from collections import deque
 from pathlib import Path
 import ctypes
 import hashlib
+import json
 import os
 import select
 import signal
@@ -217,6 +218,51 @@ class AgentRequestError(ValueError):
     """Per-request error returned cleanly by the native engine without corrupting the stream."""
 
 
+class SlotMemory:
+    """Monotonic ages for residency, independent of global model idle time.
+
+    Updates and snapshots are serialized by the worker queue condition.
+    """
+    def __init__(self):
+        self.timeout = max(0, int(os.getenv("Q4_SLOT_IDLE_SECONDS", "1800")))
+        self.reclaimed = self.deferred = self.released_bytes = 0
+        self.reset()
+
+    def reset(self):
+        self.report = {}
+        self.used = {}
+        self.retry = {}
+
+    def update(self, report, generated):
+        self.report = report
+        occupied = {s["slot"] for s in report["slots"] if s["tokens"] or s["snapshots"]}
+        self.used = {i: t for i, t in self.used.items() if i in occupied}
+        selected = report["active_slot"]
+        if generated and selected in occupied:
+            self.used[selected] = CLOCK()
+            self.retry.pop(selected, None)
+
+    def candidate(self, now):
+        selected = self.report.get("active_slot")
+        if not self.timeout or selected not in range(3):
+            return None
+        eligible = (i for i, last in self.used.items()
+                    if i < 3 and i != selected and now - last >= self.timeout
+                    and now >= self.retry.get(i, 0))
+        return min(eligible, key=self.used.get, default=None)
+
+    def snapshot(self):
+        now = CLOCK()
+        slots = [dict(s, idle_seconds=int(now - self.used[s["slot"]])
+                      if s["slot"] in self.used else None)
+                 for s in self.report.get("slots", [])]
+        return dict(self.report, slots=slots,
+                    kv_bytes=sum(s["kv_bytes"] for s in slots),
+                    snapshot_bytes=sum(s["snapshot_bytes"] for s in slots),
+                    reclaimed=self.reclaimed, deferred=self.deferred,
+                    released_bytes=self.released_bytes)
+
+
 class Worker:
     def __init__(self, encoder):
         self.encoder = encoder
@@ -226,6 +272,7 @@ class Worker:
         self.background = threading.BoundedSemaphore(14)
         self.proc = None
         self.used = CLOCK()
+        self.slot_memory = SlotMemory()
         self.last_trim = 0
         self.mem = 0
         self.store = {}
@@ -286,10 +333,12 @@ class Worker:
                 invalid_calls=self.invalid_calls,
                 trims=self.trims,
                 footprint_gib=self.mem,
+                memory=self.slot_memory.snapshot(),
                 store=self.store,
                 writes=writes,
                 policy=dict(persist=self.enabled, minimum=self.minimum,
                             stride=self.stride, idle_stride=self.idle_stride,
+                            slot_idle_seconds=self.slot_memory.timeout,
                             save_seconds=self.save_after, trim_seconds=self.trim_after,
                             trim_gib=self.trim_gib, unload_seconds=self.unload_after),
                 recent=list(self.recent),
@@ -307,12 +356,14 @@ class Worker:
             p.stdout.close()
         self.mem = 0
         with self.queue.cv:
+            self.slot_memory.reset()
             self.queue.prefixes.clear()
         with self.encoding:
             self.encoder.clear()
 
     def lines(self, pulse, check=None):
         data = b""
+        memory = None
         last = beat = CLOCK()
         while CLOCK() - last < 1200:
             if check:
@@ -329,7 +380,9 @@ class Worker:
             *lines, data = (data + chunk).split(b"\n")
             for raw in lines:
                 line = raw.decode()
-                if line.startswith("STORE "):
+                if line.startswith("MEMORY "):
+                    memory = json.loads(line[7:])
+                elif line.startswith("STORE "):
                     enabled, written, restored, errors = map(int, line.split()[1:])
                     self.store = dict(
                         enabled=bool(enabled),
@@ -338,6 +391,13 @@ class Worker:
                         errors=errors,
                     )
                 else:
+                    if memory is not None and line.startswith(("DONE ", "IDLE ")):
+                        with self.queue.cv:
+                            generated = line.startswith("DONE ")
+                            self.slot_memory.update(memory, generated)
+                            owner = self.queue.active
+                            if generated and isinstance(owner, Job) and owner.trace:
+                                owner.trace.row["slot_memory"] = memory
                     yield line
             last = CLOCK()
         raise RuntimeError("Metal worker timed out")
@@ -347,7 +407,7 @@ class Worker:
             return
         if self.proc:
             self.stop()
-        env = dict(os.environ, Q4_PERF_STATS="1")
+        env = dict(os.environ, Q4_PERF_STATS="1", Q4_SLOT_METRICS="1")
         env["Q4_SECONDARY_LIMIT"] = str(CAPACITY[1])
         if self.enabled:
             env["Q4_CACHE_DIR"] = str(self.cache)
@@ -580,6 +640,7 @@ class Worker:
             pass
 
     def maintenance(self, cmd):
+        slot = int(cmd.split()[1]) if cmd.startswith("RECLAIM ") else None
         guard = getattr(self, "_idle_guard", None)
         check = getattr(guard, "spec", None) if guard else None
         with self.queue.cv:
@@ -589,6 +650,11 @@ class Worker:
                 used_seen, min_idle = check
                 if self.used != used_seen or CLOCK() - self.used < min_idle:
                     return False
+            if slot is not None:
+                if self.slot_memory.candidate(CLOCK()) != slot:
+                    return False
+                prior = self.slot_memory.report["slots"][slot]
+                released = prior["kv_bytes"] + prior["snapshot_bytes"]
             self.queue.active = "maintenance"
         try:
             if self.proc:
@@ -601,17 +667,30 @@ class Worker:
                     return False
                 first = {"UNLOAD": "IDLESAVE", "EVICT": "FLUSH"}.get(cmd, cmd)
                 trimming = cmd in ("PACK", "TRIM", "DROP")
-                commands = [first, "FLUSH"] if trimming else [first]
+                commands = [first, "FLUSH"] if trimming or slot is not None else [first]
                 ok = True
                 for instruction in commands:
                     self.proc.stdin.write((instruction+"\n").encode())
                     self.proc.stdin.flush()
                     for line in self.lines(lambda: None):
+                        if line.startswith("ERR "):
+                            return False
                         if line.startswith("IDLE "):
                             _, footprint, success = line.split()
                             self.mem = float(footprint)
                             ok = ok and success == "1"
                             break
+                if slot is not None:
+                    with self.queue.cv:
+                        if ok:
+                            self.queue.prefixes.pop(slot, None)
+                            self.slot_memory.reclaimed += 1
+                            self.slot_memory.released_bytes += released
+                        else:
+                            self.slot_memory.deferred += 1
+                            self.slot_memory.retry[slot] = CLOCK() + 300
+                    print(f"slot={slot} reclaim={ok} released_bytes={released if ok else 0}", flush=True)
+                    return ok
                 if ok and first in ("SAVE", "IDLESAVE", "TRIM", "PACK"):
                     self.last_save = CLOCK()
                 if not ok:
@@ -649,6 +728,7 @@ class Worker:
                 mem = self.mem
                 retry_save = self.retry_save
                 store_enabled = self.store.get("enabled")
+                slot = self.slot_memory.candidate(CLOCK())
             now = CLOCK()
             elapsed = now - used
             level = pressure()
@@ -666,6 +746,8 @@ class Worker:
             elif (elapsed >= self.save_after and last_save < used
                   and now >= retry_save and store_enabled):
                 cmd, min_idle = "IDLESAVE", self.save_after
+            elif slot is not None and elapsed >= 5:
+                cmd, min_idle = f"RECLAIM {slot}", 5
             if cmd is not None:
                 guard.spec = (used, min_idle)
                 try:

@@ -114,3 +114,26 @@ python3 tests/metal_smoke.py
 python3 tests/long_branches.py
 python3 tests/page_store.py
 ```
+
+### 第二阶段结果
+
+每个文本槽位从最近一次计算段结束时独立计时。监控线程最多每轮回收一个非当前槽位，只清除该槽的调度前缀提示。回收不缩小共享计分区，不改变其他槽位的 KV 精度、容量或快照预算。上限、全局空闲策略和压力处理见 [接入说明](HERMES.md)。
+
+M4 Max、128 GiB，合成双会话，独立 HTTP 服务和临时 SSD 目录。两轮都将单槽阈值缩短至 5 秒，生产默认 1,800 秒。每轮先发 33,526 个输入 token，再发独立的 18,526 个输入 token。回收前主槽分配 65,536 个 token，含 5 个快照。辅助槽容量 32,768，含 4 个快照。
+
+| 观测项 | 第一轮 | 第二轮 |
+|---|---:|---:|
+| 引擎进程回收前 → 回收后 | 34.40 → 32.41 GiB | 34.40 → 32.41 GiB |
+| 主槽释放的 KV 和快照分配量 | 2.14 GiB | 2.14 GiB |
+| 辅助槽内存命中 / 引擎首 token | 18,526 / 3.24 ms | 18,526 / 3.34 ms |
+| 主槽 SSD 命中 / 引擎首 token | 33,525 / 462 ms | 33,525 / 460 ms |
+
+SSD 按稳定输入边界保存，末尾一个 token 重新计算。表中耗时只覆盖本机这两次合成回放。复测命令如下，真实模型测试请逐个执行。
+
+```bash
+python3 tests/idle_policy.py
+python3 tests/slot_memory.py
+python3 tests/slot_idle_api.py
+python3 tests/branch_protection.py
+python3 tests/idle_api.py
+```

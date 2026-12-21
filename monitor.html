@@ -21,6 +21,12 @@ i.extra{background:#6998ed}.legend{color:#6ae6c4}.blue{color:#89b4ff}footer{font
 <header><div><small>LOCAL INFERENCE　/　HERMES</small><h1>Qwen4 Turbo</h1></div><span id="state">正在连接</span></header>
 <div id="cards"></div>
 <footer id="limits"></footer>
+<div class="box" id="slotBox" hidden>
+<section><h2>会话内存</h2><label id="slotTotals"></label></section>
+<table><thead><tr><th>会话</th><th>已用 / 容量（token）</th><th>KV 分配</th><th>快照</th><th>状态</th></tr></thead>
+<tbody id="slotRows"></tbody></table>
+<footer id="slotInfo"></footer>
+</div>
 <div class="box">
 <section><h2>写入量</h2><label id="sample"></label></section>
 <div class="write-grid">
@@ -41,6 +47,21 @@ function bytes(n){
    if(n>=f)return (n/f).toFixed(2)+' '+unit;
  return n+' B';
 }
+function renderSlots(m,timeout){
+ const rows=m?.slots||[],gib=n=>(n/2**30).toFixed(2)+' GiB',mib=n=>(n/2**20).toFixed(1)+' MiB';
+ el('slotBox').hidden=!rows.length;
+ if(!rows.length)return;
+ el('slotTotals').textContent='KV '+gib(m.kv_bytes)+'　·　快照 '+gib(m.snapshot_bytes);
+ el('slotRows').innerHTML=rows.map(r=>{
+  const label=['主会话','辅助会话','短请求','图像'][r.slot]+(r.packed_bytes?'（压缩）':'');
+  const state=r.idle_seconds==null?'空闲':r.slot===m.active_slot?'最近使用':'闲置 '+fmt(r.idle_seconds)+' 秒';
+  return '<tr>'+[label,fmt(r.tokens)+' / '+fmt(r.capacity_tokens),mib(r.kv_bytes),
+   fmt(r.snapshots)+' 份 · '+mib(r.snapshot_bytes),state].map(x=>'<td>'+x+'</td>').join('')+'</tr>';
+ }).join('');
+ el('slotInfo').textContent='计分区 '+mib(m.score_bytes)+'　·　快照池 '+mib(m.pool_bytes)+
+  '　·　'+(timeout?'闲置 '+fmt(timeout)+' 秒后检查':'单独回收关闭')+
+  '　·　已回收 '+fmt(m.reclaimed)+' 次（累计释放分配量 '+gib(m.released_bytes)+'）';
+}
 function renderWrites(w){
  const c=w.cache,d=w.ssd,alerts=[];
  el('cacheToday').textContent=bytes(c.today_bytes);
@@ -60,6 +81,7 @@ try{
  renderWrites(s.writes);
  el('limits').textContent=s.slot_limits?'主会话 / 辅助会话 / 短请求上限　'+s.slot_limits.map(n=>fmt(n)).join(' / ')+' token（含输出预算）':'';
  const p=s.policy;
+ renderSlots(s.memory,p.slot_idle_seconds);
  el('policy').textContent=(!p.persist||s.store.enabled===false)?'磁盘缓存关闭':'保存间隔 '+fmt(p.stride)+' token　·　空闲 '+(p.save_seconds/60).toFixed(0)+' 分钟后补存至少 '+fmt(p.idle_stride)+' 个新增 token';
  const cards=[['引擎内存',s.footprint_gib+' GiB'],['磁盘缓存',s.disk_gib+' GiB'],['等待请求',s.queued],['处理完成',s.completed],['让出 GPU',s.yields]];
  el('cards').innerHTML=cards.map(([k,v])=>'<article><label>'+k+'</label><b>'+v+'</b></article>').join('');

@@ -637,6 +637,7 @@ struct Qwen4Engine::Impl {
     }
 
     #include "checkpoint.inc"
+    #include "slot_memory.inc"
     int verify_start_pos = 0;
     int verify_T = 0;
     bool save_rollback_active = false;
@@ -1929,7 +1930,27 @@ bool Qwen4Engine::maintenance(bool trim, int spacing) {
     return ok;
 }
 
+bool Qwen4Engine::reclaim_slot(int slot) {
+    auto& x = *impl_;
+    if (slot < 0 || slot >= 3 || x.active == slot || x.return_slot >= 0) return false;
+    auto& branch = x.parked[slot];
+    if (branch.kv.empty()) return false;
+    x.wait_pending_rollback();
+    x.swap_branch(branch);
+    bool ok = false;
+    try {
+        ok = x.prepare_reclaim(slot);
+    } catch (...) {
+        x.swap_branch(branch);
+        throw;
+    }
+    x.swap_branch(branch);
+    if (ok) branch = Impl::Branch{};
+    return ok;
+}
+
 void Qwen4Engine::report_store() {
+    if (std::getenv("Q4_SLOT_METRICS")) impl_->report_memory();
     printf("SLOT %d\n",impl_->active);
     auto& s=impl_->store;
     printf("STORE %d %llu %llu %llu\n",s.enabled,(unsigned long long)s.written.load(),

@@ -553,6 +553,16 @@ int main(int argc, char** argv) try {
                     if (mode == "agent") {
                         std::string first;
                         if (!(input >> first)) continue;
+                        if (first=="RECLAIM") {
+                            int slot;
+                            if (!(input >> slot) || !(input >> std::ws).eof() || slot < 0 || slot >= 3)
+                                throw std::invalid_argument("Invalid reclaim slot");
+                            const bool ok = eng.reclaim_slot(slot);
+                            eng.report_store();
+                            printf("IDLE %.2f %d\n",phys_footprint_gb(),int(ok));
+                            fflush(stdout);
+                            continue;
+                        }
                         if (first=="PACK" || first=="TRIM" || first=="FLUSH" ||
                             first=="IDLESAVE" || first=="SAVE" || first=="DROP") {
                             // DROP is for urgent pressure. FLUSH only drains the queue.

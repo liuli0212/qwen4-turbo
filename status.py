@@ -53,6 +53,23 @@ def console(s):
     if s.get("slot_limits"):
         limits = " / ".join(f"{n:,}" for n in s["slot_limits"])
         print(f"会话上限    主会话 / 辅助会话 / 短请求    {limits} token（含输出预算）")
+    mem = s.get("memory", {})
+    if mem.get("slots"):
+        print(f"会话 KV {mem['kv_bytes']/2**30:.2f} GiB    快照 {mem['snapshot_bytes']/2**30:.2f} GiB"
+              f"    计分区 {mem['score_bytes']/2**30:.2f} GiB    快照池 {mem['pool_bytes']/2**30:.2f} GiB"
+              f"    单独回收 {mem['reclaimed']} 次")
+        for row in mem["slots"]:
+            if not (row["kv_bytes"] or row["snapshot_bytes"]):
+                continue
+            label = ("主会话", "辅助会话", "短请求", "图像")[row["slot"]]
+            if row["packed_bytes"]:
+                label += "（压缩）"
+            idle = row["idle_seconds"]
+            age = "最近使用" if row["slot"] == mem["active_slot"] else (
+                "未使用" if idle is None else f"闲置 {idle} 秒")
+            print(f"  {label}    {row['tokens']:,} / {row['capacity_tokens']:,} token"
+                  f"    KV {row['kv_bytes']/2**20:,.1f} MiB"
+                  f"    快照 {row['snapshots']} 份共 {row['snapshot_bytes']/2**20:,.1f} MiB    {age}")
     caches, drive = s["writes"]["cache"], s["writes"]["ssd"]
     print(f"缓存写入    今日 {amount(caches['today_bytes'])}    本月 {amount(caches['month_bytes'])}"
           f"    今日保存 {caches['today_commits']} 次    缓存错误 {s['store'].get('errors', 0)}"

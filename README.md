@@ -239,6 +239,7 @@ Cross-process v7 SSD checkpoint persistence (`524,224` tokens, synthetic transcr
 | `Q4_SECONDARY_LIMIT` | Auto (`327680` / `262144` / `32768`) | Secondary slot capacity by host RAM / 辅助槽上限 |
 | `Q4_AUTO_EFFORT` | `0` | Enable automatic reasoning effort (`1` to enable) / 自动思考档位 |
 | `Q4_PERSIST` | `1` | Enable v7 SSD KV persistence (`0` to disable) / 磁盘缓存开关 |
+| `Q4_SLOT_IDLE_SECONDS` | `1800` | Check parked text slots for eviction after this many idle seconds, 0 disables / 单会话闲置回收秒数，0 关闭 |
 | `Q4_CACHE_DIR` | `~/.cache/qwen4-turbo/pages` | SSD KV page store directory / 磁盘缓存目录 |
 | `Q4_CACHE_MAX_GB` | `32` | Per-namespace SSD cache budget (GiB) / 单命名空间缓存上限 |
 | `Q4_PERF_DIR` | `~/.local/state/qwen4-turbo/performance` | Daily inference JSONL log directory / 推理日志目录 |
@@ -259,6 +260,7 @@ clang++ -std=c++20 tests/stage_lease.cpp -o /tmp/q4-stage-lease && /tmp/q4-stage
 Q4_PERF_DIR=/tmp/q4-test-perf python3 tests/inference_log_test.py
 python3 tests/schema_cache.py
 python3 tests/decode_metrics.py
+python3 tests/idle_policy.py
 python3 tests/write_monitor_test.py
 ```
 
@@ -270,6 +272,7 @@ Additional prerequisites for integration tests
 
 Engine, Metal, and live API tests (requires local weights / running server):
 
+- `tests/slot_memory.py` and `tests/slot_idle_api.py` use temporary SSD caches. The latter starts a private HTTP server and uses a five-second slot timeout.
 - `tests/metal_smoke.py`, `tests/test_agent.py --metal`, `tests/page_store.py`, `tests/balanced_cache.py`, `tests/review_cache.py`, `tests/secondary_320k.py`
 - `tests/api_regression.py`, `tests/policy_live.py`, `tests/review_api.py`, `tests/retry_api.py`, `tests/scheduler.py`
 - Reference tensor dump & verify: `python3 tests/dump_ref.py && ./qwen4_turbo --verify`

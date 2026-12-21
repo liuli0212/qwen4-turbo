@@ -9,7 +9,7 @@ TARGET := qwen4_turbo
 
 all: $(TARGET) ssd_health
 
-$(TARGET): $(SRCS) src/page_store.hpp src/cold_kv.hpp src/kv_growth.hpp src/checkpoint.inc src/engine.hpp src/vision.hpp src/dflash2.hpp src/tool_draft.hpp src/safetensors.hpp src/json_mini.hpp
+$(TARGET): $(SRCS) src/page_store.hpp src/cold_kv.hpp src/kv_growth.hpp src/checkpoint.inc src/slot_memory.inc src/engine.hpp src/vision.hpp src/dflash2.hpp src/tool_draft.hpp src/safetensors.hpp src/json_mini.hpp
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) $(SRCS) -o $(TARGET)
 
 verify: $(TARGET)
