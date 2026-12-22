@@ -2,7 +2,7 @@ CXX      := clang++
 CXXFLAGS := -O3 -std=c++20 -fobjc-arc -Wall -Wextra -Wno-unused-parameter
 LDFLAGS  := -framework Foundation -framework Metal
 
-SRCS := src/safetensors.cpp src/engine.mm src/dflash2.mm src/main.mm src/vision.mm src/agent_protocol.cpp
+SRCS := src/safetensors.cpp src/engine.mm src/dflash2.mm src/speculative.cpp src/main.mm src/vision.mm src/agent_protocol.cpp
 TARGET := qwen4_turbo
 
 .PHONY: all clean verify profile bench

@@ -1,5 +1,6 @@
 #pragma once
 #include "engine.hpp"
+#include <array>
 #include <atomic>
 #include <functional>
 #include <string>
@@ -62,6 +63,16 @@ public:
                               const CacheRequest& request = {});
 
 private:
+    static constexpr int block_size = 8; // one anchor and seven proposals
+    struct DraftContext {
+        std::vector<int> tokens = std::vector<int>(block_size - 1);
+        std::array<float, block_size - 1> costs{};
+        int rows = 0, offset = 0;
+        bool vocab_ready = false;
+    };
+    void prepare_draft(Qwen4Engine& target, const std::vector<int>& prompt, bool reuse, DraftContext& draft);
+    double propose(Qwen4Engine& target, DraftContext& draft, int bonus, bool reuse, bool causal);
+
     struct Impl;
     Impl* impl_ = nullptr;
 };

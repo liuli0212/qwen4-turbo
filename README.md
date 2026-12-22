@@ -11,8 +11,9 @@ A native **Apple Silicon Metal** inference engine and local OpenAI-compatible HT
 - **Native Metal Engine (`src/`, `shaders/`)**
   - Custom C++20 / Objective-C++ runtime and Metal compute shaders (`qwen4.metal`, `dflash2.metal`, `vision.metal`) with zero Python/MLX dependency in the hot GPU loop.
   - Supports Q6 quantized weights, Gated DeltaNet + sparse attention (QSA), PLE embeddings, and inline vision encoding (PNG / JPEG / WebP base64).
-- **Speculative Decoding & Tool Lookup (`src/dflash2.mm`, `src/tool_draft.hpp`)**
-  - Integrated DFlash2 speculative drafting with dynamic confidence budgets and shortlist vocab filtering.
+- **Speculative Decoding & Tool Lookup (`src/speculative.cpp`, `src/dflash2.mm`, `src/tool_draft.hpp`)**
+  - `speculative.cpp` coordinates draft proposals, target verification and cache commits. `sampling.hpp` handles greedy and sampled acceptance.
+  - `dflash2.mm` shares one Metal dispatch sequence between inference and profiling. `draft_window.hpp` tracks which context rows each slot can reuse after a rewind.
   - Greedy tool-call suffix lookup (`ToolDraft`) accelerates repeated/continued tool-call patterns with full target-model verification.
 - **Cooperative Scheduling & Multi-Slot KV Cache (`runtime.py`, `request_policy.py`)**
   - Preemptible chunked prefill & decode scheduling across up to 16 concurrent admissions and 3 KV slots (`512K` primary, RAM-scaled `320K`/`256K`/`32K` secondary, `16K` short slot).
@@ -255,6 +256,7 @@ Unit tests without loading model weights:
 ```bash
 clang++ -std=c++20 tests/agent_protocol.cpp src/agent_protocol.cpp -o /tmp/q4-protocol && /tmp/q4-protocol
 clang++ -std=c++20 tests/slot_policy.cpp -o /tmp/q4-slot-policy && /tmp/q4-slot-policy
+clang++ -std=c++20 tests/speculative.cpp -o /tmp/q4-speculative && /tmp/q4-speculative
 clang++ -std=c++20 tests/tool_draft.cpp -o /tmp/q4-tool-draft && /tmp/q4-tool-draft
 clang++ -std=c++20 tests/page_store_lru.cpp -o /tmp/q4-page-store-lru && /tmp/q4-page-store-lru
 clang++ -std=c++20 tests/stage_lease.cpp -o /tmp/q4-stage-lease && /tmp/q4-stage-lease

@@ -2,23 +2,35 @@
 #import <Metal/Metal.h>
 
 #include "dflash2.hpp"
-#include "tool_draft.hpp"
+#include "draft_window.hpp"
 #include "safetensors.hpp"
 
 #include <algorithm>
-#if defined(__aarch64__)
-#include <arm_neon.h>
-#endif
 #include <chrono>
-#include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
-#include <limits>
-#include <numeric>
-#include <random>
 #include <stdexcept>
 
 namespace q4t {
+
+using Encoder = id<MTLComputeCommandEncoder>;
+
+struct DraftTimings {
+    double fc = 0, kv = 0, conv = 0, qkv = 0, attention = 0, output = 0;
+    double gate_up = 0, down = 0, head = 0, selector = 0, misc = 0;
+
+    double report(uint32_t rows) const {
+        double sum = fc + kv + conv + qkv + attention + output + gate_up + down + head + selector + misc;
+        printf("\n=== DFLASH2 DRAFT_STEP PROFILE (S=%u, SUM=%.3f ms) ===\n", rows, sum);
+        printf("  fc (42MB)       : %.3f ms\n  ctx_kv (5x 2MB) : %.3f ms\n  conv_p (10x 2MB): %.3f ms\n"
+               "  qkv (5x 10.5MB) : %.3f ms\n  gqa+rope (5x)   : %.3f ms\n  o_proj (5x 8MB) : %.3f ms\n"
+               "  mlp_gu (5x 50MB): %.3f ms\n  mlp_dn (5x 25MB): %.3f ms\n  lm_project+top16: %.3f ms\n"
+               "  lm_s2+sel       : %.3f ms\n  misc (rms+gdc)  : %.3f ms\n\n",
+               fc, kv, conv, qkv, attention, output, gate_up, down, head, selector, misc);
+        return sum;
+    }
+};
 
 struct DFLayerWeights {
     id<MTLBuffer> input_ln = nil;
@@ -81,10 +93,7 @@ struct DFlash2Engine::Impl {
     id<MTLBuffer> sel_succ_cb = nil;   // [248320, 256]
     struct CacheBank {
         DFLayerCache caches[5];
-        uint64_t branch_uid = 0;
-        uint32_t valid_lo = 0;
-        uint32_t valid_hi = 0;
-        uint32_t max_written = 0;
+        DraftWindow window;
     };
     DFLayerWeights layers[5];
     CacheBank banks[slot::count];
@@ -160,8 +169,8 @@ struct DFlash2Engine::Impl {
         row_count = cnt;
         for (int token : prompt) add_row(token);
     }
-    int kv_offset = 0;
-    static constexpr uint32_t WINDOW = 2048u;
+    static constexpr uint32_t WINDOW = DraftWindow::capacity;
+    static constexpr uint32_t block = block_size, proposals = block - 1;
     static constexpr int MASK_TOKEN_ID = 248077;
     static constexpr float EPS = 1e-6f;
 
@@ -262,6 +271,172 @@ struct DFlash2Engine::Impl {
 
     inline void bar(id<MTLComputeCommandEncoder> enc) {
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    }
+
+    void rms(Encoder enc, id<MTLBuffer> input, id<MTLBuffer> weight, id<MTLBuffer> output,
+             uint32_t count, size_t offset = 0) {
+        [enc setComputePipelineState:p_rms];
+        [enc setBuffer:input offset:offset atIndex:0]; [enc setBuffer:weight offset:0 atIndex:1];
+        [enc setBuffer:output offset:0 atIndex:2]; [enc setBytes:&EPS length:4 atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+
+    void convolution(Encoder enc, id<MTLComputePipelineState> kernel, id<MTLBuffer> input,
+                     id<MTLBuffer> base, id<MTLBuffer> output) {
+        [enc setComputePipelineState:kernel];
+        [enc setBuffer:input offset:0 atIndex:0]; [enc setBuffer:dyn_buf offset:0 atIndex:1];
+        [enc setBuffer:base offset:0 atIndex:2]; [enc setBuffer:output offset:0 atIndex:3];
+        [enc setBytes:&block length:4 atIndex:4];
+        [enc dispatchThreads:MTLSizeMake(2048, block, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+
+    void attention(Encoder enc, const DFLayerWeights& lw, const DFLayerCache& lc,
+                   uint32_t position, uint32_t causal_flag) {
+        [enc setComputePipelineState:p_prop_qkv_rope];
+        [enc setBuffer:qkv_buf offset:0 atIndex:0]; [enc setBuffer:lw.q_norm offset:0 atIndex:1];
+        [enc setBuffer:lw.k_norm offset:0 atIndex:2]; [enc setBuffer:Q_buf offset:0 atIndex:3];
+        [enc setBuffer:PK_buf offset:0 atIndex:4]; [enc setBuffer:PV_buf offset:0 atIndex:5];
+        [enc setBytes:&position length:4 atIndex:6]; [enc setBytes:&block length:4 atIndex:7]; [enc setBytes:&EPS length:4 atIndex:8];
+        [enc dispatchThreadgroups:MTLSizeMake(18, block, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        bar(enc);
+
+        // Flash decoding over shared KV, followed by the split reduction.
+        [enc setComputePipelineState:p_gqa_p1];
+        [enc setBuffer:Q_buf offset:0 atIndex:0]; [enc setBuffer:lc.k_cache offset:0 atIndex:1];
+        [enc setBuffer:lc.v_cache offset:0 atIndex:2]; [enc setBuffer:PK_buf offset:0 atIndex:3];
+        [enc setBuffer:PV_buf offset:0 atIndex:4]; [enc setBuffer:gqa_flash_buf offset:0 atIndex:5];
+        [enc setBytes:&position length:4 atIndex:6]; [enc setBytes:&block length:4 atIndex:7];
+        [enc setBytes:&WINDOW length:4 atIndex:8]; [enc setBytes:&causal_flag length:4 atIndex:9];
+        [enc dispatchThreadgroups:MTLSizeMake(2, block, 8) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        bar(enc);
+        [enc setComputePipelineState:p_gqa_p2];
+        [enc setBuffer:gqa_flash_buf offset:0 atIndex:0]; [enc setBuffer:attn_buf offset:0 atIndex:1];
+        [enc dispatchThreadgroups:MTLSizeMake(16, block, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
+
+    void select_candidates(Encoder enc, int anchor_token) {
+        [enc setComputePipelineState:p_lm_top16_s2];
+        [enc setBuffer:lm_part_val offset:0 atIndex:0]; [enc setBuffer:lm_part_idx offset:0 atIndex:1];
+        [enc setBuffer:top16_val offset:0 atIndex:2]; [enc setBuffer:top16_idx offset:0 atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(proposals, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        bar(enc);
+
+        [enc setComputePipelineState:p_selector];
+        [enc setBuffer:h_proj_buf offset:0 atIndex:0]; [enc setBuffer:top16_val offset:0 atIndex:1];
+        [enc setBuffer:top16_idx offset:0 atIndex:2]; [enc setBuffer:sel_pred_cb offset:0 atIndex:3];
+        [enc setBuffer:sel_succ_cb offset:0 atIndex:4]; [enc setBuffer:out_draft offset:0 atIndex:5];
+        [enc setBytes:&anchor_token length:4 atIndex:6]; [enc setBytes:&proposals length:4 atIndex:7];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+
+    static double submit(id<MTLCommandBuffer> cb, Encoder enc) {
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.error) throw std::runtime_error("Metal draft failed");
+        return (cb.GPUEndTime - cb.GPUStartTime) * 1e3;
+    }
+
+    // One list of dispatches for both paths. Normal inference submits one
+    // concurrent buffer. Only the profiler waits between individual stages.
+    template<bool profile>
+    double encode_step(int anchor, uint32_t start, uint32_t count, size_t byte_offset, bool causal) {
+        DraftTimings times;
+        id<MTLCommandBuffer> cb = nil;
+        Encoder enc = nil;
+        auto stage = [&](double& elapsed, auto&& encode) {
+            if constexpr (profile) {
+                auto buffer = [queue commandBufferWithUnretainedReferences];
+                auto encoder = [buffer computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                encode(encoder);
+                elapsed += submit(buffer, encoder);
+            } else {
+                if (enc) {
+                    bar(enc);
+                } else {
+                    cb = [queue commandBufferWithUnretainedReferences];
+                    enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                }
+                encode(enc);
+            }
+        };
+
+        stage(times.fc, [&](Encoder e) {
+            [e setComputePipelineState:p_embed];
+            [e setBuffer:embed_w offset:0 atIndex:0]; [e setBuffer:embed_s offset:0 atIndex:1];
+            [e setBuffer:embed_b offset:0 atIndex:2]; [e setBuffer:tok_ids offset:0 atIndex:3];
+            [e setBuffer:x_buf offset:0 atIndex:4]; [e setBytes:&block length:4 atIndex:5];
+            [e dispatchThreads:MTLSizeMake(2048, block, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            if (count) encode_bf16_gemm(e, fc_w, target_cap_buf, byte_offset, ctx_raw, 2048, 10240, count, 4);
+        });
+        if (count) stage(times.misc, [&](Encoder e) {
+            rms(e, ctx_raw, hidden_norm_w, ctx_norm, count);
+        });
+
+        for (int i = 0; i < 5; ++i) {
+            const auto& lw = layers[i];
+            const auto& lc = banks[active_bank].caches[i];
+            // Independent context and proposal projections run concurrently.
+            stage(times.kv, [&](Encoder e) {
+                rms(e, x_buf, lw.input_ln, norm_buf, block);
+                if (count) encode_bf16_gemm(e, lw.kv_proj, ctx_norm, 0, ctx_kv, 512, 2048, count, 8);
+            });
+            stage(times.conv, [&](Encoder e) {
+                encode_bf16_gemm(e, lw.attn_conv_proj, norm_buf, 0, dyn_buf, 512, 2048, block, 8);
+                if (!count) return;
+                [e setComputePipelineState:p_ctx_kv_rope];
+                [e setBuffer:ctx_kv offset:0 atIndex:0]; [e setBuffer:lw.k_norm offset:0 atIndex:1];
+                [e setBuffer:lc.k_cache offset:0 atIndex:2]; [e setBuffer:lc.v_cache offset:0 atIndex:3];
+                [e setBytes:&start length:4 atIndex:4]; [e setBytes:&WINDOW length:4 atIndex:5];
+                [e setBytes:&EPS length:4 atIndex:6];
+                [e dispatchThreadgroups:MTLSizeMake(2, count, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            });
+            stage(times.misc, [&](Encoder e) {
+                convolution(e, p_gdc_prep, norm_buf, lw.attn_conv_base, prep_buf);
+            });
+            stage(times.qkv, [&](Encoder e) {
+                encode_bf16_gemm(e, lw.qkv_proj, prep_buf, 0, qkv_buf, 2560, 2048, block, 4);
+            });
+            stage(times.attention, [&](Encoder e) { attention(e, lw, lc, start + count, causal); });
+            stage(times.output, [&](Encoder e) {
+                encode_bf16_gemm(e, lw.o_proj, attn_buf, 0, o_buf, 2048, 2048, block, 4);
+            });
+            stage(times.misc, [&](Encoder e) {
+                convolution(e, p_gdc_fin, o_buf, lw.attn_conv_base, x_buf);
+                bar(e);
+                rms(e, x_buf, lw.post_attn_ln, norm_buf, block);
+            });
+            stage(times.conv, [&](Encoder e) {
+                encode_bf16_gemm(e, lw.mlp_conv_proj, norm_buf, 0, dyn_buf, 512, 2048, block, 8);
+            });
+            stage(times.misc, [&](Encoder e) {
+                convolution(e, p_gdc_prep, norm_buf, lw.mlp_conv_base, prep_buf);
+            });
+            stage(times.gate_up, [&](Encoder e) {
+                [e setComputePipelineState:p_mlp_gu_m8];
+                [e setBuffer:lw.mlp_gu offset:0 atIndex:0]; [e setBuffer:prep_buf offset:0 atIndex:1];
+                [e setBuffer:mlp_mid offset:0 atIndex:2]; [e setBytes:&block length:4 atIndex:3];
+                [e dispatchThreadgroups:MTLSizeMake(768, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            });
+            stage(times.down, [&](Encoder e) {
+                encode_bf16_gemm(e, lw.mlp_down, mlp_mid, 0, o_buf, 2048, 6144, block, 4);
+            });
+            stage(times.misc, [&](Encoder e) {
+                convolution(e, p_gdc_fin, o_buf, lw.mlp_conv_base, x_buf);
+            });
+        }
+
+        // Only proposal rows need scores. Row zero is the known anchor.
+        stage(times.misc, [&](Encoder e) {
+            rms(e, x_buf, norm_w, norm_buf, proposals, 2048 * sizeof(float));
+        });
+        stage(times.head, [&](Encoder e) {
+            encode_draft_head(e, proposals);
+            encode_bf16_gemm(e, sel_hproj_w, norm_buf, 0, h_proj_buf, 256, 2048, proposals);
+        });
+        stage(times.selector, [&](Encoder e) { select_candidates(e, anchor); });
+        if constexpr (profile) return times.report(count);
+        return submit(cb, enc);
     }
 };
 
@@ -374,734 +549,69 @@ void DFlash2Engine::load(const std::string& draft_dir, const std::string& shader
 }
 
 void DFlash2Engine::reset_cache() {
-    auto& bank = impl_->banks[impl_->active_bank];
-    bank.branch_uid = 0;
-    bank.valid_lo = 0;
-    bank.valid_hi = 0;
-    bank.max_written = 0;
-    impl_->kv_offset = 0;
+    impl_->banks[impl_->active_bank].window.reset();
 }
 
-double DFlash2Engine::draft_step(int anchor_token, int num_new_ctx, std::vector<int>& out_draft7, bool is_causal, int cap_row_offset) {
+double DFlash2Engine::draft_step(int anchor_token, int num_new_ctx, std::vector<int>& out_draft7,
+                                bool is_causal, int cap_row_offset) {
     @autoreleasepool {
-        uint32_t L = 8u;
-        uint32_t prop_len = 7u;
-        float eps = Impl::EPS;
-        uint32_t window = Impl::WINDOW;
-        uint32_t causal_flag = is_causal ? 1u : 0u;
-        auto& bank = impl_->banks[impl_->active_bank];
+        int* tokens = static_cast<int*>(impl_->tok_ids.contents);
+        tokens[0] = anchor_token;
+        std::fill_n(tokens + 1, Impl::proposals, Impl::MASK_TOKEN_ID);
 
-        // Prepare [anchor, MASK, MASK, MASK, MASK, MASK, MASK, MASK]
-        int* tp = (int*)impl_->tok_ids.contents;
-        tp[0] = anchor_token;
-        for (int i = 1; i < 8; ++i) tp[i] = Impl::MASK_TOKEN_ID;
-
-        // Handle sliding window truncation if num_new_ctx > 2047
-        int skip = 0;
-        if (num_new_ctx > 2047) {
-            skip = num_new_ctx - 2047;
-            impl_->kv_offset += skip;
-            num_new_ctx = 2047;
-        }
-        uint32_t S = (uint32_t)num_new_ctx;
-        uint32_t cur_off = (uint32_t)impl_->kv_offset;
-        uint32_t new_off = cur_off + S;
-        size_t cap_byte_off = size_t(cap_row_offset + skip) * 10240u * sizeof(float);
-
-        auto commit_bank = [&]() {
-            impl_->kv_offset = (int)new_off;
-            if (S > 0u) {
-                if (bank.valid_hi == 0u || cur_off > bank.valid_hi) {
-                    bank.valid_lo = cur_off;
-                    bank.max_written = new_off;
-                } else {
-                    bank.max_written = std::max(bank.max_written, new_off);
-                    uint32_t min_valid = (bank.max_written > Impl::WINDOW) ? (bank.max_written - Impl::WINDOW) : 0u;
-                    bank.valid_lo = std::max(bank.valid_lo, min_valid);
-                }
-                bank.valid_hi = new_off;
-            }
-        };
-
-        static int prof_calls = 0;
-        static bool do_prof = (std::getenv("Q4_DF_PROF") != nullptr);
-        if (do_prof && ++prof_calls == 5) {
-            auto timed = [&](auto&& fn) -> double {
-                id<MTLCommandBuffer> tcb = [impl_->queue commandBufferWithUnretainedReferences];
-                id<MTLComputeCommandEncoder> tenc = [tcb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
-                fn(tenc);
-                [tenc endEncoding]; [tcb commit]; [tcb waitUntilCompleted];
-                return (tcb.GPUEndTime - tcb.GPUStartTime) * 1e3;
-            };
-            double t_fc = 0, t_kv = 0, t_convp = 0, t_qkv = 0, t_gqa = 0, t_o = 0, t_gu = 0, t_down = 0, t_lm1 = 0, t_lm2_sel = 0, t_misc = 0;
-            t_fc += timed([&](id<MTLComputeCommandEncoder> e){
-                [e setComputePipelineState:impl_->p_embed];
-                [e setBuffer:impl_->embed_w offset:0 atIndex:0]; [e setBuffer:impl_->embed_s offset:0 atIndex:1];
-                [e setBuffer:impl_->embed_b offset:0 atIndex:2]; [e setBuffer:impl_->tok_ids offset:0 atIndex:3];
-                [e setBuffer:impl_->x_buf offset:0 atIndex:4]; [e setBytes:&L length:4 atIndex:5];
-                [e dispatchThreads:MTLSizeMake(2048, L, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                if (S > 0u) impl_->encode_bf16_gemm(e, impl_->fc_w, impl_->target_cap_buf, cap_byte_off, impl_->ctx_raw, 2048u, 10240u, S, 4u);
-            });
-            if (S > 0u) t_misc += timed([&](id<MTLComputeCommandEncoder> e){
-                [e setComputePipelineState:impl_->p_rms];
-                [e setBuffer:impl_->ctx_raw offset:0 atIndex:0]; [e setBuffer:impl_->hidden_norm_w offset:0 atIndex:1];
-                [e setBuffer:impl_->ctx_norm offset:0 atIndex:2]; [e setBytes:&eps length:4 atIndex:3];
-                [e dispatchThreadgroups:MTLSizeMake(S, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            });
-            for (int i = 0; i < 5; ++i) {
-                const auto& lw = impl_->layers[i]; auto& lc = bank.caches[i];
-                t_kv += timed([&](id<MTLComputeCommandEncoder> e){
-                    [e setComputePipelineState:impl_->p_rms];
-                    [e setBuffer:impl_->x_buf offset:0 atIndex:0]; [e setBuffer:lw.input_ln offset:0 atIndex:1];
-                    [e setBuffer:impl_->norm_buf offset:0 atIndex:2]; [e setBytes:&eps length:4 atIndex:3];
-                    [e dispatchThreadgroups:MTLSizeMake(L, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                    if (S > 0u) impl_->encode_bf16_gemm(e, lw.kv_proj, impl_->ctx_norm, 0, impl_->ctx_kv, 512u, 2048u, S, 8u);
-                });
-                t_convp += timed([&](id<MTLComputeCommandEncoder> e){
-                    impl_->encode_bf16_gemm(e, lw.attn_conv_proj, impl_->norm_buf, 0, impl_->dyn_buf, 512u, 2048u, L, 8u);
-                    if (S > 0u) {
-                        [e setComputePipelineState:impl_->p_ctx_kv_rope];
-                        [e setBuffer:impl_->ctx_kv offset:0 atIndex:0]; [e setBuffer:lw.k_norm offset:0 atIndex:1];
-                        [e setBuffer:lc.k_cache offset:0 atIndex:2]; [e setBuffer:lc.v_cache offset:0 atIndex:3];
-                        [e setBytes:&cur_off length:4 atIndex:4]; [e setBytes:&window length:4 atIndex:5]; [e setBytes:&eps length:4 atIndex:6];
-                        [e dispatchThreadgroups:MTLSizeMake(2, S, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-                    }
-                });
-                t_misc += timed([&](id<MTLComputeCommandEncoder> e){
-                    [e setComputePipelineState:impl_->p_gdc_prep];
-                    [e setBuffer:impl_->norm_buf offset:0 atIndex:0]; [e setBuffer:impl_->dyn_buf offset:0 atIndex:1];
-                    [e setBuffer:lw.attn_conv_base offset:0 atIndex:2]; [e setBuffer:impl_->prep_buf offset:0 atIndex:3];
-                    [e setBytes:&L length:4 atIndex:4];
-                    [e dispatchThreads:MTLSizeMake(2048, L, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                });
-                t_qkv += timed([&](id<MTLComputeCommandEncoder> e){
-                    impl_->encode_bf16_gemm(e, lw.qkv_proj, impl_->prep_buf, 0, impl_->qkv_buf, 2560u, 2048u, L, 4u);
-                });
-                t_gqa += timed([&](id<MTLComputeCommandEncoder> e){
-                    [e setComputePipelineState:impl_->p_prop_qkv_rope];
-                    [e setBuffer:impl_->qkv_buf offset:0 atIndex:0]; [e setBuffer:lw.q_norm offset:0 atIndex:1];
-                    [e setBuffer:lw.k_norm offset:0 atIndex:2]; [e setBuffer:impl_->Q_buf offset:0 atIndex:3];
-                    [e setBuffer:impl_->PK_buf offset:0 atIndex:4]; [e setBuffer:impl_->PV_buf offset:0 atIndex:5];
-                    [e setBytes:&new_off length:4 atIndex:6]; [e setBytes:&L length:4 atIndex:7]; [e setBytes:&eps length:4 atIndex:8];
-                    [e dispatchThreadgroups:MTLSizeMake(18, L, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-                    impl_->bar(e);
-                    [e setComputePipelineState:impl_->p_gqa_p1];
-                    [e setBuffer:impl_->Q_buf offset:0 atIndex:0]; [e setBuffer:lc.k_cache offset:0 atIndex:1];
-                    [e setBuffer:lc.v_cache offset:0 atIndex:2]; [e setBuffer:impl_->PK_buf offset:0 atIndex:3];
-                    [e setBuffer:impl_->PV_buf offset:0 atIndex:4]; [e setBuffer:impl_->gqa_flash_buf offset:0 atIndex:5];
-                    [e setBytes:&new_off length:4 atIndex:6]; [e setBytes:&L length:4 atIndex:7];
-                    [e setBytes:&window length:4 atIndex:8]; [e setBytes:&causal_flag length:4 atIndex:9];
-                    [e dispatchThreadgroups:MTLSizeMake(2, L, 8) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                    impl_->bar(e);
-                    [e setComputePipelineState:impl_->p_gqa_p2];
-                    [e setBuffer:impl_->gqa_flash_buf offset:0 atIndex:0]; [e setBuffer:impl_->attn_buf offset:0 atIndex:1];
-                    [e dispatchThreadgroups:MTLSizeMake(16, L, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                });
-                t_o += timed([&](id<MTLComputeCommandEncoder> e){
-                    impl_->encode_bf16_gemm(e, lw.o_proj, impl_->attn_buf, 0, impl_->o_buf, 2048u, 2048u, L, 4u);
-                });
-                t_misc += timed([&](id<MTLComputeCommandEncoder> e){
-                    [e setComputePipelineState:impl_->p_gdc_fin];
-                    [e setBuffer:impl_->o_buf offset:0 atIndex:0]; [e setBuffer:impl_->dyn_buf offset:0 atIndex:1];
-                    [e setBuffer:lw.attn_conv_base offset:0 atIndex:2]; [e setBuffer:impl_->x_buf offset:0 atIndex:3];
-                    [e setBytes:&L length:4 atIndex:4];
-                    [e dispatchThreads:MTLSizeMake(2048, L, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                    impl_->bar(e);
-                    [e setComputePipelineState:impl_->p_rms];
-                    [e setBuffer:impl_->x_buf offset:0 atIndex:0]; [e setBuffer:lw.post_attn_ln offset:0 atIndex:1];
-                    [e setBuffer:impl_->norm_buf offset:0 atIndex:2]; [e setBytes:&eps length:4 atIndex:3];
-                    [e dispatchThreadgroups:MTLSizeMake(L, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                });
-                t_convp += timed([&](id<MTLComputeCommandEncoder> e){
-                    impl_->encode_bf16_gemm(e, lw.mlp_conv_proj, impl_->norm_buf, 0, impl_->dyn_buf, 512u, 2048u, L, 8u);
-                });
-                t_misc += timed([&](id<MTLComputeCommandEncoder> e){
-                    [e setComputePipelineState:impl_->p_gdc_prep];
-                    [e setBuffer:impl_->norm_buf offset:0 atIndex:0]; [e setBuffer:impl_->dyn_buf offset:0 atIndex:1];
-                    [e setBuffer:lw.mlp_conv_base offset:0 atIndex:2]; [e setBuffer:impl_->prep_buf offset:0 atIndex:3];
-                    [e setBytes:&L length:4 atIndex:4];
-                    [e dispatchThreads:MTLSizeMake(2048, L, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                });
-                t_gu += timed([&](id<MTLComputeCommandEncoder> e){
-                    [e setComputePipelineState:impl_->p_mlp_gu_m8];
-                    [e setBuffer:lw.mlp_gu offset:0 atIndex:0]; [e setBuffer:impl_->prep_buf offset:0 atIndex:1];
-                    [e setBuffer:impl_->mlp_mid offset:0 atIndex:2]; [e setBytes:&L length:4 atIndex:3];
-                    [e dispatchThreadgroups:MTLSizeMake(768, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-                });
-                t_down += timed([&](id<MTLComputeCommandEncoder> e){
-                    impl_->encode_bf16_gemm(e, lw.mlp_down, impl_->mlp_mid, 0, impl_->o_buf, 2048u, 6144u, L, 4u);
-                });
-                t_misc += timed([&](id<MTLComputeCommandEncoder> e){
-                    [e setComputePipelineState:impl_->p_gdc_fin];
-                    [e setBuffer:impl_->o_buf offset:0 atIndex:0]; [e setBuffer:impl_->dyn_buf offset:0 atIndex:1];
-                    [e setBuffer:lw.mlp_conv_base offset:0 atIndex:2]; [e setBuffer:impl_->x_buf offset:0 atIndex:3];
-                    [e setBytes:&L length:4 atIndex:4];
-                    [e dispatchThreads:MTLSizeMake(2048, L, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                });
-            }
-            t_misc += timed([&](id<MTLComputeCommandEncoder> e){
-                [e setComputePipelineState:impl_->p_rms];
-                [e setBuffer:impl_->x_buf offset:2048u*4u atIndex:0]; [e setBuffer:impl_->norm_w offset:0 atIndex:1];
-                [e setBuffer:impl_->norm_buf offset:0 atIndex:2]; [e setBytes:&eps length:4 atIndex:3];
-                [e dispatchThreadgroups:MTLSizeMake(prop_len, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            });
-            t_lm1 += timed([&](id<MTLComputeCommandEncoder> e){
-                impl_->encode_draft_head(e, prop_len);
-                impl_->encode_bf16_gemm(e, impl_->sel_hproj_w, impl_->norm_buf, 0, impl_->h_proj_buf, 256u, 2048u, prop_len);
-            });
-            t_lm2_sel += timed([&](id<MTLComputeCommandEncoder> e){
-                [e setComputePipelineState:impl_->p_lm_top16_s2];
-                [e setBuffer:impl_->lm_part_val offset:0 atIndex:0]; [e setBuffer:impl_->lm_part_idx offset:0 atIndex:1];
-                [e setBuffer:impl_->top16_val offset:0 atIndex:2]; [e setBuffer:impl_->top16_idx offset:0 atIndex:3];
-                [e dispatchThreadgroups:MTLSizeMake(prop_len, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                impl_->bar(e);
-                [e setComputePipelineState:impl_->p_selector];
-                [e setBuffer:impl_->h_proj_buf offset:0 atIndex:0]; [e setBuffer:impl_->top16_val offset:0 atIndex:1];
-                [e setBuffer:impl_->top16_idx offset:0 atIndex:2]; [e setBuffer:impl_->sel_pred_cb offset:0 atIndex:3];
-                [e setBuffer:impl_->sel_succ_cb offset:0 atIndex:4]; [e setBuffer:impl_->out_draft offset:0 atIndex:5];
-                [e setBytes:&anchor_token length:4 atIndex:6]; [e setBytes:&prop_len length:4 atIndex:7];
-                [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            });
-            double sum = t_fc + t_kv + t_convp + t_qkv + t_gqa + t_o + t_gu + t_down + t_lm1 + t_lm2_sel + t_misc;
-            printf("\n=== DFLASH2 DRAFT_STEP PROFILE (S=%u, SUM=%.3f ms) ===\n", S, sum);
-            printf("  fc (42MB)       : %.3f ms\n  ctx_kv (5x 2MB) : %.3f ms\n  conv_p (10x 2MB): %.3f ms\n  qkv (5x 10.5MB) : %.3f ms\n  gqa+rope (5x)   : %.3f ms\n  o_proj (5x 8MB) : %.3f ms\n  mlp_gu (5x 50MB): %.3f ms\n  mlp_dn (5x 25MB): %.3f ms\n  lm_project+top16: %.3f ms\n  lm_s2+sel       : %.3f ms\n  misc (rms+gdc)  : %.3f ms\n\n",
-                   t_fc, t_kv, t_convp, t_qkv, t_gqa, t_o, t_gu, t_down, t_lm1, t_lm2_sel, t_misc);
-            commit_bank();
-            out_draft7.resize(7);
-            const int* dp = (const int*)impl_->out_draft.contents;
-            for (int i = 0; i < 7; ++i) out_draft7[i] = dp[i];
-            return sum;
-        }
-
-        id<MTLCommandBuffer> cb = [impl_->queue commandBufferWithUnretainedReferences];
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
-
-        // 1. CONCURRENT: Embed [anchor, MASK x 7] AND fc(target_cap[cap_row_offset+skip ..]) -> ctx_raw!
-        [enc setComputePipelineState:impl_->p_embed];
-        [enc setBuffer:impl_->embed_w offset:0 atIndex:0]; [enc setBuffer:impl_->embed_s offset:0 atIndex:1];
-        [enc setBuffer:impl_->embed_b offset:0 atIndex:2]; [enc setBuffer:impl_->tok_ids offset:0 atIndex:3];
-        [enc setBuffer:impl_->x_buf offset:0 atIndex:4]; [enc setBytes:&L length:4 atIndex:5];
-        [enc dispatchThreads:MTLSizeMake(2048, L, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-        if (S > 0u) {
-            impl_->encode_bf16_gemm(enc, impl_->fc_w, impl_->target_cap_buf,
-                                    cap_byte_off, impl_->ctx_raw, 2048u, 10240u, S, 4u);
-        }
-        impl_->bar(enc);
-
-        if (S > 0u) {
-            [enc setComputePipelineState:impl_->p_rms];
-            [enc setBuffer:impl_->ctx_raw offset:0 atIndex:0]; [enc setBuffer:impl_->hidden_norm_w offset:0 atIndex:1];
-            [enc setBuffer:impl_->ctx_norm offset:0 atIndex:2]; [enc setBytes:&eps length:4 atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake(S, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            impl_->bar(enc);
-        }
-
-        // 2. Five DFlash2DecoderLayers
-        for (int i = 0; i < 5; ++i) {
-            const auto& lw = impl_->layers[i];
-            auto& lc = bank.caches[i];
-
-            // 2a. input_layernorm(x) AND ctx KV projection (CONCURRENT!)
-            [enc setComputePipelineState:impl_->p_rms];
-            [enc setBuffer:impl_->x_buf offset:0 atIndex:0]; [enc setBuffer:lw.input_ln offset:0 atIndex:1];
-            [enc setBuffer:impl_->norm_buf offset:0 atIndex:2]; [enc setBytes:&eps length:4 atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake(L, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-            if (S > 0u) {
-                impl_->encode_bf16_gemm(enc, lw.kv_proj, impl_->ctx_norm, 0, impl_->ctx_kv, 512u, 2048u, S, 8u);
-            }
-            impl_->bar(enc);
-
-            // 2b. attention_conv.kernel_projection(norm_buf) AND ctx_kv_rope_store (CONCURRENT!)
-            impl_->encode_bf16_gemm(enc, lw.attn_conv_proj, impl_->norm_buf, 0, impl_->dyn_buf, 512u, 2048u, L, 8u);
-            if (S > 0u) {
-                [enc setComputePipelineState:impl_->p_ctx_kv_rope];
-                [enc setBuffer:impl_->ctx_kv offset:0 atIndex:0]; [enc setBuffer:lw.k_norm offset:0 atIndex:1];
-                [enc setBuffer:lc.k_cache offset:0 atIndex:2]; [enc setBuffer:lc.v_cache offset:0 atIndex:3];
-                [enc setBytes:&cur_off length:4 atIndex:4]; [enc setBytes:&window length:4 atIndex:5]; [enc setBytes:&eps length:4 atIndex:6];
-                [enc dispatchThreadgroups:MTLSizeMake(2, S, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-            }
-            impl_->bar(enc);
-
-            // 2c. attention_conv.prepare -> prep_buf
-            [enc setComputePipelineState:impl_->p_gdc_prep];
-            [enc setBuffer:impl_->norm_buf offset:0 atIndex:0]; [enc setBuffer:impl_->dyn_buf offset:0 atIndex:1];
-            [enc setBuffer:lw.attn_conv_base offset:0 atIndex:2]; [enc setBuffer:impl_->prep_buf offset:0 atIndex:3];
-            [enc setBytes:&L length:4 atIndex:4];
-            [enc dispatchThreads:MTLSizeMake(2048, L, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            impl_->bar(enc);
-
-            // 2d. Proposal QKV proj -> Q, PK, PV + RoPE
-            impl_->encode_bf16_gemm(enc, lw.qkv_proj, impl_->prep_buf, 0, impl_->qkv_buf, 2560u, 2048u, L, 4u);
-            impl_->bar(enc);
-
-            [enc setComputePipelineState:impl_->p_prop_qkv_rope];
-            [enc setBuffer:impl_->qkv_buf offset:0 atIndex:0]; [enc setBuffer:lw.q_norm offset:0 atIndex:1];
-            [enc setBuffer:lw.k_norm offset:0 atIndex:2]; [enc setBuffer:impl_->Q_buf offset:0 atIndex:3];
-            [enc setBuffer:impl_->PK_buf offset:0 atIndex:4]; [enc setBuffer:impl_->PV_buf offset:0 atIndex:5];
-            [enc setBytes:&new_off length:4 atIndex:6]; [enc setBytes:&L length:4 atIndex:7]; [enc setBytes:&eps length:4 atIndex:8];
-            [enc dispatchThreadgroups:MTLSizeMake(18, L, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-            impl_->bar(enc);
-
-            // 2e. FlashDecoding Shared-KV GQA-8 Attention -> attn_buf -> o_proj -> attention_conv.finish + residual
-            [enc setComputePipelineState:impl_->p_gqa_p1];
-            [enc setBuffer:impl_->Q_buf offset:0 atIndex:0]; [enc setBuffer:lc.k_cache offset:0 atIndex:1];
-            [enc setBuffer:lc.v_cache offset:0 atIndex:2]; [enc setBuffer:impl_->PK_buf offset:0 atIndex:3];
-            [enc setBuffer:impl_->PV_buf offset:0 atIndex:4]; [enc setBuffer:impl_->gqa_flash_buf offset:0 atIndex:5];
-            [enc setBytes:&new_off length:4 atIndex:6]; [enc setBytes:&L length:4 atIndex:7];
-            [enc setBytes:&window length:4 atIndex:8]; [enc setBytes:&causal_flag length:4 atIndex:9];
-            [enc dispatchThreadgroups:MTLSizeMake(2, L, 8) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            impl_->bar(enc);
-            [enc setComputePipelineState:impl_->p_gqa_p2];
-            [enc setBuffer:impl_->gqa_flash_buf offset:0 atIndex:0]; [enc setBuffer:impl_->attn_buf offset:0 atIndex:1];
-            [enc dispatchThreadgroups:MTLSizeMake(16, L, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-            impl_->bar(enc);
-
-            impl_->encode_bf16_gemm(enc, lw.o_proj, impl_->attn_buf, 0, impl_->o_buf, 2048u, 2048u, L, 4u);
-            impl_->bar(enc);
-
-            [enc setComputePipelineState:impl_->p_gdc_fin];
-            [enc setBuffer:impl_->o_buf offset:0 atIndex:0]; [enc setBuffer:impl_->dyn_buf offset:0 atIndex:1];
-            [enc setBuffer:lw.attn_conv_base offset:0 atIndex:2]; [enc setBuffer:impl_->x_buf offset:0 atIndex:3];
-            [enc setBytes:&L length:4 atIndex:4];
-            [enc dispatchThreads:MTLSizeMake(2048, L, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            impl_->bar(enc);
-
-            // 2f. post_attention_layernorm -> mlp_conv.prepare -> fused gate+up+SwiGLU -> down -> mlp_conv.finish + residual
-            [enc setComputePipelineState:impl_->p_rms];
-            [enc setBuffer:impl_->x_buf offset:0 atIndex:0]; [enc setBuffer:lw.post_attn_ln offset:0 atIndex:1];
-            [enc setBuffer:impl_->norm_buf offset:0 atIndex:2]; [enc setBytes:&eps length:4 atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake(L, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            impl_->bar(enc);
-
-            impl_->encode_bf16_gemm(enc, lw.mlp_conv_proj, impl_->norm_buf, 0, impl_->dyn_buf, 512u, 2048u, L, 8u);
-            impl_->bar(enc);
-
-            [enc setComputePipelineState:impl_->p_gdc_prep];
-            [enc setBuffer:impl_->norm_buf offset:0 atIndex:0]; [enc setBuffer:impl_->dyn_buf offset:0 atIndex:1];
-            [enc setBuffer:lw.mlp_conv_base offset:0 atIndex:2]; [enc setBuffer:impl_->prep_buf offset:0 atIndex:3];
-            [enc setBytes:&L length:4 atIndex:4];
-            [enc dispatchThreads:MTLSizeMake(2048, L, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            impl_->bar(enc);
-
-            [enc setComputePipelineState:impl_->p_mlp_gu_m8];
-            [enc setBuffer:lw.mlp_gu offset:0 atIndex:0]; [enc setBuffer:impl_->prep_buf offset:0 atIndex:1];
-            [enc setBuffer:impl_->mlp_mid offset:0 atIndex:2]; [enc setBytes:&L length:4 atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake(768, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-            impl_->bar(enc);
-
-            impl_->encode_bf16_gemm(enc, lw.mlp_down, impl_->mlp_mid, 0, impl_->o_buf, 2048u, 6144u, L, 4u);
-            impl_->bar(enc);
-
-            [enc setComputePipelineState:impl_->p_gdc_fin];
-            [enc setBuffer:impl_->o_buf offset:0 atIndex:0]; [enc setBuffer:impl_->dyn_buf offset:0 atIndex:1];
-            [enc setBuffer:lw.mlp_conv_base offset:0 atIndex:2]; [enc setBuffer:impl_->x_buf offset:0 atIndex:3];
-            [enc setBytes:&L length:4 atIndex:4];
-            [enc dispatchThreads:MTLSizeMake(2048, L, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            impl_->bar(enc);
-        }
-
-        // 3. Final RMSNorm on positions 1..7 (offset 1 * 2048 * 4B!)
-        [enc setComputePipelineState:impl_->p_rms];
-        [enc setBuffer:impl_->x_buf offset:2048u * sizeof(float) atIndex:0];
-        [enc setBuffer:impl_->norm_w offset:0 atIndex:1];
-        [enc setBuffer:impl_->norm_buf offset:0 atIndex:2];
-        [enc setBytes:&eps length:4 atIndex:3];
-        [enc dispatchThreadgroups:MTLSizeMake(prop_len, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        impl_->bar(enc);
-
-        // 4. Score the draft vocabulary and select partial candidates.
-        impl_->encode_draft_head(enc, prop_len);
-        impl_->encode_bf16_gemm(enc, impl_->sel_hproj_w, impl_->norm_buf, 0, impl_->h_proj_buf, 256u, 2048u, prop_len);
-        impl_->bar(enc);
-
-        // 5. Global Top-16 merge (stage 2)
-        [enc setComputePipelineState:impl_->p_lm_top16_s2];
-        [enc setBuffer:impl_->lm_part_val offset:0 atIndex:0]; [enc setBuffer:impl_->lm_part_idx offset:0 atIndex:1];
-        [enc setBuffer:impl_->top16_val offset:0 atIndex:2]; [enc setBuffer:impl_->top16_idx offset:0 atIndex:3];
-        [enc dispatchThreadgroups:MTLSizeMake(prop_len, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        impl_->bar(enc);
-
-        // 6. CandidateSelector (0.02 ms!) -> out_draft[0..6]
-        [enc setComputePipelineState:impl_->p_selector];
-        [enc setBuffer:impl_->h_proj_buf offset:0 atIndex:0]; [enc setBuffer:impl_->top16_val offset:0 atIndex:1];
-        [enc setBuffer:impl_->top16_idx offset:0 atIndex:2]; [enc setBuffer:impl_->sel_pred_cb offset:0 atIndex:3];
-        [enc setBuffer:impl_->sel_succ_cb offset:0 atIndex:4]; [enc setBuffer:impl_->out_draft offset:0 atIndex:5];
-        [enc setBytes:&anchor_token length:4 atIndex:6]; [enc setBytes:&prop_len length:4 atIndex:7];
-        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-        [enc endEncoding];
-        [cb commit];
-        [cb waitUntilCompleted];
-        if (cb.error) throw std::runtime_error("Metal draft failed");
-        commit_bank();
-
-        out_draft7.resize(7);
-        const int* dp = (const int*)impl_->out_draft.contents;
-        for (int i = 0; i < 7; ++i) out_draft7[i] = dp[i];
-        return (cb.GPUEndTime - cb.GPUStartTime) * 1e3;
+        auto& window = impl_->banks[impl_->active_bank].window;
+        const int skip = std::max(0, num_new_ctx - DraftWindow::history);
+        const int start = window.position() + skip;
+        const int count = num_new_ctx - skip;
+        const size_t offset = size_t(cap_row_offset + skip) * 10240 * sizeof(float);
+        static const bool profile = std::getenv("Q4_DF_PROF") != nullptr;
+        static int calls = 0;
+        const double elapsed = profile && ++calls == 5
+            ? impl_->encode_step<true>(anchor_token, start, count, offset, is_causal)
+            : impl_->encode_step<false>(anchor_token, start, count, offset, is_causal);
+        window.commit(start, count);
+        const int* output = static_cast<const int*>(impl_->out_draft.contents);
+        out_draft7.assign(output, output + Impl::proposals);
+        return elapsed;
     }
 }
 
-namespace {
-
-static void build_probs(const float* logits, int vocab, const SamplingParams& sp,
-                        std::vector<std::pair<int, float>>& out_probs) {
-    out_probs.clear();
-    float max_l = -std::numeric_limits<float>::infinity();
-    int first = 0;
-#if defined(__aarch64__)
-    // Ignore NaN and both infinities, exactly as in the scalar tail.
-    float32x4_t peak = vdupq_n_f32(max_l);
-    const auto finite_limit = vdupq_n_f32(std::numeric_limits<float>::max());
-    for (; first + 4 <= vocab; first += 4) {
-        auto v = vld1q_f32(logits + first);
-        auto valid = vcleq_f32(vabsq_f32(v), finite_limit);
-        peak = vmaxq_f32(peak, vbslq_f32(valid, v, peak));
+// At a frame boundary or after tool lookup, the draft may lag the target.
+// Append only the missing rows if the same branch still covers the window.
+void DFlash2Engine::prepare_draft(Qwen4Engine& target, const std::vector<int>& prompt,
+                                 bool reuse, DraftContext& draft) {
+    if (!draft.vocab_ready) {
+        impl_->init_rows(prompt);
+        draft.vocab_ready = true;
     }
-    max_l = vmaxvq_f32(peak);
-#endif
-    for (; first < vocab; ++first) {
-        if (std::isfinite(logits[first]) && logits[first] > max_l) max_l = logits[first];
-    }
-    if (!std::isfinite(max_l)) {
-        out_probs.assign(1, {0, 1.0f});
+    impl_->active_bank = reuse ? target.active_slot() : slot::vision;
+    auto& window = impl_->banks[impl_->active_bank].window;
+    if (!reuse) {
+        draft.rows = target.dflash_cap_len();
+        window.reset(0, std::max(0, int(prompt.size()) - draft.rows));
         return;
     }
-    float temp = std::max(sp.temperature, 1e-5f);
-    float inv_t = 1.0f / temp;
-    float cutoff = max_l - 14.0f * temp; // exp(-14) < 1e-6
-    auto include = [&](int i) {
-        if (std::isfinite(logits[i]) && logits[i] >= cutoff)
-            out_probs.emplace_back(i, logits[i]);
-    };
-    int i = 0;
-#if defined(__aarch64__)
-    // Keep candidate order stable for seeded sampling. Most groups are
-    // entirely below the cutoff and need no scalar comparisons.
-    for (; i + 16 <= vocab; i += 16) {
-        auto v = vld1q_f32_x4(logits + i);
-        auto a = vmaxnmq_f32(v.val[0], v.val[1]);
-        auto b = vmaxnmq_f32(v.val[2], v.val[3]);
-        if (vmaxnmvq_f32(vmaxnmq_f32(a, b)) < cutoff) continue;
-        for (int j = 0; j < 16; ++j) include(i + j);
-    }
-#endif
-    for (; i < vocab; ++i) include(i);
-    const bool need_top_k = (sp.top_k > 0 && (int)out_probs.size() > sp.top_k);
-    const bool need_top_p = (sp.top_p > 0.0f && sp.top_p < 1.0f && out_probs.size() > 1);
-    if (need_top_k || need_top_p) {
-        if (need_top_k && !need_top_p) {
-            std::nth_element(out_probs.begin(), out_probs.begin() + sp.top_k, out_probs.end(),
-                             [](const auto& a, const auto& b) { return a.second > b.second; });
-            out_probs.resize(sp.top_k);
-        } else {
-            std::sort(out_probs.begin(), out_probs.end(),
-                      [](const auto& a, const auto& b) { return a.second > b.second; });
-            if (need_top_k) out_probs.resize(sp.top_k);
-        }
-    }
-    double sum = 0.0;
-    for (auto& kv : out_probs) {
-        kv.second = std::exp((kv.second - max_l) * inv_t);
-        sum += kv.second;
-    }
-    if (sum <= 0.0 || !std::isfinite(sum)) {
-        out_probs.assign(1, {0, 1.0f});
+    const int pos = target.current_pos();
+    const int synced = window.resume_from(target.branch_uid(), target.dflash_valid_pos(), pos);
+    if (slot::is_text(impl_->active_bank) && synced >= 0 &&
+        target.load_dflash_tail(pos - synced, draft.offset) == pos - synced) {
+        draft.rows = pos - synced;
+        window.rewind(synced);
         return;
     }
-    float inv_sum = float(1.0 / sum);
-    for (auto& kv : out_probs) kv.second *= inv_sum;
-    if (need_top_p) {
-        float cum = 0.0f;
-        size_t keep = 0;
-        for (size_t i = 0; i < out_probs.size(); ++i) {
-            cum += out_probs[i].second;
-            keep = i + 1;
-            if (cum >= sp.top_p) break;
-        }
-        out_probs.resize(keep);
-        float renorm = 1.0f / cum;
-        for (auto& kv : out_probs) kv.second *= renorm;
-    }
+    draft.rows = target.load_dflash_tail(DraftWindow::history, draft.offset);
+    window.reset(target.branch_uid(), pos - draft.rows);
 }
 
-static int sample_from_probs(const std::vector<std::pair<int, float>>& probs,
-                             std::mt19937_64& rng, int exclude_tok = -1) {
-    float total = 0.0f;
-    for (const auto& kv : probs) {
-        if (kv.first != exclude_tok) total += kv.second;
-    }
-    if (total <= 0.0f) return probs[0].first;
-    std::uniform_real_distribution<float> dist(0.0f, total);
-    float r = dist(rng);
-    float cum = 0.0f;
-    int last = probs[0].first;
-    for (const auto& kv : probs) {
-        if (kv.first == exclude_tok) continue;
-        last = kv.first;
-        cum += kv.second;
-        if (r <= cum) return kv.first;
-    }
-    return last;
-}
-
-static float prob_of(const std::vector<std::pair<int, float>>& probs, int tok) {
-    for (const auto& kv : probs) {
-        if (kv.first == tok) return kv.second;
-    }
-    return 0.0f;
-}
-
-} // namespace
-
-SpeculativeStats DFlash2Engine::generate_greedy(Qwen4Engine& target,
-                                                const std::vector<int>& prompt_ids,
-                                                int max_new_tokens,
-                                                std::vector<int>& out_tokens,
-                                                bool stop_on_eos,
-                                                bool is_causal,
-                                                std::function<void(int)> on_token, bool reuse) {
-    return generate(target, prompt_ids, max_new_tokens, out_tokens, SamplingParams{},
-                    stop_on_eos, is_causal, std::move(on_token), reuse, nullptr);
-}
-
-SpeculativeStats DFlash2Engine::generate(Qwen4Engine& target,
-                                         const std::vector<int>& prompt_ids,
-                                         int max_new_tokens,
-                                         std::vector<int>& out_tokens,
-                                         const SamplingParams& sampling,
-                                         bool stop_on_eos,
-                                         bool is_causal,
-                                         std::function<void(int)> on_token,
-                                         bool reuse,
-                                         const std::atomic<bool>* cancel,
-                                         const CacheRequest& request) {
-    const int original_length = request.original_length;
-    if (original_length < 0 || original_length > int(prompt_ids.size()))
-        throw std::invalid_argument("Bad resume boundary");
-    if (max_new_tokens < 1 || max_new_tokens > target.config().max_seq_len ||
-        prompt_ids.empty() || prompt_ids.size() > size_t(target.config().max_seq_len - max_new_tokens))
-        throw std::invalid_argument("Check prompt length, --max-tokens and --max-seq");
-    auto start = std::chrono::steady_clock::now();
-    out_tokens.clear();
-    SpeculativeStats st{};
-    target.take_rollback_gpu_ms();
-    if (!reuse) target.reset_cache();
-    auto is_stop = [&](int tok) { return stop_on_eos && (tok == target.config().eos_token_id || tok == 248046); };
-
-    const bool do_sample = sampling.temperature > 0.0f;
-    std::mt19937_64 rng(sampling.has_seed ? sampling.seed
-        : (uint64_t)std::chrono::high_resolution_clock::now().time_since_epoch().count());
-    std::uniform_real_distribution<float> u01(0.0f, 1.0f);
-    std::vector<std::pair<int, float>> probs;
-    const int vocab_sz = target.config().vocab_size;
-
-    // 1. Prefill prompt with DFlash2 hidden capture enabled on last chunk!
-    auto pre = reuse ? target.prefill_cached(prompt_ids, st.cached_tokens, max_new_tokens, do_sample, cancel, request)
-                     : target.forward_greedy(prompt_ids, nullptr, true, do_sample);
-    st.prefill_tokens = std::max(0, target.current_pos() - st.cached_tokens);
-    st.prefill_wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-    st.prefill_gpu_ms = pre.gpu_ms;
-    st.ssd_restore_ms = pre.ssd_restore_ms;
-    if (cancel && cancel->load(std::memory_order_relaxed)) return st;
-    int bonus = pre.next_token;
-    if (do_sample) {
-        build_probs(target.logits_ptr(), vocab_sz, sampling, probs);
-        bonus = sample_from_probs(probs, rng);
-    }
-    out_tokens.push_back(bonus);
-    if (on_token) on_token(bonus);
-    if ((int)out_tokens.size() >= max_new_tokens || is_stop(bonus)) {
-        st.total_generated = 0;
-        return st;
-    }
-
-    auto wall0 = std::chrono::steady_clock::now();
-    int ctx_len = 0;
-    int cap_row_offset = 0;
-    bool rows_ready = false;
-    auto prepare_draft = [&]() {
-        if (!rows_ready) {
-            impl_->init_rows(prompt_ids);
-            rows_ready = true;
-        }
-        if (!reuse) {
-            impl_->active_bank = slot::vision;
-            reset_cache();
-            ctx_len = target.dflash_cap_len();
-            impl_->kv_offset = std::max(0, int(prompt_ids.size()) - ctx_len);
-            return;
-        }
-
-        const int index = target.active_slot();
-        impl_->active_bank = index;
-        auto& bank = impl_->banks[index];
-        const int pos = target.current_pos();
-        const int start = std::max(0, pos - 2047);
-        const int synced = std::min(int(bank.valid_hi), target.dflash_valid_pos());
-        const int delta = pos - synced;
-
-        // The same slot can hold a different conversation after promotion or reset.
-        const bool can_append = slot::is_text(index) && bank.branch_uid == target.branch_uid() &&
-                                int(bank.valid_lo) <= start && synced >= start && synced > 0 && delta >= 0;
-        if (can_append && target.load_dflash_tail(delta, cap_row_offset) == delta) {
-            ctx_len = delta;
-            bank.valid_hi = synced;
-            impl_->kv_offset = synced;
-            return;
-        }
-        reset_cache();
-        bank.branch_uid = target.branch_uid();
-        ctx_len = target.load_dflash_tail(2047, cap_row_offset);
-        impl_->kv_offset = pos - ctx_len;
-    };
-
-    // Reuse recent tool-call templates even after </think> or across multiple
-    // tool calls. When lookup yields back to DFlash2, prepare_draft() resyncs
-    // per-branch draft KV incrementally from the committed hidden-state tail.
-    ToolDraft tool_draft(prompt_ids, original_length);
-    const bool allow_lookup = reuse && !do_sample && stop_on_eos;
-    bool prepared = false;
-    std::vector<int> draft7(7), cand8(8), pred8;
-
-    const char* budget = std::getenv("Q4_BUDGET");
-    float limit = budget ? std::atof(budget) : 1.4f;
-    // Track recent useful work. Avoid scoring long proposals on difficult
-    // passages and expand quickly on predictable code or structured output.
-    const bool adaptive = !budget && std::getenv("Q4_ADAPTIVE") && std::atoi(std::getenv("Q4_ADAPTIVE"));
-    float hit_rate=0.66f;
-    while ((int)out_tokens.size() < max_new_tokens) {
-        if (cancel && cancel->load(std::memory_order_relaxed)) break;
-        int rem = max_new_tokens - (int)out_tokens.size();
-        if (rem <= 1) {
-            auto r = target.forward_greedy({bonus}, nullptr, reuse, do_sample);
-            int tok = r.next_token;
-            if (do_sample && target.logits_ptr()) {
-                build_probs(target.logits_ptr(), vocab_sz, sampling, probs);
-                tok = sample_from_probs(probs, rng);
-            }
-            if (reuse) target.record_commit({bonus}, 1, r.next_token);
-            out_tokens.push_back(tok);
-            if (on_token) on_token(tok);
-            st.total_verify_gpu_ms += r.gpu_ms;
-            st.total_steps++;
-            st.total_verified++;
-            break;
-        }
-
-        auto t0 = std::chrono::steady_clock::now();
-        const int cap = std::min({8, rem, target.config().max_seq_len - target.current_pos()});
-        const int proposed = allow_lookup ? tool_draft.propose(out_tokens, draft7, cap) : 0;
-        float costs[7] = {};
-        int block = 1;
-        if (proposed) {
-            // The target verifies every position, including arguments and EOS.
-            // Mark draft KV stale so the next neural step resyncs incrementally.
-            block += proposed;
-            prepared = false;
-        } else {
-            if (!prepared) {
-                prepare_draft();
-                prepared = true;
-            }
-            impl_->observe_bonus(bonus);
-            st.total_draft_gpu_ms += draft_step(bonus, ctx_len, draft7, is_causal, cap_row_offset);
-            cap_row_offset = 0;
-            if (reuse) target.set_dflash_valid_pos((int)impl_->banks[impl_->active_bank].valid_hi);
-
-            std::memcpy(costs, (const int*)impl_->out_draft.contents + 8, sizeof(costs));
-            float cost = 0;
-            while (block < cap) {
-                cost += costs[block - 1];
-                if (limit > 0 && cost > limit && block >= 2) break;
-                ++block;
-            }
-        }
-        auto t1 = std::chrono::steady_clock::now();
-        cand8.resize(block);
-        cand8[0] = bonus;
-        std::copy_n(draft7.begin(), block - 1, cand8.begin() + 1);
-        st.total_verify_gpu_ms += target.forward_batch_greedy(cand8, pred8, true, true, do_sample);
-        auto t2 = std::chrono::steady_clock::now();
-        int matched = 0;
-        int next_bonus = 0;
-        if (!do_sample) {
-            while (matched + 1 < block && !is_stop(pred8[matched]) && pred8[matched] == cand8[matched + 1]) ++matched;
-            next_bonus = pred8[matched];
-        } else {
-            const float* all_logits = target.logits_ptr();
-            while (matched + 1 < block) {
-                build_probs(all_logits + size_t(matched) * vocab_sz, vocab_sz, sampling, probs);
-                int draft_tok = cand8[matched + 1];
-                float p_acc = prob_of(probs, draft_tok);
-                if (u01(rng) < p_acc) {
-                    if (is_stop(draft_tok)) { next_bonus = draft_tok; break; }
-                    ++matched;
-                } else {
-                    next_bonus = sample_from_probs(probs, rng, draft_tok);
-                    break;
-                }
-            }
-            if (matched + 1 == block) {
-                build_probs(all_logits + size_t(matched) * vocab_sz, vocab_sz, sampling, probs);
-                next_bonus = sample_from_probs(probs, rng);
-            }
-        }
-        // Exclude the target bonus and keep prompt lookup separate from DFlash.
-        if (proposed) {
-            st.lookup_proposed += block - 1;
-            st.lookup_accepted += matched;
-        } else {
-            st.draft_proposed += block - 1;
-            st.draft_accepted += matched;
-        }
-        int accepted = matched + 1;
-        if (adaptive && block>1) {
-            hit_rate += 0.12f*(float(matched)/float(block-1)-hit_rate);
-            limit=std::clamp(0.9f+2.4f*(hit_rate-0.52f),0.65f,1.9f);
-        }
-        st.total_rollback_gpu_ms += target.commit_verify(accepted, cand8);
-        if (reuse) target.record_commit(cand8, accepted, pred8[matched]);
-        st.total_steps++;
-        st.total_verified += block;
-        if (std::getenv("Q4_DF_DEBUG")) {
-            auto t3 = std::chrono::steady_clock::now();
-            auto ms = [](auto t){ return std::chrono::duration<double,std::milli>(t).count(); };
-            printf("times %.3f %.3f %.3f ",ms(t1-t0),ms(t2-t1),ms(t3-t2));
-            printf("step %d ctx=%d block=%d accepted=%d costs", st.total_steps, ctx_len, block, accepted);
-            for (float c : costs) printf(" %.3f", c);
-            printf("\n");
-        }
-
-        // Emit matched draft tokens + new bonus token!
-        bool hit_eos = false;
-        for (int j = 0; j < matched && (int)out_tokens.size() < max_new_tokens; ++j) {
-            int tok = cand8[j + 1];
-            out_tokens.push_back(tok);
-            if (on_token) on_token(tok);
-            if (is_stop(tok)) { hit_eos = true; break; }
-        }
-        if (!hit_eos && (int)out_tokens.size() < max_new_tokens) {
-            out_tokens.push_back(next_bonus);
-            if (on_token) on_token(next_bonus);
-            if (is_stop(next_bonus)) hit_eos = true;
-        }
-        if (hit_eos) break;
-
-        bonus = next_bonus;
-        ctx_len = accepted; // Next draft step consumes target.dflash_cap_buf()[0 .. accepted-1]!
-    }
-
-    if (reuse) target.checkpoint();
-    else target.wait_pending_rollback();
-    st.total_rollback_gpu_ms += target.take_rollback_gpu_ms();
-    st.total_wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wall0).count();
-    st.total_generated = (int)out_tokens.size() - 1; // decode tokens (excluding prefill bonus)
-    st.avg_accept_len = (st.total_steps > 0) ? (double(st.total_generated) / double(st.total_steps)) : 0.0;
-    st.tok_per_sec = (st.total_wall_ms > 0.0) ? (st.total_generated * 1000.0 / st.total_wall_ms) : 0.0;
-    return st;
+double DFlash2Engine::propose(Qwen4Engine& target, DraftContext& draft, int bonus,
+                             bool reuse, bool causal) {
+    impl_->observe_bonus(bonus);
+    const double ms = draft_step(bonus, draft.rows, draft.tokens, causal, draft.offset);
+    draft.offset = 0;
+    if (reuse) target.set_dflash_valid_pos(impl_->banks[impl_->active_bank].window.position());
+    const auto* output = static_cast<const int*>(impl_->out_draft.contents);
+    std::memcpy(draft.costs.data(), output + block_size, draft.costs.size() * sizeof(float));
+    return ms;
 }
 
 } // namespace q4t
