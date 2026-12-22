@@ -1,5 +1,6 @@
 #pragma once
 #include "vision.hpp"
+#include "slot_policy.hpp"
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -93,15 +94,15 @@ public:
     void reset_cache();
     void set_images(const std::vector<int>& tokens, const std::vector<VisionImageInput>& images,
                     const std::string& model_dir, const std::string& shader_path);
-    StepResult prefill_cached(const std::vector<int>& tokens, int& reused, int budget, bool want_logits = false, const std::atomic<bool>* cancel = nullptr);
+    StepResult prefill_cached(const std::vector<int>& tokens, int& reused, int budget,
+                              bool want_logits = false, const std::atomic<bool>* cancel = nullptr,
+                              const CacheRequest& request = {});
     void persist_cache();
     void discard_staging();
-    void set_prompt_boundary(int position, bool transient=false, int original=0);
     bool maintenance(bool trim, int spacing);
     void pack_idle();
     void report_store();
     bool reclaim_slot(int slot);
-    void reserve_slot(int slot);
     void record_commit(const std::vector<int>& tokens, int count, int next_token);
     void checkpoint();
 

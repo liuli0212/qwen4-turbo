@@ -253,6 +253,7 @@ See [HERMES.md](HERMES.md) and [OPTIMIZATION.md](OPTIMIZATION.md) for additional
 Unit tests without loading model weights:
 
 ```bash
+clang++ -std=c++20 tests/slot_policy.cpp -o /tmp/q4-slot-policy && /tmp/q4-slot-policy
 clang++ -std=c++20 tests/tool_draft.cpp -o /tmp/q4-tool-draft && /tmp/q4-tool-draft
 clang++ -std=c++20 tests/page_store_lru.cpp -o /tmp/q4-page-store-lru && /tmp/q4-page-store-lru
 clang++ -std=c++20 tests/stage_lease.cpp -o /tmp/q4-stage-lease && /tmp/q4-stage-lease

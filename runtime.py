@@ -30,17 +30,19 @@ def secondary_limit():
 
 
 CAPACITY = (LIMIT, secondary_limit(), 16384)
+PREFIX_TOKENS = 1024
 CLOCK = time.monotonic
 
 
 def prefix_blocks(ids):
     # Scheduling hints only. Reuse is always decided by full native comparison.
     # Keep no conversation content after the job and no hashes in logs.
-    if len(ids) < 1024:
+    if len(ids) < PREFIX_TOKENS:
         return ()
-    data = memoryview(array("i", ids)).cast("B")
-    return tuple(hashlib.blake2s(data[i:i+4096], digest_size=12).digest()
-                 for i in range(0, len(data)-4095, 4096))
+    data = memoryview(array("i", ids))
+    size = PREFIX_TOKENS
+    return tuple(hashlib.blake2s(data[i:i + size], digest_size=12).digest()
+                 for i in range(0, len(data) - size + 1, size))
 
 
 class Job:
@@ -66,6 +68,55 @@ class Job:
         self.generated = 0
         self.wait = 0
 
+    def available_slot(self, held):
+        # When another job is suspended, try a matching prefix first, then
+        # reserve the smallest free slot that fits the prompt and output.
+        if self.visual:
+            return None
+        for slot in (self.preferred, 2, 1, 0):
+            if slot is not None and slot not in held and self.need <= CAPACITY[slot]:
+                return slot
+        return None
+
+    def write_frame(self, pipe, prompt, output, remaining, sampling, images):
+        # Mirror the native header order. BASE excludes replayed output,
+        # while ANCHOR identifies a checkpoint shared across tool repairs.
+        fields = []
+        if self.transient:
+            fields.append("TRANSIENT")
+        if output:
+            fields.append(f"BASE {self.length}")
+        if self.anchor:
+            fields.append(f"ANCHOR {self.anchor}")
+        if self.slot is not None:
+            fields.append(f"R {self.slot}")
+        count = len(prompt) + len(output)
+        fields.append(f"S {remaining} 1 {sampling} @{count}\n")
+        pipe.write(" ".join(fields).encode())
+        pipe.write(prompt)
+        if output:
+            pipe.write(output)
+        pipe.write(struct.pack("<II", 0x56345131, len(images)))
+        for key, gh, gw, patches in images:
+            pipe.write(struct.pack("<QIII", key, 1, gh, gw))
+            pipe.write(memoryview(patches).cast("B"))
+        pipe.flush()
+        return count
+
+    def cache_result(self, restored, errors):
+        if self.visual:
+            return "vision"
+        if self.cached:
+            return "ssd" if restored else "ram"
+        if self.transient:
+            return "transient"
+        if errors:
+            return "store_error"
+        candidates = self.trace.row.get("ssd_candidates")
+        if candidates is None:
+            return "ram_miss"
+        return "prefix_mismatch" if candidates else "no_candidate"
+
 
 class Queue:
     """A suspended continuation reserves its slot. Never interleave vision state."""
@@ -88,7 +139,7 @@ class Queue:
             for a, b in zip(blocks, job.blocks):
                 if a != b:
                     break
-                match += 1024
+                match += PREFIX_TOKENS
             if match > best:
                 best = match
                 job.preferred = slot
@@ -102,13 +153,7 @@ class Queue:
                 self.prefixes[job.slot] = () if job.cancelled else job.blocks
 
     def eligible(self, candidate, held):
-        if candidate.slot is not None:
-            return True
-        if not held:
-            return True
-        return not candidate.visual and any(
-            i not in held and candidate.need <= c for i, c in enumerate(CAPACITY)
-        )
+        return candidate.slot is not None or not held or candidate.available_slot(held) is not None
 
     def choose(self, extra=None):
         held = {j.slot for j in self.waiting if j.slot is not None}
@@ -151,11 +196,8 @@ class Queue:
                 self.waiting.remove(job)
                 held = {j.slot for j in self.waiting if j.slot is not None}
                 if held and job.slot is None:
-                    job.slot = next(
-                        i
-                        for i in (job.preferred, 2, 1, 0)
-                        if i is not None and i not in held and job.need <= CAPACITY[i]
-                    )
+                    job.slot = job.available_slot(held)
+                    assert job.slot is not None
                 self.active = job
                 job.wait += CLOCK() - job.queued
                 job.slices += 1
@@ -244,10 +286,10 @@ class SlotMemory:
 
     def candidate(self, now):
         selected = self.report.get("active_slot")
-        if not self.timeout or selected not in range(3):
+        if not self.timeout or selected not in range(len(CAPACITY)):
             return None
         eligible = (i for i, last in self.used.items()
-                    if i < 3 and i != selected and now - last >= self.timeout
+                    if i < len(CAPACITY) and i != selected and now - last >= self.timeout
                     and now >= self.retry.get(i, 0))
         return min(eligible, key=self.used.get, default=None)
 
@@ -292,7 +334,7 @@ class Worker:
                  Path.home() / ".local/state/qwen4-turbo")
         self.monitor = WriteMonitor(state)
         self.enabled = os.getenv("Q4_PERSIST","1") != "0"
-        self.minimum = min(524288, max(256, int(os.getenv("Q4_CACHE_MIN","16384"))))
+        self.minimum = min(LIMIT, max(256, int(os.getenv("Q4_CACHE_MIN","16384"))))
         self.stride = min(65536, max(1, int(os.getenv("Q4_CACHE_STRIDE","16384"))))
         self.idle_stride = min(65536, max(1, int(os.getenv("Q4_IDLE_STRIDE","4096"))))
         self.last_save = self.retry_save = 0
@@ -450,6 +492,7 @@ class Worker:
             # Pack a long prompt once. On resume the native reader still sees
             # one contiguous token stream, with the emitted suffix after it.
             prompt = array("i", ids)
+            sampling = f"{temp:.6g} {top_p:.6g} {top_k} {-1 if seed is None else seed}"
             while True:
                 cold = bool(job.trace) and (not self.proc or self.proc.poll() is not None)
                 started_load = CLOCK() if cold else 0.0
@@ -457,34 +500,12 @@ class Worker:
                 if cold:
                     job.trace.add_load_ms((CLOCK() - started_load) * 1000.0)
                 perf = None
-                prev_store = getattr(self, "store", None) or {}
-                prev_written = prev_store.get("written_bytes", 0)
-                prev_restored = prev_store.get("restored_tokens", 0)
-                prev_store_errors = prev_store.get("errors", 0)
+                prev_store = self.store if job.trace else None
                 is_resume = bool(output)
-                input_count = len(prompt) + len(output)
                 slice_tokens = 0
-                reserve = "" if job.slot is None else f"R {job.slot} "
-                if job.anchor:
-                    reserve = f"ANCHOR {job.anchor} " + reserve
-                # BASE separates the original template from replayed output.
-                # ANCHOR is a different boundary used only for checkpoints.
-                if output:
-                    reserve = f"BASE {job.length} " + reserve
-                if job.transient:
-                    reserve = "TRANSIENT " + reserve
-                seed_arg = -1 if seed is None else seed
-                hdr = f"{reserve}S {n - len(output)} 1 {temp:.6g} {top_p:.6g} {top_k} {seed_arg} @{input_count}\n"
-                pipe = self.proc.stdin
-                pipe.write(hdr.encode())
-                pipe.write(prompt)
-                if output:
-                    pipe.write(output)
-                pipe.write(struct.pack("<II", 0x56345131, len(images)))
-                for key, gh, gw, patches in images:
-                    pipe.write(struct.pack("<QIII", key, 1, gh, gw))
-                    pipe.write(memoryview(patches).cast("B"))
-                pipe.flush()
+                input_count = job.write_frame(
+                    self.proc.stdin, prompt, output, n - len(output), sampling, images
+                )
                 paused = False
                 started = CLOCK()
 
@@ -512,13 +533,13 @@ class Worker:
                 for line in self.lines(heartbeat, check):
                     if line.startswith("ERR "):
                         raise AgentRequestError(line[4:])
-                    if line.startswith("SLOT "):
+                    elif line.startswith("SLOT "):
                         job.slot = int(line.split()[1])
-                    if line.startswith("CANDIDATES ") and job.trace and job.slices == 1:
+                    elif line.startswith("CANDIDATES ") and job.trace and job.slices == 1:
                         job.trace.row.setdefault("ssd_candidates", int(line.split()[1]))
-                    if line.startswith("PERF1 "):
+                    elif line.startswith("PERF1 "):
                         perf = line.split()[1:]
-                    if line.startswith("TOK "):
+                    elif line.startswith("TOK "):
                         slice_tokens += 1
                         if job.first is None:
                             job.first = CLOCK()
@@ -529,46 +550,30 @@ class Worker:
                         output.append(int(line[4:]))
                         job.generated += 1
                         yield output[-1]
-                    if line.startswith("DONE "):
+                    elif line.startswith("DONE "):
                         _, cached, ttft, decode, al, mem = line.split()
                         # Each slice emits one prefill token before starting
                         # its decode timer. Sum decode times across slices.
                         if slice_tokens > 1:
                             decode_tokens += slice_tokens - 1
                             decode_ms += float(decode)
-                        if job.trace:
-                            cur_store = getattr(self, "store", None) or {}
-                            job.trace.segment(
-                                perf,
-                                ttft,
-                                decode,
-                                slice_tokens,
-                                mem,
-                                is_resume=is_resume,
-                                ssd_written=max(0, cur_store.get("written_bytes", 0) - prev_written),
-                                ssd_restored=max(0, cur_store.get("restored_tokens", 0) - prev_restored),
-                                ssd_errors=max(0, cur_store.get("errors", 0) - prev_store_errors),
-                            )
-                        if job.cached is None:
+                        first_slice = job.cached is None
+                        if first_slice:
                             job.cached = int(cached)
-                            if job.trace and job.trace.jobs[0] is job:
-                                row = job.trace.row
-                                if job.visual:
-                                    reason = "vision"
-                                elif job.cached:
-                                    restored = cur_store.get("restored_tokens", 0) > prev_restored
-                                    reason = "ssd" if restored else "ram"
-                                elif job.transient:
-                                    reason = "transient"
-                                elif cur_store.get("errors", 0) > prev_store_errors:
-                                    reason = "store_error"
-                                elif row.get("ssd_candidates"):
-                                    reason = "prefix_mismatch"
-                                elif "ssd_candidates" in row:
-                                    reason = "no_candidate"
-                                else:
-                                    reason = "ram_miss"
-                                row["cache_result"] = reason
+                        if job.trace:
+                            # STORE replaces the counters together at each DONE.
+                            def delta(key):
+                                return max(0, self.store.get(key, 0) - prev_store.get(key, 0))
+
+                            restored = delta("restored_tokens")
+                            errors = delta("errors")
+                            job.trace.segment(
+                                perf, ttft, decode, slice_tokens, mem, is_resume=is_resume,
+                                ssd_written=delta("written_bytes"), ssd_restored=restored,
+                                ssd_errors=errors,
+                            )
+                            if first_slice and job.trace.jobs[0] is job:
+                                job.trace.row["cache_result"] = job.cache_result(restored, errors)
                         self.mem = float(mem)
                         print(
                             f"prompt={input_count} cached={cached} ttft_ms={ttft} decode_ms={decode} accepted={al} GB={mem} slot={job.slot}",

@@ -52,6 +52,11 @@ with patch("runtime.CAPACITY", (524288, 262144, 16384)):
     assert q.eligible(secondary, {0})
     assert not q.eligible(secondary, {0, 1})
     assert q.eligible(short, {0, 1})
+    assert short.available_slot({0}) == 2
+    short.preferred = 1
+    assert short.available_slot({0}) == 1
+    assert short.available_slot({0, 1}) == 2
+    assert short.available_slot({0, 1, 2}) is None
     assert not q.eligible(job(262144), {0})  # output budget also counts
     secondary.visual = True
     assert not q.eligible(secondary, {0})

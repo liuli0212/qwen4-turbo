@@ -1,6 +1,6 @@
 """Loopback-only Qwen4 chat completions for Hermes. All inference is local."""
 
-from runtime import Worker, Job
+from runtime import LIMIT, Worker, Job
 from request_policy import policy_for
 from inference_log import Trace
 from jsonschema import Draft202012Validator
@@ -32,7 +32,6 @@ from tokenizers.decoders import DecodeStream
 ROOT = Path(__file__).resolve().parent
 MODEL = "Qwen4-35B-A3B-oQ6e-mtp"
 DIR = Path(os.getenv("Q4_MODEL_DIR") or (Path.home() / ".omlx/models/mlx-community" / MODEL)).expanduser()
-LIMIT = 524288
 TITLE_MAX_TOKENS = 256
 DEFAULT_MAX_TOKENS = max(1, int(os.getenv("Q4_DEFAULT_MAX_TOKENS", "32768")))
 END = (248044, 248046)
@@ -455,6 +454,68 @@ class Decoder:
         return self._emit_text(text)
 
 
+class RequestError(ValueError):
+    """Validation failure with a message safe to return to the client."""
+
+
+def request_tools(req):
+    choice = req.get("tool_choice") or "auto"
+    tools = req.get("tools") or []
+    if choice == "none":
+        tools = []
+    elif isinstance(choice, dict) and choice.get("type") == "function":
+        name = (choice.get("function") or {}).get("name")
+        tools = [t for t in tools if (t.get("function") or {}).get("name") == name]
+        if not tools:
+            raise RequestError(f"Unknown tool_choice function: {name}")
+    elif choice not in ("auto", "required"):
+        raise RequestError("Unsupported tool_choice")
+
+    required = choice == "required" or isinstance(choice, dict)
+    if required and not tools:
+        raise RequestError("A tool is required but none were supplied")
+    schemas = {t["function"]["name"]: t["function"] for t in tools}
+    if len(schemas) != len(tools) or any(not isinstance(k, str) or not k for k in schemas):
+        raise RequestError("Supply unique named functions")
+    for spec in schemas.values():
+        params = spec.get("parameters")
+        if params is None:
+            continue
+        if not isinstance(params, dict):
+            raise RequestError("Invalid tool parameter schema")
+        try:
+            check_tool_schema(params)
+        except SchemaError as exc:
+            raise RequestError("Invalid tool parameter JSON Schema") from exc
+    return tools, schemas, required
+
+
+def sampling_options(req):
+    stops = req.get("stop")
+    if isinstance(stops, str):
+        stops = [stops]
+    elif stops is not None and not isinstance(stops, list):
+        raise RequestError("Invalid stop parameter")
+
+    invalid = "Invalid sampling or stop options"
+    if stops and (len(stops) > 16 or any(
+        not isinstance(v, str) or not 0 < len(v) <= 1024 for v in stops
+    )):
+        raise RequestError(invalid)
+
+    temp, top_p, top_k, seed = (req.get(k) for k in ("temperature", "top_p", "top_k", "seed"))
+    if any(isinstance(v, bool) for v in (temp, top_p, top_k, seed)):
+        raise RequestError(invalid)
+    temp = 0.0 if temp is None else float(temp)
+    top_p = 1.0 if top_p is None else float(top_p)
+    top_k = 0 if top_k is None else int(top_k)
+    if not (0 <= temp <= 2 and 0 < top_p <= 1 and 0 <= top_k <= 248320):
+        raise RequestError(invalid)
+    if seed is not None and (not isinstance(seed, int) or not 0 <= seed < 2**64):
+        raise RequestError(invalid)
+    return temp, top_p, top_k, seed, stops
+
+
 class Handler(BaseHTTPRequestHandler):
     def setup(self):
         super().setup()
@@ -593,6 +654,8 @@ class Handler(BaseHTTPRequestHandler):
             finally:
                 if background:
                     worker.background.release()
+        except RequestError as exc:
+            self.error(400, str(exc))
         except ContextOverflow:
             self.error(400, f"Maximum context length is {LIMIT} tokens including output.",
                        "context_length_exceeded")
@@ -635,87 +698,18 @@ class Handler(BaseHTTPRequestHandler):
             return self.error(
                 400, "Use inline base64 PNG, JPEG or WebP within the image limits"
             )
-        choice = req.get("tool_choice") or "auto"
-        raw_tools = req.get("tools") or []
-        if choice == "none":
-            tools = []
-        elif choice in ("auto", "required"):
-            tools = raw_tools
-        elif isinstance(choice, dict) and choice.get("type") == "function":
-            fname = (choice.get("function") or {}).get("name")
-            tools = [
-                t for t in raw_tools if (t.get("function") or {}).get("name") == fname
-            ]
-            if not tools:
-                return self.error(400, f"Unknown tool_choice function: {fname}")
-        else:
-            return self.error(400, "Unsupported tool_choice")
-        effort = policy.effort
-        schemas = {t["function"]["name"]: t["function"] for t in tools}
-        if len(schemas) != len(tools) or any(
-            not isinstance(k, str) or not k for k in schemas
-        ):
-            return self.error(400, "Supply unique named functions")
-        for spec in schemas.values():
-            params = spec.get("parameters")
-            if params is not None:
-                if not isinstance(params, dict):
-                    return self.error(400, "Invalid tool parameter schema")
-                try:
-                    check_tool_schema(params)
-                except SchemaError:
-                    return self.error(400, "Invalid tool parameter JSON Schema")
-        stops = req.get("stop")
-        if isinstance(stops, str):
-            stops = [stops]
-        elif stops is not None and not isinstance(stops, list):
-            return self.error(400, "Invalid stop parameter")
-        raw_temp = req.get("temperature")
-        raw_top_p = req.get("top_p")
-        raw_top_k = req.get("top_k")
-        raw_seed = req.get("seed")
-        if any(isinstance(v, bool) for v in (raw_temp, raw_top_p, raw_top_k, raw_seed)):
-            return self.error(400, "Invalid sampling or stop options")
-        temp = 0.0 if raw_temp is None else float(raw_temp)
-        top_p = 1.0 if raw_top_p is None else float(raw_top_p)
-        top_k = 0 if raw_top_k is None else int(raw_top_k)
-        if raw_seed is None:
-            seed = None
-        elif isinstance(raw_seed, int):
-            seed = raw_seed
-        else:
-            return self.error(400, "Invalid sampling or stop options")
-        if (
-            not math.isfinite(temp)
-            or not math.isfinite(top_p)
-            or not 0 <= temp <= 2
-            or not 0 < top_p <= 1
-            or not 0 <= top_k <= 248320
-            or (seed is not None and not 0 <= seed < 2**64)
-            or (
-                stops
-                and (
-                    len(stops) > 16
-                    or any(
-                        not isinstance(v, str) or not 0 < len(v) <= 1024 for v in stops
-                    )
-                )
-            )
-        ):
-            return self.error(400, "Invalid sampling or stop options")
+        tools, schemas, required = request_tools(req)
+        temp, top_p, top_k, seed, stops = sampling_options(req)
         messages = req["messages"]
-        if choice == "required" or isinstance(choice, dict):
-            if not tools:
-                return self.error(400, "A tool is required but none were supplied")
-            messages = [
-                *messages,
-                dict(
-                    role="system",
-                    content="Call a listed function for this request. Use the native XML tool format.",
-                ),
-            ]
-        if len(tools) > 512 or not isinstance(messages, list):
+        if required:
+            messages = [*messages, dict(
+                role="system",
+                content="Call a listed function for this request. Use the native XML tool format.",
+            )]
+        if len(tools) > 512:
             return self.error(400, "Invalid tool count or message list")
+
+        effort = policy.effort
         with worker.encoding:
             ids = worker.encoder.encode(messages, tools, effort)
             # The model places the effort instruction BEFORE the tools. For
@@ -786,7 +780,6 @@ class Handler(BaseHTTPRequestHandler):
                 dict(**meta, choices=[dict(index=0, delta=delta, finish_reason=finish)])
             )
 
-        required = choice == "required" or isinstance(choice, dict)
         if streaming:
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")

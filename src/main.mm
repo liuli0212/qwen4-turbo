@@ -476,7 +476,7 @@ int main(int argc, char** argv) try {
         DFlash2Engine df;
         if (use_dflash) df.load(draft_dir, df_shader_path, eng);
         SamplingParams sp{};
-        auto generate = [&](const std::vector<int>& pids, double vision_ms = 0.0, int original = 0) {
+        auto generate = [&](const std::vector<int>& pids, double vision_ms = 0.0, const CacheRequest& request = {}) {
             if (max_tokens > max_seq || pids.empty() || pids.size() > size_t(max_seq - max_tokens))
                 throw std::invalid_argument("Empty prompt or generation exceeds --max-seq");
             if (use_dflash) {
@@ -484,7 +484,7 @@ int main(int argc, char** argv) try {
                 auto st = df.generate(eng, pids, max_tokens, out, sp, stop_on_eos, false, [](int tok) {
                     printf("TOK %d\n", tok);
                     fflush(stdout);
-                }, mode == "agent", &g_cancel, original);
+                }, mode == "agent", &g_cancel, request);
                 if (mode == "agent") {
                     if (!g_cancel.load() || g_reason.load()==SIGURG) eng.persist_cache();
                     else if (g_reason.load()!=SIGUSR2) eng.discard_staging();
@@ -548,14 +548,14 @@ int main(int argc, char** argv) try {
                     fflush(stdout);
                 };
                 try {
-                    int original=0;
+                    CacheRequest request;
                     std::istringstream input(line);
                     if (mode == "agent") {
                         std::string first;
                         if (!(input >> first)) continue;
                         if (first=="RECLAIM") {
                             int slot;
-                            if (!(input >> slot) || !(input >> std::ws).eof() || slot < 0 || slot >= 3)
+                            if (!(input >> slot) || !(input >> std::ws).eof() || !slot::is_text(slot))
                                 throw std::invalid_argument("Invalid reclaim slot");
                             const bool ok = eng.reclaim_slot(slot);
                             eng.report_store();
@@ -573,19 +573,19 @@ int main(int argc, char** argv) try {
                             fflush(stdout);
                             continue;
                         }
-                        const bool transient=first=="TRANSIENT";
-                        if (transient && !(input>>first)) throw std::invalid_argument("Missing transient request");
-                        if (first=="BASE" && (!(input>>original>>first) || original<=0 || original>=max_seq))
+                        request.transient = first == "TRANSIENT";
+                        if (request.transient && !(input >> first))
+                            throw std::invalid_argument("Missing transient request");
+                        auto& original = request.original_length;
+                        if (first == "BASE" && (!(input >> original >> first) || original <= 0 || original >= max_seq))
                             throw std::invalid_argument("Invalid original prompt length");
-                        int boundary=0;
-                        if (first=="ANCHOR" && (!(input>>boundary>>first) || boundary<=0 || boundary>=max_seq))
+                        auto& boundary = request.boundary;
+                        if (first == "ANCHOR" && (!(input >> boundary >> first) || boundary <= 0 || boundary >= max_seq))
                             throw std::invalid_argument("Invalid prompt boundary");
-                        eng.set_prompt_boundary(boundary,transient,original);
-                        if (first=="R") {
-                            int slot;
-                            if (!(input>>slot>>first) || first!="S" || slot<0 || slot>2)
+                        if (first == "R") {
+                            if (!(input >> request.reserved_slot >> first) || first != "S" ||
+                                !slot::is_text(request.reserved_slot))
                                 throw std::invalid_argument("Invalid slot request");
-                            eng.reserve_slot(slot);
                         }
                         if (first == "S") {
                             std::string seed_tok;
@@ -650,7 +650,7 @@ int main(int argc, char** argv) try {
                                     std::chrono::steady_clock::now() - vt0).count();
                             }
                         }
-                        generate(ids, vision_ms, original);
+                        generate(ids, vision_ms, request);
                     } catch (...) {
                         [[NSProcessInfo processInfo] endActivity:busy];
                         throw;

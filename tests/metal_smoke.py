@@ -34,8 +34,11 @@ def main():
     assert "Token outside vocabulary" in invalid.stderr
     assert "TOK " not in invalid.stdout
     # A complete request with an invalid id must not kill the agent stream.
-    resumed = run(BIN, "--agent", "--max-seq", "4096", stdin="1 0 248320\n1 0 1 2 3\n")
+    resumed = run(BIN, "--agent", "--max-seq", "4096", stdin="1 0 248320\nR 0 S invalid\n1 0 1 2 3\n")
     assert "ERR Token outside vocabulary" in resumed.stdout
+    assert "ERR Expected sampling params" in resumed.stdout
+    # A malformed R frame cannot reserve slot 0 for the next short request.
+    assert "SLOT 2" in resumed.stdout.split("ERR Expected sampling params")[-1]
     assert resumed.stdout.count("TOK ") == 1 and resumed.stdout.count("DONE ") == 1
     print("Invalid IDs rejected, agent recovered")
     cli = run(sys.executable, str(ROOT / "qwen4_cli.py"), "-i", "--max-tokens", "32",

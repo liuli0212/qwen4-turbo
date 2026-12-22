@@ -204,6 +204,12 @@ def interfaces():
         patch.object(api, "worker", worker, create=True),
     ):
         assert not classify_api_error(error(reasoning_effort="bad")).should_compress
+        for invalid in (
+            dict(seed=True), dict(seed=2**64), dict(top_p=0), dict(temperature=float("nan")),
+            dict(stop=[""]), dict(tool_choice="required"), dict(tool_choice="invalid"),
+        ):
+            error(**invalid)  # Reject before opening an SSE stream.
+
         assert api.default_max_tokens(76991, [{}], "chat") == api.DEFAULT_MAX_TOKENS
         assert api.default_max_tokens(68847, [], "compression") == api.DEFAULT_MAX_TOKENS
         with patch.object(api, "DEFAULT_MAX_TOKENS", 32768):

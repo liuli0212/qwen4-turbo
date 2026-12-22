@@ -87,8 +87,8 @@ struct DFlash2Engine::Impl {
         uint32_t max_written = 0;
     };
     DFLayerWeights layers[5];
-    CacheBank banks[4]; // 0..2 mirror Qwen4Engine text slots, 3 = vision/non-reuse
-    int active_bank = 3;
+    CacheBank banks[slot::count];
+    int active_bank = slot::vision; // also used for uncached requests
 
     // Scratch buffers
     id<MTLBuffer> tok_ids = nil;    // [8] int
@@ -334,9 +334,9 @@ void DFlash2Engine::load(const std::string& draft_dir, const std::string& shader
             lw.mlp_gu         = impl_->interleave_bf16_gu(pfx + "mlp.gate_proj.weight", pfx + "mlp.up_proj.weight");
             lw.mlp_down       = impl_->copy_tensor(pfx + "mlp.down_proj.weight");
 
-            for (int b = 0; b < 4; ++b) {
-                impl_->banks[b].caches[i].k_cache = impl_->alloc_buf(2 * Impl::WINDOW * 128 * sizeof(uint16_t));
-                impl_->banks[b].caches[i].v_cache = impl_->alloc_buf(2 * Impl::WINDOW * 128 * sizeof(uint16_t));
+            for (auto& bank : impl_->banks) {
+                bank.caches[i].k_cache = impl_->alloc_buf(2 * Impl::WINDOW * 128 * sizeof(uint16_t));
+                bank.caches[i].v_cache = impl_->alloc_buf(2 * Impl::WINDOW * 128 * sizeof(uint16_t));
             }
         }
 
@@ -877,7 +877,8 @@ SpeculativeStats DFlash2Engine::generate(Qwen4Engine& target,
                                          std::function<void(int)> on_token,
                                          bool reuse,
                                          const std::atomic<bool>* cancel,
-                                         int original_length) {
+                                         const CacheRequest& request) {
+    const int original_length = request.original_length;
     if (original_length < 0 || original_length > int(prompt_ids.size()))
         throw std::invalid_argument("Bad resume boundary");
     if (max_new_tokens < 1 || max_new_tokens > target.config().max_seq_len ||
@@ -898,7 +899,7 @@ SpeculativeStats DFlash2Engine::generate(Qwen4Engine& target,
     const int vocab_sz = target.config().vocab_size;
 
     // 1. Prefill prompt with DFlash2 hidden capture enabled on last chunk!
-    auto pre = reuse ? target.prefill_cached(prompt_ids, st.cached_tokens, max_new_tokens, do_sample, cancel)
+    auto pre = reuse ? target.prefill_cached(prompt_ids, st.cached_tokens, max_new_tokens, do_sample, cancel, request)
                      : target.forward_greedy(prompt_ids, nullptr, true, do_sample);
     st.prefill_tokens = std::max(0, target.current_pos() - st.cached_tokens);
     st.prefill_wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
@@ -926,46 +927,35 @@ SpeculativeStats DFlash2Engine::generate(Qwen4Engine& target,
             impl_->init_rows(prompt_ids);
             rows_ready = true;
         }
-        if (reuse) {
-            int slot = target.active_slot();
-            impl_->active_bank = (slot >= 0 && slot < 3) ? slot : 3;
-            auto& bank = impl_->banks[impl_->active_bank];
-            uint64_t uid = target.branch_uid();
-            int P = target.current_pos();
-            int need_lo = std::max(0, P - 2047);
-            int sync_pos = std::min((int)bank.valid_hi, target.dflash_valid_pos());
-            int delta = P - sync_pos;
-            bool can_incremental = (slot >= 0 && slot < 3) &&
-                                   bank.branch_uid == uid &&
-                                   sync_pos > 0 &&
-                                   (int)bank.valid_lo <= need_lo &&
-                                   sync_pos >= need_lo &&
-                                   delta >= 0 && delta <= 2047;
-            if (can_incremental) {
-                ctx_len = target.load_dflash_tail(delta, cap_row_offset);
-                if (ctx_len == delta) {
-                    bank.valid_hi = (uint32_t)sync_pos;
-                    impl_->kv_offset = sync_pos;
-                } else {
-                    reset_cache();
-                    bank.branch_uid = uid;
-                    ctx_len = target.load_dflash_tail(2047, cap_row_offset);
-                    impl_->kv_offset = P - ctx_len;
-                }
-            } else {
-                reset_cache();
-                bank.branch_uid = uid;
-                ctx_len = target.load_dflash_tail(2047, cap_row_offset);
-                impl_->kv_offset = P - ctx_len;
-            }
-        } else {
-            impl_->active_bank = 3;
+        if (!reuse) {
+            impl_->active_bank = slot::vision;
             reset_cache();
             ctx_len = target.dflash_cap_len();
-            int skipped_prefix = (int)prompt_ids.size() - ctx_len;
-            if (skipped_prefix > 0) impl_->kv_offset += skipped_prefix;
+            impl_->kv_offset = std::max(0, int(prompt_ids.size()) - ctx_len);
+            return;
         }
 
+        const int index = target.active_slot();
+        impl_->active_bank = index;
+        auto& bank = impl_->banks[index];
+        const int pos = target.current_pos();
+        const int start = std::max(0, pos - 2047);
+        const int synced = std::min(int(bank.valid_hi), target.dflash_valid_pos());
+        const int delta = pos - synced;
+
+        // The same slot can hold a different conversation after promotion or reset.
+        const bool can_append = slot::is_text(index) && bank.branch_uid == target.branch_uid() &&
+                                int(bank.valid_lo) <= start && synced >= start && synced > 0 && delta >= 0;
+        if (can_append && target.load_dflash_tail(delta, cap_row_offset) == delta) {
+            ctx_len = delta;
+            bank.valid_hi = synced;
+            impl_->kv_offset = synced;
+            return;
+        }
+        reset_cache();
+        bank.branch_uid = target.branch_uid();
+        ctx_len = target.load_dflash_tail(2047, cap_row_offset);
+        impl_->kv_offset = pos - ctx_len;
     };
 
     // Reuse recent tool-call templates even after </think> or across multiple

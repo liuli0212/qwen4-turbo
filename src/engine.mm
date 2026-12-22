@@ -117,6 +117,7 @@ struct PLEWeights {
 };
 
 struct LayerWeights {
+    size_t cache_index = 0; // index within linear or QSA layers, in model order
     bool is_linear = true;
     bool has_ple = false;
     HyperConnWeights attn_hc, mlp_hc;
@@ -129,8 +130,7 @@ struct LayerWeights {
     QLinearBuf moe_gu, moe_down; // moe_gu = row-interleaved gate+up [256, 512, 2, ...]
 };
 
-struct LayerCache {
-    bool is_linear = true;
+struct LinearCache {
     id<MTLBuffer> conv_state[2] = {nil, nil};
     int conv_ping = 0;
     id<MTLBuffer> ssm_state[2] = {nil, nil};
@@ -140,6 +140,9 @@ struct LayerCache {
     id<MTLBuffer> verify_conv_out = nil;  // [8, 8192]
     id<MTLBuffer> verify_g = nil;         // [8, 32]
     id<MTLBuffer> verify_beta = nil;      // [8, 32]
+};
+
+struct QsaCache {
     id<MTLBuffer> k_cache = nil, v_cache = nil, ik_cache = nil, iblk_cache = nil;
     uint32_t built_blocks = 0;
     uint32_t cap_pages = 0;
@@ -157,7 +160,6 @@ struct Qwen4Engine::Impl {
     uint64_t rb_ev_val = 0;
     id<MTLCommandBuffer> pending_rb_cb = nil;
     double accum_rb_gpu_ms = 0.0;
-    std::vector<int> lin_layers;
 
     id<MTLComputePipelineState> p_embed = nil;
     id<MTLComputePipelineState> p_rms_g2048 = nil;
@@ -247,7 +249,7 @@ struct Qwen4Engine::Impl {
     HyperConnWeights final_hc;
     PLEWeights ple;
     std::vector<LayerWeights> layers;
-    std::vector<LayerCache> caches;
+    std::vector<LinearCache> linear;
     id<MTLBuffer> ple_conv_state = nil;
     id<MTLBuffer> ple_conv_hist = nil; // [8, 9, 8192]
     int64_t ple_tok_hist[2] = {248044, 248044};
@@ -268,15 +270,54 @@ struct Qwen4Engine::Impl {
         // vocabulary distribution. Allows a fresh sample even on an exact hit.
         float hidden[2048];
     };
-    std::deque<Snapshot> points;
+    // A slot owns its KV pages and all metadata needed to resume or save it.
+    // Linear and PLE buffers are shared scratch, restored from a snapshot on entry.
+    struct Branch {
+        std::vector<QsaCache> kv;
+        std::vector<int> prefix;
+        std::deque<Snapshot> points;
+        uint64_t uid = 0;
+        int dflash_valid_pos = 0;
+        int prompt_anchor = -1;
+        bool transient = false;
+        bool approximate = false;
+
+        int saved_pos = 0;
+        PageStore::Lease lease;
+        PageStore::Ticket ticket;
+        std::vector<PageStore::Digest> disk_groups;
+
+        Snapshot* point_at(int pos) {
+            for (auto& point : points)
+                if (point.pos == pos) return &point;
+            return nullptr;
+        }
+
+        int save_position(const PageStore& store) const {
+            return store.stride == 1 && !points.empty() ? points.back().pos : prompt_anchor;
+        }
+
+        bool protects_parent() const {
+            return transient && std::any_of(points.begin(), points.end(),
+                                            [](const Snapshot& s) { return s.turn_boundary; });
+        }
+    };
+
+    PageStore store;
+    std::array<Branch, slot::count> branches;
+    int active = slot::primary;
+    int return_slot = -1;
+    slot::Policy policy{0, 32768};
+    uint64_t next_branch_uid = 0;
+    Branch& current() { return branches[active]; }
+    size_t qsa_count() const { return layers.size() - linear.size(); }
+
+    // Only the current frame can have uncommitted output or a live GPU capture.
     std::vector<Snapshot> snap_pool;
-    std::vector<int> prefix;
     std::vector<float> pending;
+    int input_end = -1;
     int next_id = 0;
     uint32_t hidden_index = 0;
-    uint64_t next_branch_uid = 1;
-    uint64_t branch_uid = 1;
-    int dflash_valid_pos = 0;
     int dflash_cap_end_pos = -1;
 
     Snapshot acquire_snap() {
@@ -341,7 +382,7 @@ struct Qwen4Engine::Impl {
     static constexpr size_t IK_PAGE_BYTES   = QSA_PAGE_TOKENS * 128u * sizeof(uint16_t);        // 64 KB
     static constexpr size_t IBLK_PAGE_BYTES = (QSA_PAGE_TOKENS / 4u) * 128u * sizeof(uint16_t); // 16 KB
 
-    void init_qsa_layer_pages(LayerCache& lc, uint32_t pages) {
+    void init_qsa_layer_pages(QsaCache& lc, uint32_t pages) {
         lc.cap_pages = pages;
         lc.k_cache    = alloc_buf(size_t(pages) * K_PAGE_BYTES);
         lc.v_cache    = alloc_buf(size_t(pages) * K_PAGE_BYTES);
@@ -350,9 +391,8 @@ struct Qwen4Engine::Impl {
     }
 
     void ensure_kv_pages(int needed_tokens) {
-        for (auto& lc : caches) {
-            if (lc.is_linear) continue;
-            const uint32_t new_pages = kv::pages(lc.cap_pages, needed_tokens, active_limit);
+        for (auto& lc : current().kv) {
+            const uint32_t new_pages = kv::pages(lc.cap_pages, needed_tokens, policy.limit(active));
             if (new_pages == lc.cap_pages) continue;
             // Drain temporary Metal references before growing the next layer.
             @autoreleasepool {
@@ -371,163 +411,96 @@ struct Qwen4Engine::Impl {
                 lc.cap_pages = new_pages;
             }
         }
-        const uint32_t new_blocks = kv::score_blocks(qsa_scores_cap_blocks, needed_tokens, active_limit);
+        const uint32_t new_blocks = kv::score_blocks(qsa_scores_cap_blocks, needed_tokens, policy.limit(active));
         if (new_blocks > qsa_scores_cap_blocks) {
             qsa_scores_buf = alloc_buf(max_rows * size_t(new_blocks) * sizeof(uint16_t));
             qsa_scores_cap_blocks = new_blocks;
         }
     }
 
-    // A short, unrelated title/summary must not evict a long agent session.
-    // Swap the QSA buffers, then reconstruct other state from the selected point.
-    int active_limit = 0;
-    int secondary_limit = 32768;
-    PageStore store;
-    bool approximate=false;
-    int saved_pos=0;
-    PageStore::Lease lease;
-    PageStore::Ticket ticket;
-    std::vector<PageStore::Digest> disk_groups;
-    struct Branch {
-        bool approximate=false;
-        int saved_pos=0, prompt_anchor=-1;
-        bool transient=false;
-        uint64_t branch_uid=0;
-        int dflash_valid_pos=0;
-        PageStore::Lease lease;
-        PageStore::Ticket ticket;
-        std::vector<PageStore::Digest> disk_groups;
-        std::deque<Snapshot> points;
-        std::vector<int> prefix;
-        std::vector<LayerCache> kv;
-    };
-    // Current state lives in caches/prefix/points. Park only the inactive
-    // branches here. Slot 2 absorbs short unrelated requests (e.g. titles).
-    Branch parked[3];
-    int active = 0;
-    int reserved = -1;
-    int return_slot = -1;
-    int prompt_boundary = 0, original_length = 0;
-    bool transient = false, request_transient = false;
-    int input_end = -1;
-    int prompt_anchor = -1;
+    void discard(Branch& branch) {
+        store.abandon(branch.lease);
+        branch = Branch{};
+    }
 
-    void swap_branch(Branch& slot) {
-        if (slot.kv.empty()) slot.kv.resize(caches.size());
-        for (size_t i = 0; i < caches.size(); ++i) {
-            if (caches[i].is_linear) continue;
-            slot.kv[i].is_linear = false;
-            std::swap(caches[i], slot.kv[i]);
-        }
-        points.swap(slot.points);
-        std::swap(approximate,slot.approximate);
-        std::swap(saved_pos,slot.saved_pos);
-        std::swap(prompt_anchor,slot.prompt_anchor);
-        std::swap(transient,slot.transient);
-        std::swap(branch_uid,slot.branch_uid);
-        std::swap(dflash_valid_pos,slot.dflash_valid_pos);
+    void switch_to(int index) {
+        if (active == index) return;
+        branches[index].kv.resize(qsa_count());
+        active = index;
+        cur_pos = 0; // the shared recurrent buffers still belong to the previous slot
         dflash_cap_end_pos = -1;
-        ticket.swap(slot.ticket);
-        lease.swap(slot.lease);
-        disk_groups.swap(slot.disk_groups);
-        prefix.swap(slot.prefix);
-    }
-
-    void pack_idle() {
-        if (points.empty() || points.back().pos<16384 || approximate || !image_key.empty()) return;
-        const auto& s=points.back();
-
-        // Round only at complete page boundaries. Each page contains two heads.
-        size_t old=size_t((s.pos-8192)/256)*256*512;
-        size_t total=size_t((s.pos+255)/256)*256*512;
-        for (auto& lc:caches) if (!lc.is_linear) {
-            lc.cold_k.pack((const uint16_t*)lc.k_cache.contents,old,total);
-            lc.k_cache=nil;
-            lc.cold_v.pack((const uint16_t*)lc.v_cache.contents,old,total);
-            lc.v_cache=nil;
-        }
-        // Do not ever publish approximate data as exact state.
-        approximate=true;
-    }
-    void activate() {
-        for (auto& lc:caches) if (!lc.is_linear && !lc.cold_k.codes.empty()) {
-            size_t bytes=lc.cap_pages*K_PAGE_BYTES;
-            lc.k_cache=alloc_buf(bytes);
-            lc.cold_k.unpack((uint16_t*)lc.k_cache.contents,bytes/2);
-            lc.v_cache=alloc_buf(bytes);
-            lc.cold_v.unpack((uint16_t*)lc.v_cache.contents,bytes/2);
-        }
-    }
-
-    // Vision uses a transient fourth branch. Keep all three text KV banks
-    // parked, and reload recurrent state from a snapshot on re-entry.
-    void leave_vision(int capacity) {
-        if (return_slot<0) return;
-        active=return_slot;
-        return_slot=-1;
-        swap_branch(parked[active]);
-        parked[active]=Branch{};
-        cur_pos=0;
         pending.clear();
-        image_key.clear();
-        vis_features=nil; vis_indices=nil;
-        reset_positions(capacity);
     }
-    void select_branch(const std::vector<int>& ids, int needed, int capacity) {
-        if (return_slot>=0) {
-            active_limit=capacity;
-            if (reserved>=0) throw std::logic_error("Cannot reserve text slot for image");
-            return;
-        }
-        const int limits[] = {capacity, std::min(capacity,secondary_limit), std::min(capacity,16384)};
-        int selected = -1, best = 0;
-        for (int i = 0; i < 3; ++i) {
-            const auto& seq = active == i ? prefix : parked[i].prefix;
-            const auto& saved = active == i ? points : parked[i].points;
-            int n = int(std::mismatch(seq.begin(), seq.end(), ids.begin(), ids.end()).first - seq.begin());
-            for (auto it = saved.rbegin(); it != saved.rend(); ++it) {
-                if (it->pos <= n) {
-                    if (it->pos > best) { best = it->pos; selected = i; }
-                    break;
-                }
+
+    // Vision has its own temporary slot and never displaces a text conversation.
+    void leave_vision() {
+        if (active != slot::vision) return;
+        discard(current());
+        switch_to(return_slot);
+        return_slot = -1;
+        image_key.clear();
+        vis_features = nil;
+        vis_indices = nil;
+        reset_positions(policy.capacity);
+    }
+
+    void select_branch(const std::vector<int>& ids, int budget, const CacheRequest& request) {
+        if (active == slot::vision) {
+            if (request.reserved_slot >= 0)
+                throw std::logic_error("Cannot reserve text slot for image");
+        } else {
+            const auto [source, destination] = policy.select(branches, ids, budget, request);
+            switch_to(source);
+            if (source != destination) {
+                // Only promotion moves ownership. The recurrent state stays valid.
+                discard(branches[destination]);
+                std::swap(branches[source], branches[destination]);
+                active = destination;
             }
         }
-        if (selected < 0) {
-            const auto& main = active == 0 ? prefix : parked[0].prefix;
-            const auto& secondary = active == 1 ? prefix : parked[1].prefix;
-            // Keep two independent long conversations even when the newer
-            // one is longer. Prefer an empty bank before evicting a prefix.
-            if (request_transient && needed <= limits[1]) {
-                selected = needed <= limits[2] ? 2 : 1;
-            } else if (needed <= limits[2] && (ids.size() <= 1024 ||
-                (main.size() > size_t(limits[2]) && secondary.size() > size_t(limits[2])))) {
-                selected = 2;
-            } else if (needed <= limits[1] && !main.empty() &&
-                       (secondary.empty() || main.size() >= ids.size())) {
-                selected = 1;
-            } else {
-                selected = 0;
-            }
+    }
+
+    // Invalidate descendants before any writes to the shared prefix.
+    int rewind_branch(const std::vector<int>& tokens) {
+        auto& branch = current();
+        const int common = slot::common_prefix(tokens, branch.prefix);
+        auto& points = branch.points;
+        while (!points.empty() && points.back().pos > common) {
+            release_snap(std::move(points.back()));
+            points.pop_back();
         }
-        if (reserved>=0) {
-            if (reserved>2 || needed>limits[reserved]) throw std::invalid_argument("Invalid reserved slot");
-            selected=reserved; reserved=-1;
+        const int pos = points.empty() ? 0 : points.back().pos;
+        auto& groups = branch.disk_groups;
+        groups.resize(std::min(groups.size(), size_t(pos / PageStore::group)));
+        if (pos < branch.saved_pos) branch.saved_pos = 0;
+        return pos;
+    }
+
+    void pack_idle(Branch& branch) {
+        if (branch.points.empty() || branch.approximate) return;
+        const int pos = branch.points.back().pos;
+        if (pos < 16384) return;
+        // Round only at complete page boundaries. Each page contains two heads.
+        const size_t old = size_t((pos - 8192) / 256) * 256 * 512;
+        const size_t total = size_t((pos + 255) / 256) * 256 * 512;
+        for (auto& lc : branch.kv) {
+            lc.cold_k.pack((const uint16_t*)lc.k_cache.contents, old, total);
+            lc.k_cache = nil;
+            lc.cold_v.pack((const uint16_t*)lc.v_cache.contents, old, total);
+            lc.v_cache = nil;
         }
-        if (active != selected) {
-            swap_branch(parked[active]);
-            swap_branch(parked[selected]);
-            active = selected;
-            cur_pos = 0; // restore the selected recurrent state before appending
+        branch.approximate = true; // never publish packed data as exact
+    }
+
+    void unpack_kv() {
+        for (auto& lc : current().kv) {
+            if (lc.cold_k.codes.empty()) continue;
+            const size_t bytes = lc.cap_pages * K_PAGE_BYTES;
+            lc.k_cache = alloc_buf(bytes);
+            lc.cold_k.unpack((uint16_t*)lc.k_cache.contents, bytes / 2);
+            lc.v_cache = alloc_buf(bytes);
+            lc.cold_v.unpack((uint16_t*)lc.v_cache.contents, bytes / 2);
         }
-        if (needed > limits[active]) {
-            // Promote a growing conversation without losing its valid pages.
-            // Slot 2 may be a new chat which simply started out very short.
-            int dst = needed <= limits[1] && !parked[0].prefix.empty() ? 1 : 0;
-            store.abandon(parked[dst].lease);
-            parked[dst] = Branch{};
-            active = dst;
-        }
-        active_limit = limits[active];
     }
 
     void transfer(Snapshot& point, bool save) {
@@ -536,17 +509,16 @@ struct Qwen4Engine::Impl {
         constexpr size_t conv_floats = 3u * 8192u;
         constexpr size_t ssm_floats  = 32u * 128u * 128u;
         constexpr size_t lin_stride  = conv_floats + ssm_floats;
-        const size_t nlin = lin_layers.size();
+        const size_t nlin = linear.size();
         const size_t total_floats = ple_floats + nlin * lin_stride;
         if (save) point.states.resize_uninit(total_floats);
         float* base = point.states.data();
         if (save) std::memcpy(base, ple_conv_state.contents, ple_floats * sizeof(float));
         else std::memcpy(ple_conv_state.contents, base, ple_floats * sizeof(float));
 
-        LayerCache* caches_ptr = caches.data();
-        const int* lin_ptr = lin_layers.data();
+        LinearCache* caches_ptr = linear.data();
         dispatch_apply(nlin, DISPATCH_APPLY_AUTO, ^(size_t k) {
-            LayerCache& lc = caches_ptr[lin_ptr[k]];
+            auto& lc = caches_ptr[k];
             float* dst = base + ple_floats + k * lin_stride;
             void* conv_p = lc.conv_state[lc.conv_ping].contents;
             void* ssm_p  = lc.ssm_state[lc.ssm_ping].contents;
@@ -559,7 +531,7 @@ struct Qwen4Engine::Impl {
             }
         });
         if (!save) {
-            for (auto& lc : caches) if (!lc.is_linear) lc.built_blocks = point.pos / 4;
+            for (auto& lc : current().kv) lc.built_blocks = point.pos / 4;
         }
         if (save) std::copy_n(ple_tok_hist, 2, point.hist);
         else std::copy_n(point.hist, 2, ple_tok_hist);
@@ -570,35 +542,35 @@ struct Qwen4Engine::Impl {
     // space, sacrifice the oldest boundary first. A mismatch still invalidates
     // every descendant before any KV rows are overwritten.
     auto eviction_candidate() {
+        auto& points = current().points;
         auto oldest = points.end();
         for (auto it = points.begin(); it != points.end(); ++it) {
-            if (it->pos == prompt_anchor || it->pos == input_end) continue;
+            if (it->pos == current().prompt_anchor || it->pos == input_end) continue;
             if (!it->turn_boundary) return it;
             if (oldest == points.end()) oldest = it;
         }
         return oldest;
     }
 
+    void checkpoint_capture() {
+        const auto* data = static_cast<const float*>(dflash_cap_buf.contents);
+        const int keep = std::min(2047, last_dflash_cap_len);
+        checkpoint_from(data + (last_dflash_cap_len - keep) * row, keep * row);
+    }
+
     void checkpoint_from(const float* recent_data, size_t recent_total_floats) {
         wait_pending_rollback();
-        if (cur_pos != int(prefix.size())) throw std::logic_error("Prefix state mismatch");
+        auto& points = current().points;
+        if (cur_pos != int(current().prefix.size())) throw std::logic_error("Prefix state mismatch");
         const size_t wanted = std::min(2047, cur_pos) * row;
         const size_t recent = std::min(wanted, recent_total_floats);
-        const size_t limit = active == 0 ? 12u : (active == 1 ? 6u : 3u);
-
-        // If at capacity and pool is empty, recycle the evictable slot in place
-        // before copying so we avoid fresh mmap + page faults.
+        // Recycle the victim immediately unless we still need its draft tail.
+        auto drop = points.size() >= slot::snapshot_limits[active] ? eviction_candidate() : points.end();
         Snapshot s;
-        if (snap_pool.empty() && points.size() >= limit) {
-            auto drop = eviction_candidate();
-            if (drop != points.end() && (drop + 1) != points.end()) {
-                s = std::move(*drop);
-                points.erase(drop);
-                s.states.clear();
-                s.tail.clear();
-            } else {
-                s = acquire_snap();
-            }
+        if (drop != points.end() && drop + 1 != points.end() && snap_pool.empty()) {
+            s = std::move(*drop);
+            points.erase(drop);
+            drop = points.end();
         } else {
             s = acquire_snap();
         }
@@ -618,10 +590,7 @@ struct Qwen4Engine::Impl {
         }
         transfer(s, true);
 
-        // Copy the draft tail before dropping the previous last point.
-        // Choose before insertion so the new point is never a victim.
-        if (points.size() >= limit) {
-            auto drop = eviction_candidate();
+        if (drop != points.end()) {
             release_snap(std::move(*drop));
             points.erase(drop);
         }
@@ -997,7 +966,7 @@ struct Qwen4Engine::Impl {
     }
 
     inline id<MTLBuffer> encode_deltanet_core(id<MTLComputeCommandEncoder> enc, const LayerWeights& lw,
-                                              LayerCache& lc, uint32_t T, float eps) {
+                                              LinearCache& lc, uint32_t T, float eps) {
         id<MTLBuffer> cin = lc.conv_state[lc.conv_ping];
         id<MTLBuffer> cout = lc.conv_state[lc.conv_ping ^ 1];
         lc.conv_ping ^= 1;
@@ -1088,7 +1057,7 @@ struct Qwen4Engine::Impl {
     }
 
     inline void encode_deltanet(id<MTLComputeCommandEncoder> enc, const LayerWeights& lw,
-                                LayerCache& lc, uint32_t T, float eps) {
+                                LinearCache& lc, uint32_t T, float eps) {
         encode_q8_g64(enc, lw.lin_qkvzab, mixed_buf, qkvzab_buf, T, T >= 17u);
         bar(enc);
         id<MTLBuffer> y_buf = encode_deltanet_core(enc, lw, lc, T, eps);
@@ -1097,10 +1066,8 @@ struct Qwen4Engine::Impl {
         bar(enc);
     }
 
-    inline void encode_qsa(id<MTLComputeCommandEncoder> enc, const LayerWeights& lw,
-                           LayerCache& lc, uint32_t T, uint32_t past_len, uint32_t max_seq, float eps) {
-        encode_q8_g64(enc, lw.attn_qkvi, mixed_buf, qkvzab_buf, T, T >= 17u);
-        bar(enc);
+    inline void encode_qsa_core(id<MTLComputeCommandEncoder> enc, const LayerWeights& lw,
+                                QsaCache& lc, uint32_t T, uint32_t past_len, float eps) {
         [enc setComputePipelineState:p_qsa_prep];
         [enc setBuffer:qkvzab_buf offset:0 atIndex:0]; [enc setBuffer:lw.attn_q_norm offset:0 atIndex:1];
         [enc setBuffer:lw.attn_k_norm offset:0 atIndex:2]; [enc setBuffer:lw.idx_q_norm offset:0 atIndex:3];
@@ -1152,7 +1119,6 @@ struct Qwen4Engine::Impl {
             [enc setBuffer:qsa_sel_buf offset:0 atIndex:4]; [enc setBuffer:attn_y_buf offset:0 atIndex:5];
             [enc setBytes:&past_len length:4 atIndex:6]; [enc setBuffer:page_table offset:0 atIndex:7];
             [enc dispatchThreadgroups:MTLSizeMake(2, T, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-            bar(enc);
         } else {
             uint32_t splits = ((past_len + T) < 64u) ? 1u : ((T == 1u) ? 32u : 8u);
             [enc setComputePipelineState:p_qsa_flash];
@@ -1162,15 +1128,22 @@ struct Qwen4Engine::Impl {
             [enc setBuffer:qsa_flash_buf offset:0 atIndex:6]; [enc setBytes:&past_len length:4 atIndex:7];
             [enc setBuffer:page_table offset:0 atIndex:8]; [enc setBytes:&splits length:4 atIndex:9];
             [enc dispatchThreadgroups:MTLSizeMake(2, T, splits) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            bar(enc);
             if (splits > 1u) {
+                bar(enc);
                 [enc setComputePipelineState:p_qsa_merge];
                 [enc setBuffer:qsa_flash_buf offset:0 atIndex:0]; [enc setBuffer:qkvzab_buf offset:0 atIndex:1];
                 [enc setBuffer:attn_y_buf offset:0 atIndex:2]; [enc setBytes:&splits length:4 atIndex:3];
                 [enc dispatchThreadgroups:MTLSizeMake(16, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                bar(enc);
             }
         }
+    }
+
+    inline void encode_qsa(id<MTLComputeCommandEncoder> enc, const LayerWeights& lw,
+                           QsaCache& lc, uint32_t T, uint32_t past_len, float eps) {
+        encode_q8_g64(enc, lw.attn_qkvi, mixed_buf, qkvzab_buf, T, T >= 17u);
+        bar(enc);
+        encode_qsa_core(enc, lw, lc, T, past_len, eps);
+        bar(enc);
         encode_out_hc_256(enc, lw.attn_o_proj, attn_y_buf, T);
         bar(enc);
     }
@@ -1398,21 +1371,42 @@ struct Qwen4Engine::Impl {
         [enc dispatchThreadgroups:MTLSizeMake(T_out, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
 
-    inline void encode_layer(id<MTLComputeCommandEncoder> enc, int i, uint32_t T, uint32_t past_len, uint32_t max_seq, float eps) {
+    inline void encode_embedding(id<MTLComputeCommandEncoder> enc, uint32_t T) {
+        [enc setComputePipelineState:p_embed];
+        [enc setBuffer:embed_tokens.w offset:0 atIndex:0];
+        [enc setBuffer:embed_tokens.s offset:0 atIndex:1];
+        [enc setBuffer:embed_tokens.b offset:0 atIndex:2];
+        [enc setBuffer:tok_ids_buf offset:0 atIndex:3];
+        [enc setBuffer:H_buf offset:0 atIndex:4];
+        [enc setBytes:&T length:4 atIndex:5];
+        [enc dispatchThreads:MTLSizeMake(2048, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+
+    inline void encode_hc(id<MTLComputeCommandEncoder> enc, const HyperConnWeights& hc,
+                          uint32_t T, float eps, bool inject = true) {
+        encode_hc_rms_g2048(enc, H_buf, hc.hc_norm, normed_buf, T, eps);
+        bar(enc);
+        encode_hc_down_split4(enc, hc.down_inj, normed_buf, T);
+        bar(enc);
+        // Intermediate layers inject the residual and emit half precision.
+        // The final head reads float output without residual injection.
+        encode_hc_up_mix(enc, hc.up, T, inject, inject);
+    }
+
+    inline void encode_layer(id<MTLComputeCommandEncoder> enc, int i, uint32_t T, uint32_t past_len, float eps) {
+        if (layers[i].has_ple) encode_ple(enc, T, eps);
+        encode_layer_body(enc, i, T, past_len, eps, capture_dflash_active);
+    }
+
+    // Verification inspects the PLE output before running the same layer body.
+    inline void encode_layer_body(id<MTLComputeCommandEncoder> enc, int i, uint32_t T,
+                                  uint32_t past_len, float eps, bool capture) {
         const auto& lw = layers[i];
-        auto& lc = caches[i];
-        if (lw.has_ple) encode_ple(enc, T, eps);
-
-        encode_hc_rms_g2048(enc, H_buf, lw.attn_hc.hc_norm, normed_buf, T, eps);
-        bar(enc);
-        encode_hc_down_split4(enc, lw.attn_hc.down_inj, normed_buf, T);
-        bar(enc);
-        encode_hc_up_mix(enc, lw.attn_hc.up, T, 1, 1);
+        encode_hc(enc, lw.attn_hc, T, eps);
         bar(enc);
 
-        // Capture next_hc (layers 20, 24, 28, 32, 36 attn_hc mixed_buf -> exact DFlash2 tap for [19,23,27,31,35]!)
-        // Runs CONCURRENTLY with attention projection (both read mixed_buf -> 0.000 ms overhead!)
-        if (capture_dflash_active && (i == 20 || i == 24 || i == 28 || i == 32 || i == 36)) {
+        // DFlash2 reads the previous layer output alongside the attention projection.
+        if (capture && i >= 20 && i <= 36 && i % 4 == 0) {
             uint32_t slot = (uint32_t)((i - 20) / 4);
             [enc setComputePipelineState:(T >= 17u) ? p_copy_mixed_f16_dflash : p_hc_stream_mean];
             [enc setBuffer:mixed_buf offset:0 atIndex:0]; [enc setBuffer:dflash_cap_buf offset:capture_offset atIndex:1];
@@ -1420,14 +1414,10 @@ struct Qwen4Engine::Impl {
             [enc dispatchThreads:MTLSizeMake(512, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         }
 
-        if (lw.is_linear) encode_deltanet(enc, lw, lc, T, eps);
-        else encode_qsa(enc, lw, lc, T, past_len, max_seq, eps);
+        if (lw.is_linear) encode_deltanet(enc, lw, linear[lw.cache_index], T, eps);
+        else encode_qsa(enc, lw, current().kv[lw.cache_index], T, past_len, eps);
 
-        encode_hc_rms_g2048(enc, H_buf, lw.mlp_hc.hc_norm, normed_buf, T, eps);
-        bar(enc);
-        encode_hc_down_split4(enc, lw.mlp_hc.down_inj, normed_buf, T);
-        bar(enc);
-        encode_hc_up_mix(enc, lw.mlp_hc.up, T, 1, 1);
+        encode_hc(enc, lw.mlp_hc, T, eps);
         bar(enc);
         encode_moe(enc, lw, T);
     }
@@ -1444,9 +1434,9 @@ int Qwen4Engine::current_pos() const { return impl_->cur_pos; }
 
 void Qwen4Engine::load(const std::string& model_dir, const std::string& shader_path, int max_seq_len) {
     @autoreleasepool {
-        cfg_.max_seq_len = impl_->active_limit = max_seq_len;
+        cfg_.max_seq_len = impl_->policy.capacity = max_seq_len;
         if (const char* value = std::getenv("Q4_SECONDARY_LIMIT"))
-            impl_->secondary_limit = std::clamp(std::atoi(value), 32768, 524288);
+            impl_->policy.secondary_limit = std::clamp(std::atoi(value), 32768, 524288);
         namespace fs = std::filesystem;
         std::string signature = fs::canonical(model_dir).string();
         std::vector<std::string> shards;
@@ -1665,13 +1655,12 @@ void Qwen4Engine::load(const std::string& model_dir, const std::string& shader_p
             for (uint32_t p = 0; p < max_pages_total; ++p) pt[p] = p;
         }
         uint32_t init_pages = std::min(max_pages_total, 32u);
-        impl_->caches.resize(cfg_.num_layers);
-        impl_->lin_layers.clear();
-        for (int i = 0; i < cfg_.num_layers; ++i) {
-            auto& lc = impl_->caches[i];
-            lc.is_linear = impl_->layers[i].is_linear;
-            if (lc.is_linear) {
-                impl_->lin_layers.push_back(i);
+        impl_->linear.clear();
+        size_t qsa_count = 0;
+        for (auto& layer : impl_->layers) {
+            if (layer.is_linear) {
+                layer.cache_index = impl_->linear.size();
+                auto& lc = impl_->linear.emplace_back();
                 lc.conv_state[0] = impl_->alloc_buf(3 * 8192 * sizeof(float));
                 lc.conv_state[1] = impl_->alloc_buf(3 * 8192 * sizeof(float));
                 lc.conv_ping = 0;
@@ -1683,9 +1672,11 @@ void Qwen4Engine::load(const std::string& model_dir, const std::string& shader_p
                 lc.verify_g         = impl_->alloc_buf(8 * 32 * sizeof(float));
                 lc.verify_beta      = impl_->alloc_buf(8 * 32 * sizeof(float));
             } else {
-                impl_->init_qsa_layer_pages(lc, init_pages);
+                layer.cache_index = qsa_count++;
             }
         }
+        impl_->current().kv.resize(qsa_count);
+        for (auto& lc : impl_->current().kv) impl_->init_qsa_layer_pages(lc, init_pages);
         impl_->ple_conv_state = impl_->alloc_buf(9 * 8192 * sizeof(float));
         impl_->ple_conv_hist  = impl_->alloc_buf(8 * 9 * 8192 * sizeof(float));
 
@@ -1741,19 +1732,17 @@ void Qwen4Engine::set_images(const std::vector<int>& tokens, const std::vector<V
                               const std::string& model_dir, const std::string& shader_path) {
     auto& x = *impl_;
     x.wait_pending_rollback();
-    if (images.empty()) { x.leave_vision(cfg_.max_seq_len); return; }
+    if (images.empty()) { x.leave_vision(); return; }
     if (tokens.size() > size_t(cfg_.max_seq_len)) throw std::invalid_argument("Image context overflow");
     std::vector<uint64_t> key;
     int total = 0;
-    if (!images.empty()) {
-        for (const auto& img : images) {
-            key.push_back(img.hash);
-            key.push_back(uint64_t(img.grid_h)<<32 | img.grid_w);
-            total += img.num_llm_tokens();
-        }
-        for (int i=0; i<int(tokens.size()); ++i) if (tokens[i]==248056) key.push_back(i);
-        if (key.size() != images.size()*2 + total) throw std::invalid_argument("Image pad count mismatch");
+    for (const auto& img : images) {
+        key.push_back(img.hash);
+        key.push_back(uint64_t(img.grid_h)<<32 | img.grid_w);
+        total += img.num_llm_tokens();
     }
+    for (int i=0; i<int(tokens.size()); ++i) if (tokens[i]==248056) key.push_back(i);
+    if (key.size() != images.size()*2 + total) throw std::invalid_argument("Image pad count mismatch");
     if (key == x.image_key) return;
     // Validate and encode all images into temporary buffers BEFORE mutating
     // the active branch or image_key so errors never leave partial state.
@@ -1788,10 +1777,9 @@ void Qwen4Engine::set_images(const std::vector<int>& tokens, const std::vector<V
     while (i<cfg_.max_seq_len) text_pos();
 
     // Commit atomically after all validation and encoding succeeded.
-    if (x.return_slot<0) {
-        x.return_slot=x.active;
-        x.swap_branch(x.parked[x.active]);
-        x.active=3;
+    if (x.active != slot::vision) {
+        x.return_slot = x.active;
+        x.switch_to(slot::vision);
     }
     // A changed image invalidates only the transient branch.
     reset_cache();
@@ -1804,149 +1792,100 @@ void Qwen4Engine::set_images(const std::vector<int>& tokens, const std::vector<V
 }
 
 void Qwen4Engine::reset_cache() {
-    impl_->wait_pending_rollback();
-    impl_->store.abandon(impl_->lease);
-    for (auto& pt : impl_->points) impl_->release_snap(std::move(pt));
-    impl_->points.clear();
-    impl_->saved_pos=0;
-    impl_->ticket.reset();
-    impl_->approximate=false;
-    impl_->branch_uid = ++impl_->next_branch_uid;
-    impl_->dflash_valid_pos = 0;
-    impl_->dflash_cap_end_pos = -1;
-    for (auto& lc:impl_->caches) if (!lc.cold_k.codes.empty()) {
-        lc.cold_k={}; lc.cold_v={}; lc.cap_pages=0;
+    auto& x = *impl_;
+    x.wait_pending_rollback();
+    auto& branch = x.current();
+    x.store.abandon(branch.lease);
+    for (auto& point : branch.points) x.release_snap(std::move(point));
+    branch.points.clear();
+    branch.saved_pos = 0;
+    branch.ticket.reset();
+    branch.approximate = false;
+    branch.uid = ++x.next_branch_uid;
+    branch.dflash_valid_pos = 0;
+    branch.disk_groups.clear();
+    branch.prefix.clear();
+    for (auto& lc : branch.kv) {
+        if (!lc.cold_k.codes.empty()) lc = QsaCache{};
+        lc.built_blocks = 0;
     }
-    impl_->disk_groups.clear();
-    impl_->prefix.clear();
-    impl_->pending.clear();
-    impl_->cur_pos = 0;
-    impl_->ple_tok_hist[0] = cfg_.eos_token_id;
-    impl_->ple_tok_hist[1] = cfg_.eos_token_id;
-    std::memset(impl_->ple_conv_state.contents, 0, 9 * 8192 * sizeof(float));
-    for (auto& lc : impl_->caches) {
-        if (lc.is_linear) {
-            lc.conv_ping = 0;
-            lc.ssm_ping = 0;
-            std::memset(lc.conv_state[0].contents, 0, 3 * 8192 * sizeof(float));
-            std::memset(lc.ssm_state[0].contents, 0, 32 * 128 * 128 * sizeof(float));
-        } else {
-            lc.built_blocks = 0;
-        }
+
+    x.dflash_cap_end_pos = -1;
+    x.pending.clear();
+    x.cur_pos = 0;
+    x.ple_tok_hist[0] = x.ple_tok_hist[1] = cfg_.eos_token_id;
+    std::memset(x.ple_conv_state.contents, 0, 9 * 8192 * sizeof(float));
+    for (auto& lc : x.linear) {
+        lc.conv_ping = lc.ssm_ping = 0;
+        std::memset(lc.conv_state[0].contents, 0, 3 * 8192 * sizeof(float));
+        std::memset(lc.ssm_state[0].contents, 0, 32 * 128 * 128 * sizeof(float));
     }
 }
 
-void Qwen4Engine::set_prompt_boundary(int position, bool transient, int original) {
-    impl_->prompt_boundary=position;
-    impl_->request_transient=transient;
-    impl_->original_length=original;
-}
 void Qwen4Engine::discard_staging() {
-    auto& x=*impl_;
-    // An interrupted prefill is not an idle-save candidate.
-    x.prompt_anchor=-1;
-    x.store.abandon(x.lease);
+    auto& branch = impl_->current();
+    branch.prompt_anchor = -1;
+    impl_->store.abandon(branch.lease);
 }
 
 void Qwen4Engine::persist_cache() {
-    auto& x=*impl_;
+    auto& x = *impl_;
     x.wait_pending_rollback();
-    if (x.points.empty() || x.transient || !x.image_key.empty()) return;
-    // Preserve both the committed suffix and the stable input (e.g. if
-    // Hermes re-renders reasoning). Works even with SSD caching disabled.
-    x.points.back().turn_boundary = true;
-    for (auto& point : x.points)
-        if (point.pos == x.prompt_anchor) point.turn_boundary = true;
-    if (!x.store.enabled) return;
-    if (x.store.stride==1) x.save_ssd_checkpoint(x.points.back());
-    else {
-        // Persist the common prompt boundary even when the model chooses a
-        // different completion on a later turn. Decoded text is recomputable.
-        for (const auto& s:x.points)
-            if (s.pos==x.prompt_anchor) { x.save_ssd_checkpoint(s); return; }
-    }
+    auto& branch = x.current();
+    if (branch.points.empty() || branch.transient || x.active == slot::vision) return;
+    // Protect the input and committed suffix even when SSD caching is off.
+    branch.points.back().turn_boundary = true;
+    if (auto* anchor = branch.point_at(branch.prompt_anchor)) anchor->turn_boundary = true;
+    if (x.store.enabled) x.save_ssd_checkpoint(branch);
 }
 
-void Qwen4Engine::reserve_slot(int slot) { impl_->reserved=slot; }
 void Qwen4Engine::pack_idle() {
-    auto& x=*impl_;
+    auto& x = *impl_;
     x.wait_pending_rollback();
-    x.leave_vision(cfg_.max_seq_len);
-    x.pack_idle();
-    for (int i=0;i<3;++i) if (i!=x.active && !x.parked[i].points.empty()) {
-        x.swap_branch(x.parked[i]);
-        x.pack_idle();
-        x.swap_branch(x.parked[i]);
-    }
+    x.leave_vision();
+    for (int i = 0; i < slot::text_count; ++i) x.pack_idle(x.branches[i]);
     report_store();
 }
 
 bool Qwen4Engine::maintenance(bool trim, int spacing) {
-    auto& x=*impl_;
+    auto& x = *impl_;
     x.wait_pending_rollback();
-    bool ok=true;
-    if (trim || spacing!=0) x.leave_vision(cfg_.max_seq_len);
-    if (spacing<0) spacing=x.store.idle_stride;
-    if (x.store.enabled && spacing>0) {
-        auto save=[&] {
-            x.settle_save();
-            // Maintenance has exclusive ownership and no suspended clients.
-            // Release groups abandoned by a disconnect while waiting to resume.
-            if (x.lease && (x.points.empty() || x.points.back().pos<x.prompt_anchor)) {
-                x.store.abandon(x.lease);
-                x.prompt_anchor=-1;
-            }
-            if (x.points.empty()) return;
-            const int target=x.store.stride==1 ? x.points.back().pos : x.prompt_anchor;
-            for (const auto& s:x.points) if (s.pos==target) {
-                if (!x.save_ssd_checkpoint(s,spacing)) ok=false;
-                x.store.flush();
-                if (!x.settle_save()) ok=false;
-                break;
-            }
-        };
-        save();
-        for (int i=0;i<3;++i) if (i!=x.active && !x.parked[i].points.empty()) {
-            x.swap_branch(x.parked[i]);
-            save();
-            x.swap_branch(x.parked[i]);
+    if (trim || spacing != 0) x.leave_vision();
+    if (spacing < 0) spacing = x.store.idle_stride;
+    bool ok = true;
+    if (x.store.enabled && spacing > 0) {
+        // Prioritize the active conversation under a tight SSD quota.
+        ok = x.save_idle(x.current(), spacing);
+        for (int i = 0; i < slot::text_count; ++i) {
+            if (i == x.active || x.branches[i].points.empty()) continue;
+            if (!x.save_idle(x.branches[i], spacing)) ok = false;
         }
     }
     x.store.flush();
     if (trim) {
-        for (auto& slot:x.parked) { x.store.abandon(slot.lease); slot=Impl::Branch{}; }
+        for (auto& branch : x.branches) x.discard(branch);
+        x.switch_to(slot::primary);
         reset_cache();
         x.snap_pool.clear();
-        x.active=0;
-        x.active_limit=cfg_.max_seq_len;
-        for (auto& lc:x.caches) if (!lc.is_linear) x.init_qsa_layer_pages(lc,4);
-        x.qsa_scores_cap_blocks=2048;
-        x.qsa_scores_buf=x.alloc_buf(x.max_rows*2048*2);
-        x.image_key.clear();
-        x.vis_features=nil; x.vis_indices=nil;
-        x.reset_positions(cfg_.max_seq_len);
+        x.current().kv.resize(x.qsa_count());
+        for (auto& lc : x.current().kv) x.init_qsa_layer_pages(lc, 4);
+        x.qsa_scores_cap_blocks = 2048;
+        x.qsa_scores_buf = x.alloc_buf(x.max_rows * 2048 * 2);
     }
     report_store();
     return ok;
 }
 
-bool Qwen4Engine::reclaim_slot(int slot) {
+bool Qwen4Engine::reclaim_slot(int index) {
     auto& x = *impl_;
-    if (slot < 0 || slot >= 3 || x.active == slot || x.return_slot >= 0) return false;
-    auto& branch = x.parked[slot];
+    if (!slot::is_text(index) || index == x.active || x.active == slot::vision)
+        return false;
+    auto& branch = x.branches[index];
     if (branch.kv.empty()) return false;
     x.wait_pending_rollback();
-    x.swap_branch(branch);
-    bool ok = false;
-    try {
-        ok = x.prepare_reclaim(slot);
-    } catch (...) {
-        x.swap_branch(branch);
-        throw;
-    }
-    x.swap_branch(branch);
-    if (ok) branch = Impl::Branch{};
-    return ok;
+    if (!x.prepare_reclaim(index)) return false;
+    x.discard(branch);
+    return true;
 }
 
 void Qwen4Engine::report_store() {
@@ -1969,7 +1908,8 @@ void Qwen4Engine::checkpoint() {
 
 void Qwen4Engine::record_commit(const std::vector<int>& tokens, int count, int next_token) {
     auto& x = *impl_;
-    x.prefix.insert(x.prefix.end(), tokens.begin(), tokens.begin() + count);
+    auto& prefix = x.current().prefix;
+    prefix.insert(prefix.end(), tokens.begin(), tokens.begin() + count);
     x.next_id = next_token;
     x.hidden_index = count - 1;
     auto data = static_cast<const float*>(x.dflash_cap_buf.contents);
@@ -1977,121 +1917,79 @@ void Qwen4Engine::record_commit(const std::vector<int>& tokens, int count, int n
     if (x.pending.size() >= 384 * Impl::row) checkpoint();
 }
 
-StepResult Qwen4Engine::prefill_cached(const std::vector<int>& tokens, int& reused, int budget, bool want_logits, const std::atomic<bool>* cancel) {
+StepResult Qwen4Engine::prefill_cached(const std::vector<int>& tokens, int& reused, int budget,
+                                        bool want_logits, const std::atomic<bool>* cancel,
+                                        const CacheRequest& request) {
     auto& x = *impl_;
     x.wait_pending_rollback();
     x.pending.clear();
-    x.select_branch(tokens, int(tokens.size()) + budget, cfg_.max_seq_len);
-    // Assignment must follow slot selection. Idle/manual saves visit parked slots too.
-    x.transient=x.request_transient;
-    if (x.transient) x.store.abandon(x.lease);
-    x.settle_save();
-    if (cancel) printf("SLOT %d\n",x.active);
-    // Hermes may restore a response containing reasoning even when this
-    // request used thinking=off. The template then changes the last token.
+    x.select_branch(tokens, budget, request);
+    auto& branch = x.current();
+    branch.transient = request.transient;
+    if (branch.transient) x.store.abandon(branch.lease);
+    x.settle_save(branch);
+    if (cancel) printf("SLOT %d\n", x.active);
     const int length = int(tokens.size());
-    // A resumed frame includes generated tokens. Do not advance the durable
-    // checkpoint into the generated suffix simply because this job yielded.
-    const int base = x.original_length>0 && x.original_length<=length ? x.original_length : length;
-    const bool split = base >= 2048 && tokens[base-2] == 248068 && tokens[base-1] == 248069;
-    x.input_end=length;
-    x.prompt_anchor = split ? base - 1 : base;
-    // Protect the shared tool boundary instead of allocating an extra
-    // snapshot. The server uses the same boundary across a repair and resume.
-    if (x.prompt_boundary>0 && x.prompt_boundary<length &&
-        tokens[x.prompt_boundary-1]==248045) x.prompt_anchor=x.prompt_boundary;
-    auto mismatch = std::mismatch(tokens.begin(), tokens.end(), x.prefix.begin(), x.prefix.end());
-    int common = int(mismatch.first - tokens.begin());
-    // Drop descendants BEFORE any writes to the shared KV buffers.
-    while (!x.points.empty() && x.points.back().pos > common) {
-        x.release_snap(std::move(x.points.back()));
-        x.points.pop_back();
-    }
-    int mem_pos = x.points.empty() ? 0 : x.points.back().pos;
-    if (mem_pos<x.saved_pos || size_t(mem_pos)<x.disk_groups.size()*PageStore::group) {
-        x.disk_groups.resize(std::min(x.disk_groups.size(),size_t(mem_pos/PageStore::group)));
-        if (mem_pos<x.saved_pos) x.saved_pos=0;
-    }
-    auto ssd_t0 = std::chrono::steady_clock::now();
-    // An SSD restore replaces the whole branch, including recurrent states.
-    // A read-only fork with a live parent must keep that exact KV history.
-    const bool protect_parent = x.transient && std::any_of(
-        x.points.begin(), x.points.end(), [](const auto& s) { return s.turn_boundary; });
-    const bool ssd_loaded = !protect_parent && x.load_ssd_checkpoint(tokens, mem_pos);
-    double ssd_restore_ms = 0.0;
-    if (ssd_loaded) {
-        ssd_restore_ms = std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - ssd_t0).count();
+    x.input_end = length;
+    branch.prompt_anchor = request.prompt_anchor(tokens);
+    const int mem_pos = x.rewind_branch(tokens);
+    StepResult result{};
+    const auto start = std::chrono::steady_clock::now();
+    // SSD restore replaces all KV pages. A read-only fork must keep its parent.
+    if (!branch.protects_parent() && x.load_ssd_checkpoint(tokens, mem_pos)) {
+        result.ssd_restore_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - start).count();
+    } else if (branch.points.empty()) {
+        reset_cache();
     } else {
-        if (x.points.empty()) reset_cache();
-        else {
-            x.activate();
-            auto& s = x.points.back();
-            if (x.cur_pos != s.pos) x.transfer(s, false);
-            x.cur_pos = s.pos;
-            x.prefix.resize(s.pos);
-            x.next_id = s.next;
-        }
+        x.unpack_kv();
+        auto& point = branch.points.back();
+        if (x.cur_pos != point.pos) x.transfer(point, false);
+        x.cur_pos = point.pos;
+        branch.prefix.resize(point.pos);
+        x.next_id = point.next;
     }
     reused = x.cur_pos;
-    x.dflash_valid_pos = std::min(x.dflash_valid_pos, reused);
-    StepResult result{};
+    branch.dflash_valid_pos = std::min(branch.dflash_valid_pos, reused);
     result.next_token = x.next_id;
-    result.ssd_restore_ms = ssd_restore_ms;
+
+    auto cancelled = [&] { return cancel && cancel->load(std::memory_order_relaxed); };
     // Reserve the known prompt once, without charging unused output budget.
     // Background forks stay incremental so a yield need not pin a large bank.
-    if (!x.transient && length >= int(kv::threshold) && reused < length &&
-        !(cancel && cancel->load(std::memory_order_relaxed)))
+    if (!branch.transient && length >= int(kv::threshold) && reused < length && !cancelled())
         x.ensure_kv_pages(length);
-    // A summary must reach a preemption boundary even during long prefill.
-    // Preserve the usual larger batch on the main conversation.
-    const int step_chunk = cancel && x.transient ? std::min(2048, cfg_.max_batch_tokens)
-                                                : (cancel ? 1 : 8) * cfg_.max_batch_tokens;
+
+    int step = cfg_.max_batch_tokens;
+    if (!cancel) step *= 8;
+    else if (branch.transient) step = std::min(step, 2048); // yield during long summaries
+    auto chunk_end = [&](int pos) {
+        const int boundary = pos < branch.prompt_anchor ? branch.prompt_anchor : length;
+        return std::min(pos + step, boundary);
+    };
     while (x.cur_pos < length) {
-        // Periodic rewind points even during a single long prefill.
-        int end = std::min(length, x.cur_pos + step_chunk);
-        if (x.cur_pos < x.prompt_anchor && end > x.prompt_anchor) end = x.prompt_anchor;
+        const int end = chunk_end(x.cur_pos);
         std::vector<int> chunk(tokens.begin() + x.cur_pos, tokens.begin() + end);
         auto r = forward_greedy(chunk, nullptr, true, want_logits && end == length);
         result.next_token = x.next_id = r.next_token;
         result.gpu_ms += r.gpu_ms;
         result.wall_ms += r.wall_ms;
-        x.prefix.insert(x.prefix.end(), chunk.begin(), chunk.end());
+        branch.prefix.insert(branch.prefix.end(), chunk.begin(), chunk.end());
 
-        int next_end = std::min(length, end + step_chunk);
-        if (end < x.prompt_anchor && next_end > x.prompt_anchor) next_end = x.prompt_anchor;
-        const bool need_tail_for_next = (end < length) && ((next_end - end) < 2047);
-        const bool is_boundary = (end == x.prompt_anchor) || (end == length) || (end % 16384 == 0);
-        auto do_cp = [&]() {
-            const float* data = static_cast<const float*>(x.dflash_cap_buf.contents);
-            const size_t cap_rows = size_t(x.last_dflash_cap_len);
-            const size_t keep = std::min<size_t>(2047u, cap_rows);
-            x.checkpoint_from(data + (cap_rows - keep) * Impl::row, keep * Impl::row);
-        };
-        const bool cancelled_now = cancel && cancel->load(std::memory_order_relaxed);
-        bool did_cp = false;
-        if (is_boundary || need_tail_for_next || cancelled_now) {
-            do_cp();
-            did_cp = true;
-        }
-        // A disconnect can arrive while the GPU is computing a whole
-        // chunk. Preserve the RAM checkpoint for a yield, skip new I/O.
-        if (cancelled_now) return result;
-        if (x.can_write_ssd(length) && x.store.stride>1 && end%PageStore::group==0 && end<length) {
-            if (did_cp) x.save_ssd_checkpoint(x.points.back(),0,true);
-            else {
-                Impl::Snapshot stage_s{};
-                stage_s.pos = end;
-                x.save_ssd_checkpoint(stage_s,0,true);
-            }
-        }
-        if (cancel && cancel->load(std::memory_order_relaxed)) {
-            if (!did_cp) do_cp();
+        // A short next chunk will need this tail. A pause also needs an exact
+        // checkpoint, even when it arrives while staging pages on SSD.
+        const bool save_tail = end < length && chunk_end(end) - end < 2047;
+        const bool checkpoint = save_tail || end == branch.prompt_anchor || end == length || end % 16384 == 0;
+        if (checkpoint) x.checkpoint_capture();
+        if (!cancelled() && x.can_write_ssd(branch, length) && x.store.stride > 1 &&
+            end < length && end % PageStore::group == 0)
+            x.save_ssd_checkpoint(branch, 0, end);
+        if (cancelled()) {
+            if (!checkpoint) x.checkpoint_capture();
             return result;
         }
     }
     if (want_logits && reused == length) {
-        auto& snap = x.points.back();
+        auto& snap = branch.points.back();
         std::memcpy(x.mixed_buf.contents, snap.hidden, sizeof(snap.hidden));
         auto cb = [x.queue commandBuffer];
         auto enc = [cb computeCommandEncoder];
@@ -2103,7 +2001,8 @@ StepResult Qwen4Engine::prefill_cached(const std::vector<int>& tokens, int& reus
 }
 
 void Qwen4Engine::validate_tokens(const std::vector<int>& tokens) const {
-    if (tokens.empty() || tokens.size() > size_t(impl_->active_limit - current_pos()))
+    const int limit = impl_->policy.limit(impl_->active);
+    if (tokens.empty() || tokens.size() > size_t(limit - current_pos()))
         throw std::invalid_argument("Empty input or sequence exceeds --max-seq");
     for (int tok : tokens)
         if (tok < 0 || tok >= cfg_.vocab_size) throw std::invalid_argument("Token outside vocabulary");
@@ -2142,7 +2041,6 @@ StepResult Qwen4Engine::forward_greedy(const std::vector<int>& tokens, VerifyCal
             uint32_t T = (uint32_t)chunk;
             uint32_t past_len = (uint32_t)impl_->cur_pos;
             impl_->ensure_kv_pages(impl_->cur_pos + int(T));
-            uint32_t max_seq = (uint32_t)impl_->active_limit;
             float eps = cfg_.rms_norm_eps;
 
             std::memcpy(impl_->tok_ids_buf.contents, sub.data(), T * sizeof(int));
@@ -2162,24 +2060,13 @@ StepResult Qwen4Engine::forward_greedy(const std::vector<int>& tokens, VerifyCal
                     impl_->compute_ple_embeddings(sub);
                     id<MTLCommandBuffer> cb = [impl_->queue commandBufferWithUnretainedReferences];
                     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:dt];
-                    [enc setComputePipelineState:impl_->p_embed];
-                    [enc setBuffer:impl_->embed_tokens.w offset:0 atIndex:0];
-                    [enc setBuffer:impl_->embed_tokens.s offset:0 atIndex:1];
-                    [enc setBuffer:impl_->embed_tokens.b offset:0 atIndex:2];
-                    [enc setBuffer:impl_->tok_ids_buf offset:0 atIndex:3];
-                    [enc setBuffer:impl_->H_buf offset:0 atIndex:4];
-                    [enc setBytes:&T length:4 atIndex:5];
-                    [enc dispatchThreads:MTLSizeMake(2048, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    impl_->encode_embedding(enc, T);
                     impl_->bar(enc);
                     impl_->inject_images(enc, T, past_len);
 
-                    for (int i = 0; i < cfg_.num_layers; ++i) impl_->encode_layer(enc, i, T, past_len, max_seq, eps);
+                    for (int i = 0; i < cfg_.num_layers; ++i) impl_->encode_layer(enc, i, T, past_len, eps);
                     if (is_last_chunk) {
-                        impl_->encode_hc_rms_g2048(enc, impl_->H_buf, impl_->final_hc.hc_norm, impl_->normed_buf, T, eps);
-                        impl_->bar(enc);
-                        impl_->encode_hc_down_split4(enc, impl_->final_hc.down_inj, impl_->normed_buf, T);
-                        impl_->bar(enc);
-                        impl_->encode_hc_up_mix(enc, impl_->final_hc.up, T, 0);
+                        impl_->encode_hc(enc, impl_->final_hc, T, eps, false);
                         impl_->bar(enc);
                         impl_->encode_lm_head_argmax(enc, T - 1u, 1u);
                         if (want_logits) {
@@ -2195,18 +2082,11 @@ StepResult Qwen4Engine::forward_greedy(const std::vector<int>& tokens, VerifyCal
                 } else {
                     id<MTLCommandBuffer> cb0 = [impl_->queue commandBufferWithUnretainedReferences];
                     id<MTLComputeCommandEncoder> enc0 = [cb0 computeCommandEncoderWithDispatchType:dt];
-                    [enc0 setComputePipelineState:impl_->p_embed];
-                    [enc0 setBuffer:impl_->embed_tokens.w offset:0 atIndex:0];
-                    [enc0 setBuffer:impl_->embed_tokens.s offset:0 atIndex:1];
-                    [enc0 setBuffer:impl_->embed_tokens.b offset:0 atIndex:2];
-                    [enc0 setBuffer:impl_->tok_ids_buf offset:0 atIndex:3];
-                    [enc0 setBuffer:impl_->H_buf offset:0 atIndex:4];
-                    [enc0 setBytes:&T length:4 atIndex:5];
-                    [enc0 dispatchThreads:MTLSizeMake(2048, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    impl_->encode_embedding(enc0, T);
                     impl_->bar(enc0);
                     impl_->inject_images(enc0, T, past_len);
 
-                    impl_->encode_layer(enc0, 0, T, past_len, max_seq, eps);
+                    impl_->encode_layer(enc0, 0, T, past_len, eps);
                     [enc0 endEncoding];
                     uint64_t ev_next = ++impl_->ev_val;
                     [cb0 encodeSignalEvent:impl_->pipe_ev value:ev_next];
@@ -2216,14 +2096,10 @@ StepResult Qwen4Engine::forward_greedy(const std::vector<int>& tokens, VerifyCal
                     id<MTLCommandBuffer> cb1 = [impl_->queue commandBufferWithUnretainedReferences];
                     [cb1 encodeWaitForEvent:impl_->pipe_ev value:ev_next];
                     id<MTLComputeCommandEncoder> enc1 = [cb1 computeCommandEncoderWithDispatchType:dt];
-                    for (int i = 1; i < cfg_.num_layers; ++i) impl_->encode_layer(enc1, i, T, past_len, max_seq, eps);
+                    for (int i = 1; i < cfg_.num_layers; ++i) impl_->encode_layer(enc1, i, T, past_len, eps);
 
                     if (is_last_chunk) {
-                        impl_->encode_hc_rms_g2048(enc1, impl_->H_buf, impl_->final_hc.hc_norm, impl_->normed_buf, T, eps);
-                        impl_->bar(enc1);
-                        impl_->encode_hc_down_split4(enc1, impl_->final_hc.down_inj, impl_->normed_buf, T);
-                        impl_->bar(enc1);
-                        impl_->encode_hc_up_mix(enc1, impl_->final_hc.up, T, 0);
+                        impl_->encode_hc(enc1, impl_->final_hc, T, eps, false);
                         impl_->bar(enc1);
                         impl_->encode_lm_head_argmax(enc1, T - 1u, 1u);
                         if (want_logits) {
@@ -2247,48 +2123,22 @@ StepResult Qwen4Engine::forward_greedy(const std::vector<int>& tokens, VerifyCal
                     verify_cb(tag, (const float*)buf.contents, count);
                     cb = [impl_->queue commandBuffer]; enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
                 };
-                [enc setComputePipelineState:impl_->p_embed];
-                [enc setBuffer:impl_->embed_tokens.w offset:0 atIndex:0];
-                [enc setBuffer:impl_->embed_tokens.s offset:0 atIndex:1];
-                [enc setBuffer:impl_->embed_tokens.b offset:0 atIndex:2];
-                [enc setBuffer:impl_->tok_ids_buf offset:0 atIndex:3];
-                [enc setBuffer:impl_->H_buf offset:0 atIndex:4];
-                [enc setBytes:&T length:4 atIndex:5];
-                [enc dispatchThreads:MTLSizeMake(2048, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                impl_->encode_embedding(enc, T);
                 flush_and_cb("embed_H", impl_->H_buf, T * 8192);
 
                 for (int i = 0; i < cfg_.num_layers; ++i) {
                     const auto& lw = impl_->layers[i];
-                    auto& lc = impl_->caches[i];
                     if (lw.has_ple) {
                         impl_->encode_ple(enc, T, eps);
                         flush_and_cb("layer1_after_ple", impl_->H_buf, T * 8192);
                     }
-                    impl_->encode_hc_rms_g2048(enc, impl_->H_buf, lw.attn_hc.hc_norm, impl_->normed_buf, T, eps);
-                    impl_->bar(enc);
-                    impl_->encode_hc_down_split4(enc, lw.attn_hc.down_inj, impl_->normed_buf, T);
-                    impl_->bar(enc);
-                    impl_->encode_hc_up_mix(enc, lw.attn_hc.up, T, 1, 1);
-                    impl_->bar(enc);
-                    if (lw.is_linear) impl_->encode_deltanet(enc, lw, lc, T, eps);
-                    else impl_->encode_qsa(enc, lw, lc, T, past_len, max_seq, eps);
-                    impl_->encode_hc_rms_g2048(enc, impl_->H_buf, lw.mlp_hc.hc_norm, impl_->normed_buf, T, eps);
-                    impl_->bar(enc);
-                    impl_->encode_hc_down_split4(enc, lw.mlp_hc.down_inj, impl_->normed_buf, T);
-                    impl_->bar(enc);
-                    impl_->encode_hc_up_mix(enc, lw.mlp_hc.up, T, 1, 1);
-                    impl_->bar(enc);
-                    impl_->encode_moe(enc, lw, T);
-                    if (i == 0 || i == 1 || i == 2 || i == 3 || i == 19 || i == 23 || i == 27 || i == 31 || i == 35 || i == 39) {
+                    impl_->encode_layer_body(enc, i, T, past_len, eps, false);
+                    if (i < 4 || (i >= 19 && i % 4 == 3)) {
                         flush_and_cb("layer" + std::to_string(i), impl_->H_buf, T * 8192);
                     }
                 }
                 if (is_last_chunk) {
-                    impl_->encode_hc_rms_g2048(enc, impl_->H_buf, impl_->final_hc.hc_norm, impl_->normed_buf, T, eps);
-                    impl_->bar(enc);
-                    impl_->encode_hc_down_split4(enc, impl_->final_hc.down_inj, impl_->normed_buf, T);
-                    impl_->bar(enc);
-                    impl_->encode_hc_up_mix(enc, impl_->final_hc.up, T, 0);
+                    impl_->encode_hc(enc, impl_->final_hc, T, eps, false);
                     flush_and_cb("final_h", impl_->mixed_buf, T * 2048);
                     impl_->encode_lm_head_argmax(enc, T - 1u, 1u);
                 }
@@ -2337,21 +2187,18 @@ ProfileBreakdown Qwen4Engine::profile_batch(const std::vector<int>& tokens, bool
 
         impl_->use_bar = true;
         pb.embed_ms += timed([&](id<MTLComputeCommandEncoder> enc) {
-            [enc setComputePipelineState:impl_->p_embed];
-            [enc setBuffer:impl_->embed_tokens.w offset:0 atIndex:0]; [enc setBuffer:impl_->embed_tokens.s offset:0 atIndex:1];
-            [enc setBuffer:impl_->embed_tokens.b offset:0 atIndex:2]; [enc setBuffer:impl_->tok_ids_buf offset:0 atIndex:3];
-            [enc setBuffer:impl_->H_buf offset:0 atIndex:4]; [enc setBytes:&T length:4 atIndex:5];
-            [enc dispatchThreads:MTLSizeMake(2048, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            impl_->encode_embedding(enc, T);
         });
 
         for (int i = 0; i < cfg_.num_layers; ++i) {
-            const auto& lw = impl_->layers[i]; auto& lc = impl_->caches[i];
+            const auto& lw = impl_->layers[i];
             if (lw.has_ple) pb.ple_ms += timed([&](id<MTLComputeCommandEncoder> enc) { impl_->encode_ple(enc, T, eps); });
             pb.hc_norm_ms += timed([&](id<MTLComputeCommandEncoder> enc) { impl_->encode_hc_rms_g2048(enc, impl_->H_buf, lw.attn_hc.hc_norm, impl_->normed_buf, T, eps); });
             pb.hc_down_inj_ms += timed([&](id<MTLComputeCommandEncoder> enc) { impl_->encode_hc_down_split4(enc, lw.attn_hc.down_inj, impl_->normed_buf, T); });
             pb.hc_up_mix_ms += timed([&](id<MTLComputeCommandEncoder> enc) { impl_->encode_hc_up_mix(enc, lw.attn_hc.up, T, 1, 1); });
 
             if (lw.is_linear) {
+                auto& lc = impl_->linear[lw.cache_index];
                 pb.linear_proj_ms += timed([&](id<MTLComputeCommandEncoder> enc) { impl_->encode_q8_g64(enc, lw.lin_qkvzab, impl_->mixed_buf, impl_->qkvzab_buf, T, T >= 17u); });
                 id<MTLBuffer> y_buf = nil;
                 pb.linear_conv_recur_ms += timed([&](id<MTLComputeCommandEncoder> enc) {
@@ -2359,75 +2206,10 @@ ProfileBreakdown Qwen4Engine::profile_batch(const std::vector<int>& tokens, bool
                 });
                 pb.linear_out_ms += timed([&](id<MTLComputeCommandEncoder> enc) { impl_->encode_out_hc_256(enc, lw.lin_out_proj, y_buf, T); });
             } else {
+                auto& lc = impl_->current().kv[lw.cache_index];
                 pb.full_proj_ms += timed([&](id<MTLComputeCommandEncoder> enc) { impl_->encode_q8_g64(enc, lw.attn_qkvi, impl_->mixed_buf, impl_->qkvzab_buf, T, T >= 17u); });
                 pb.full_attn_ms += timed([&](id<MTLComputeCommandEncoder> enc) {
-                    [enc setComputePipelineState:impl_->p_qsa_prep];
-                    [enc setBuffer:impl_->qkvzab_buf offset:0 atIndex:0]; [enc setBuffer:lw.attn_q_norm offset:0 atIndex:1];
-                    [enc setBuffer:lw.attn_k_norm offset:0 atIndex:2]; [enc setBuffer:lw.idx_q_norm offset:0 atIndex:3];
-                    [enc setBuffer:impl_->qsa_Q_buf offset:0 atIndex:4]; [enc setBuffer:lc.k_cache offset:0 atIndex:5];
-                    [enc setBuffer:lc.v_cache offset:0 atIndex:6]; [enc setBuffer:impl_->qsa_IQ_buf offset:0 atIndex:7];
-                    [enc setBuffer:lc.ik_cache offset:0 atIndex:8]; [enc setBytes:&past_len length:4 atIndex:9];
-                    [enc setBuffer:impl_->page_table offset:0 atIndex:10]; [enc setBuffer:impl_->positions offset:0 atIndex:12]; [enc setBytes:&eps length:4 atIndex:11];
-                    [enc setBytes:&T length:4 atIndex:13];
-                    [enc dispatchThreadgroups:MTLSizeMake(23, T, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-                    impl_->bar(enc);
-                    uint32_t total_blocks = (past_len + T) / 4u;
-                    if (total_blocks > lc.built_blocks) {
-                        uint32_t num_new = total_blocks - lc.built_blocks, first_blk = lc.built_blocks;
-                        [enc setComputePipelineState:impl_->p_qsa_blocks];
-                        [enc setBuffer:lc.ik_cache offset:0 atIndex:0]; [enc setBuffer:lw.idx_k_norm offset:0 atIndex:1];
-                        [enc setBuffer:lc.iblk_cache offset:0 atIndex:2]; [enc setBytes:&first_blk length:4 atIndex:3];
-                        [enc setBytes:&eps length:4 atIndex:4]; [enc setBuffer:impl_->page_table offset:0 atIndex:5]; [enc setBuffer:impl_->positions offset:0 atIndex:6];
-                        [enc dispatchThreadgroups:MTLSizeMake(num_new, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-                        lc.built_blocks = total_blocks;
-                        impl_->bar(enc);
-                    }
-                    if (total_blocks > 512u) {
-                        if (T >= 2u) {
-                            [enc setComputePipelineState:impl_->p_qsa_score_mma];
-                            [enc setBuffer:impl_->qsa_IQ_buf offset:0 atIndex:0]; [enc setBuffer:lc.iblk_cache offset:0 atIndex:1];
-                            [enc setBuffer:impl_->qsa_scores_buf offset:0 atIndex:2]; [enc setBytes:&past_len length:4 atIndex:3];
-                            [enc setBytes:&total_blocks length:4 atIndex:4]; [enc setBytes:&T length:4 atIndex:5];
-                            [enc setBuffer:impl_->page_table offset:0 atIndex:6];
-                            [enc dispatchThreadgroups:MTLSizeMake((total_blocks + 63u) / 64u, (T + 7u) / 8u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                        } else {
-                            [enc setComputePipelineState:impl_->p_qsa_score];
-                            [enc setBuffer:impl_->qsa_IQ_buf offset:0 atIndex:0]; [enc setBuffer:lc.iblk_cache offset:0 atIndex:1];
-                            [enc setBuffer:impl_->qsa_scores_buf offset:0 atIndex:2]; [enc setBytes:&past_len length:4 atIndex:3];
-                            [enc setBytes:&total_blocks length:4 atIndex:4]; [enc setBuffer:impl_->page_table offset:0 atIndex:5];
-                            [enc dispatchThreadgroups:MTLSizeMake((total_blocks + 3u) / 4u, T, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                        }
-                        impl_->bar(enc);
-                        [enc setComputePipelineState:impl_->p_qsa_topk];
-                        [enc setBuffer:impl_->qsa_scores_buf offset:0 atIndex:0]; [enc setBuffer:impl_->qsa_sel_buf offset:0 atIndex:1];
-                        [enc setBytes:&past_len length:4 atIndex:2]; [enc setBytes:&total_blocks length:4 atIndex:3];
-                        [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
-                        impl_->bar(enc);
-                    }
-                    if (T >= 17u) {
-                        [enc setComputePipelineState:impl_->p_qsa_mma];
-                        [enc setBuffer:impl_->qsa_Q_buf offset:0 atIndex:0]; [enc setBuffer:lc.k_cache offset:0 atIndex:1];
-                        [enc setBuffer:lc.v_cache offset:0 atIndex:2]; [enc setBuffer:impl_->qkvzab_buf offset:0 atIndex:3];
-                        [enc setBuffer:impl_->qsa_sel_buf offset:0 atIndex:4]; [enc setBuffer:impl_->attn_y_buf offset:0 atIndex:5];
-                        [enc setBytes:&past_len length:4 atIndex:6]; [enc setBuffer:impl_->page_table offset:0 atIndex:7];
-                        [enc dispatchThreadgroups:MTLSizeMake(2, T, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                    } else {
-                        uint32_t splits = ((past_len + T) < 64u) ? 1u : ((T == 1u) ? 32u : 8u);
-                        [enc setComputePipelineState:impl_->p_qsa_flash];
-                        [enc setBuffer:impl_->qsa_Q_buf offset:0 atIndex:0]; [enc setBuffer:lc.k_cache offset:0 atIndex:1];
-                        [enc setBuffer:lc.v_cache offset:0 atIndex:2]; [enc setBuffer:impl_->qkvzab_buf offset:0 atIndex:3];
-                        [enc setBuffer:impl_->qsa_sel_buf offset:0 atIndex:4]; [enc setBuffer:impl_->attn_y_buf offset:0 atIndex:5];
-                        [enc setBuffer:impl_->qsa_flash_buf offset:0 atIndex:6]; [enc setBytes:&past_len length:4 atIndex:7];
-                        [enc setBuffer:impl_->page_table offset:0 atIndex:8]; [enc setBytes:&splits length:4 atIndex:9];
-                        [enc dispatchThreadgroups:MTLSizeMake(2, T, splits) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                        if (splits > 1u) {
-                            impl_->bar(enc);
-                            [enc setComputePipelineState:impl_->p_qsa_merge];
-                            [enc setBuffer:impl_->qsa_flash_buf offset:0 atIndex:0]; [enc setBuffer:impl_->qkvzab_buf offset:0 atIndex:1];
-                            [enc setBuffer:impl_->attn_y_buf offset:0 atIndex:2]; [enc setBytes:&splits length:4 atIndex:3];
-                            [enc dispatchThreadgroups:MTLSizeMake(16, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                        }
-                    }
+                    impl_->encode_qsa_core(enc, lw, lc, T, past_len, eps);
                 });
                 pb.full_out_ms += timed([&](id<MTLComputeCommandEncoder> enc) { impl_->encode_out_hc_256(enc, lw.attn_o_proj, impl_->attn_y_buf, T); });
             }
@@ -2572,11 +2354,7 @@ ProfileBreakdown Qwen4Engine::profile_batch(const std::vector<int>& tokens, bool
         }
 
         pb.final_hc_ms += timed([&](id<MTLComputeCommandEncoder> enc) {
-            impl_->encode_hc_rms_g2048(enc, impl_->H_buf, impl_->final_hc.hc_norm, impl_->normed_buf, T, eps);
-            impl_->bar(enc);
-            impl_->encode_hc_down_split4(enc, impl_->final_hc.down_inj, impl_->normed_buf, T);
-            impl_->bar(enc);
-            impl_->encode_hc_up_mix(enc, impl_->final_hc.up, T, 0);
+            impl_->encode_hc(enc, impl_->final_hc, T, eps, false);
         });
         pb.lm_head_ms += timed([&](id<MTLComputeCommandEncoder> enc) {
             if (run_all_lm_head) impl_->encode_lm_head_argmax(enc, 0u, T);
@@ -2602,7 +2380,6 @@ double Qwen4Engine::forward_batch_greedy(const std::vector<int>& tokens, std::ve
         uint32_t T = (uint32_t)tokens.size();
         uint32_t past_len = (uint32_t)impl_->cur_pos;
         impl_->ensure_kv_pages(impl_->cur_pos + int(T));
-        uint32_t max_seq = (uint32_t)impl_->active_limit;
         float eps = cfg_.rms_norm_eps;
 
         impl_->verify_start_pos = impl_->cur_pos;
@@ -2623,16 +2400,9 @@ double Qwen4Engine::forward_batch_greedy(const std::vector<int>& tokens, std::ve
             [cb0 encodeWaitForEvent:impl_->rb_ev value:impl_->rb_ev_val];
         }
         id<MTLComputeCommandEncoder> enc0 = [cb0 computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
-        [enc0 setComputePipelineState:impl_->p_embed];
-        [enc0 setBuffer:impl_->embed_tokens.w offset:0 atIndex:0];
-        [enc0 setBuffer:impl_->embed_tokens.s offset:0 atIndex:1];
-        [enc0 setBuffer:impl_->embed_tokens.b offset:0 atIndex:2];
-        [enc0 setBuffer:impl_->tok_ids_buf offset:0 atIndex:3];
-        [enc0 setBuffer:impl_->H_buf offset:0 atIndex:4];
-        [enc0 setBytes:&T length:4 atIndex:5];
-        [enc0 dispatchThreads:MTLSizeMake(2048, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        impl_->encode_embedding(enc0, T);
         impl_->bar(enc0);
-        impl_->encode_layer(enc0, 0, T, past_len, max_seq, eps);
+        impl_->encode_layer(enc0, 0, T, past_len, eps);
         [enc0 endEncoding];
         uint64_t ev_next = ++impl_->ev_val;
         [cb0 encodeSignalEvent:impl_->pipe_ev value:ev_next];
@@ -2647,7 +2417,7 @@ double Qwen4Engine::forward_batch_greedy(const std::vector<int>& tokens, std::ve
         // Submit a short prefix while the CPU encodes the remaining layers.
         // These buffers use untracked hazards, so explicitly order the passes.
         constexpr int split = 5;
-        for (int i = 1; i < split; ++i) impl_->encode_layer(enc1, i, T, past_len, max_seq, eps);
+        for (int i = 1; i < split; ++i) impl_->encode_layer(enc1, i, T, past_len, eps);
         [enc1 endEncoding];
         ev_next = ++impl_->ev_val;
         [cb1 encodeSignalEvent:impl_->pipe_ev value:ev_next];
@@ -2655,13 +2425,9 @@ double Qwen4Engine::forward_batch_greedy(const std::vector<int>& tokens, std::ve
         id<MTLCommandBuffer> tail = [impl_->queue commandBufferWithUnretainedReferences];
         [tail encodeWaitForEvent:impl_->pipe_ev value:ev_next];
         enc1 = [tail computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
-        for (int i = split; i < cfg_.num_layers; ++i) impl_->encode_layer(enc1, i, T, past_len, max_seq, eps);
+        for (int i = split; i < cfg_.num_layers; ++i) impl_->encode_layer(enc1, i, T, past_len, eps);
 
-        impl_->encode_hc_rms_g2048(enc1, impl_->H_buf, impl_->final_hc.hc_norm, impl_->normed_buf, T, eps);
-        impl_->bar(enc1);
-        impl_->encode_hc_down_split4(enc1, impl_->final_hc.down_inj, impl_->normed_buf, T);
-        impl_->bar(enc1);
-        impl_->encode_hc_up_mix(enc1, impl_->final_hc.up, T, 0);
+        impl_->encode_hc(enc1, impl_->final_hc, T, eps, false);
         impl_->bar(enc1);
         // Multi-token verification already computes the full logits in stage 1.
         impl_->encode_lm_head_argmax(enc1, 0u, T, want_logits);
@@ -2708,15 +2474,11 @@ double Qwen4Engine::commit_verify(int accepted_tokens, const std::vector<int>& v
 
         // 2. Roll back QSA built_blocks (KV entries [0..k-1] are already written in place!)
         uint32_t max_blk = (uint32_t)(impl_->cur_pos / 4);
-        for (auto& lc : impl_->caches) {
-            if (!lc.is_linear && lc.built_blocks > max_blk) lc.built_blocks = max_blk;
-        }
+        for (auto& lc : impl_->current().kv) lc.built_blocks = std::min(lc.built_blocks, max_blk);
 
         // 3. Fast path: ALL tokens accepted! Just flip ssm_ping (0.000 ms!)
         if (k == impl_->verify_T) {
-            for (auto& lc : impl_->caches) {
-                if (lc.is_linear) lc.ssm_ping ^= 1;
-            }
+            for (auto& lc : impl_->linear) lc.ssm_ping ^= 1;
             return 0.0;
         }
 
@@ -2730,11 +2492,9 @@ double Qwen4Engine::commit_verify(int accepted_tokens, const std::vector<int>& v
         [blit copyFromBuffer:impl_->ple_conv_hist sourceOffset:size_t(k - 1) * ple_sz
                     toBuffer:impl_->ple_conv_state destinationOffset:0 size:ple_sz];
         size_t conv_sz = 3 * 8192 * sizeof(float);
-        for (auto& lc : impl_->caches) {
-            if (lc.is_linear) {
-                [blit copyFromBuffer:lc.verify_conv_hist sourceOffset:size_t(k - 1) * conv_sz
-                            toBuffer:lc.conv_state[lc.conv_ping] destinationOffset:0 size:conv_sz];
-            }
+        for (auto& lc : impl_->linear) {
+            [blit copyFromBuffer:lc.verify_conv_hist sourceOffset:size_t(k - 1) * conv_sz
+                        toBuffer:lc.conv_state[lc.conv_ping] destinationOffset:0 size:conv_sz];
         }
         [blit endEncoding];
 
@@ -2742,21 +2502,19 @@ double Qwen4Engine::commit_verify(int accepted_tokens, const std::vector<int>& v
         uint32_t Tk = (uint32_t)k;
         size_t scratch = 0;
         [enc setComputePipelineState:impl_->p_deltanet_recur];
-        for (auto& lc : impl_->caches) {
-            if (lc.is_linear) {
-                id<MTLBuffer> ssm_in  = lc.ssm_state[lc.ssm_ping];
-                id<MTLBuffer> ssm_out = lc.ssm_state[lc.ssm_ping ^ 1];
-                lc.ssm_ping ^= 1;
-                [enc setBuffer:lc.verify_conv_out offset:0 atIndex:0];
-                [enc setBuffer:lc.verify_g offset:0 atIndex:1];
-                [enc setBuffer:lc.verify_beta offset:0 atIndex:2];
-                [enc setBuffer:ssm_in offset:0 atIndex:3];
-                [enc setBuffer:ssm_out offset:0 atIndex:4];
-                [enc setBuffer:impl_->attn_y_buf offset:scratch atIndex:5];
-                scratch += size_t(k) * 4096 * sizeof(float); // distinct output for concurrent layers
-                [enc setBytes:&Tk length:4 atIndex:6];
-                [enc dispatchThreadgroups:MTLSizeMake(4, 32, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-            }
+        for (auto& lc : impl_->linear) {
+            id<MTLBuffer> ssm_in  = lc.ssm_state[lc.ssm_ping];
+            id<MTLBuffer> ssm_out = lc.ssm_state[lc.ssm_ping ^ 1];
+            lc.ssm_ping ^= 1;
+            [enc setBuffer:lc.verify_conv_out offset:0 atIndex:0];
+            [enc setBuffer:lc.verify_g offset:0 atIndex:1];
+            [enc setBuffer:lc.verify_beta offset:0 atIndex:2];
+            [enc setBuffer:ssm_in offset:0 atIndex:3];
+            [enc setBuffer:ssm_out offset:0 atIndex:4];
+            [enc setBuffer:impl_->attn_y_buf offset:scratch atIndex:5];
+            scratch += size_t(k) * 4096 * sizeof(float); // distinct output for concurrent layers
+            [enc setBytes:&Tk length:4 atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake(4, 32, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         }
         [enc endEncoding];
         uint64_t ev_next = ++impl_->rb_ev_val;
@@ -2778,9 +2536,9 @@ void* Qwen4Engine::lm_head_b_buf()const { return (__bridge void*)impl_->lm_head.
 void* Qwen4Engine::dflash_cap_buf()const{ return (__bridge void*)impl_->dflash_cap_buf; }
 int   Qwen4Engine::dflash_cap_len()const{ return impl_->last_dflash_cap_len; }
 int   Qwen4Engine::active_slot() const  { return impl_->active; }
-uint64_t Qwen4Engine::branch_uid() const{ return impl_->branch_uid; }
-int   Qwen4Engine::dflash_valid_pos() const { return impl_->dflash_valid_pos; }
-void  Qwen4Engine::set_dflash_valid_pos(int pos) { impl_->dflash_valid_pos = pos; }
+uint64_t Qwen4Engine::branch_uid() const{ return impl_->current().uid; }
+int   Qwen4Engine::dflash_valid_pos() const { return impl_->current().dflash_valid_pos; }
+void  Qwen4Engine::set_dflash_valid_pos(int pos) { impl_->current().dflash_valid_pos = pos; }
 void  Qwen4Engine::wait_pending_rollback() { impl_->wait_pending_rollback(); }
 double Qwen4Engine::take_rollback_gpu_ms() {
     double v = impl_->accum_rb_gpu_ms;
@@ -2790,11 +2548,11 @@ double Qwen4Engine::take_rollback_gpu_ms() {
 int Qwen4Engine::load_dflash_tail(int max_rows, int& out_row_offset) {
     auto& x = *impl_;
     out_row_offset = 0;
-    if (max_rows <= 0 || x.points.empty()) {
+    if (max_rows <= 0 || x.current().points.empty()) {
         x.last_dflash_cap_len = 0;
         return 0;
     }
-    const auto& tail = x.points.back().tail;
+    const auto& tail = x.current().points.back().tail;
     // A verified tool prefix can precede the first neural draft. Include
     // these accepted rows without forcing a full snapshot of recurrent state.
     int avail = int((tail.size() + x.pending.size()) / Impl::row);
