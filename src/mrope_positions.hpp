@@ -26,7 +26,7 @@ inline std::vector<ImageSpan> parse_image_spans(
             img.grid_w < 2u || img.grid_w > 512u || (img.grid_w % 2u) != 0)
             throw std::invalid_argument("Invalid vision image metadata");
         const size_t n_patches = size_t(img.grid_h) * img.grid_w;
-        if (img.patches.size() != n_patches * 1536u)
+        if (!img.patches_u8.empty() && img.patches_u8.size() != n_patches * 768u)
             throw std::invalid_argument("Invalid vision patch buffer size");
     }
 

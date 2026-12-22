@@ -82,8 +82,8 @@ static void test_mrope_transitions() {
 }
 
 static void test_parse_image_spans() {
-    VisionImageInput img1{0xabcULL, 1, 4, 6, std::vector<float>(24 * 1536, 0.0f)}; // 6 tokens
-    VisionImageInput img2{0xdefULL, 1, 2, 4, std::vector<float>(8 * 1536, 0.0f)};  // 2 tokens
+    VisionImageInput img1{0xabcULL, 1, 4, 6, std::vector<uint8_t>(24 * 768, 0)}; // 6 tokens
+    VisionImageInput img2{0xdefULL, 1, 2, 4, {}};  // 2 tokens, metadata-only (0 bytes)
 
     std::vector<int> tokens = {10, 248053, 248056, 248056, 248056, 248056, 248056, 248056,
                                248054, 99, 248053, 248056, 248056, 248054, 42};
@@ -127,9 +127,9 @@ static void test_parse_image_spans() {
     bad_grid.grid_h = 3;
     must_fail(tokens, {bad_grid, img2});
 
-    // Bad patch length
+    // Bad non-empty patch length
     auto bad_patch = img1;
-    bad_patch.patches.pop_back();
+    bad_patch.patches_u8.pop_back();
     must_fail(tokens, {bad_patch, img2});
 
     // Too many images (> kMaxImagesPerRequest)

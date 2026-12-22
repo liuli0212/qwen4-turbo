@@ -5,6 +5,7 @@
 #include "safetensors.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <deque>
@@ -239,11 +240,29 @@ const std::vector<float>& VisionEncoder::encode_image(const VisionImageInput& im
         uint32_t gt = img.grid_t, gh = img.grid_h, gw = img.grid_w;
         uint32_t n_p = gt * gh * gw;
         uint32_t n_merged = gt * (gh / 2u) * (gw / 2u);
-        if (img.patches.size() != size_t(n_p) * 1536u)
+        if (img.patches_u8.empty())
+            throw std::runtime_error("MISSING_IMAGE_DATA");
+        if (img.patches_u8.size() != size_t(n_p) * 768u)
             throw std::invalid_argument("Invalid vision patch buffer size");
         impl_->ensure_scratch(n_p);
 
-        std::memcpy(impl_->patch_in_buf.contents, img.patches.data(), size_t(n_p) * 1536u * sizeof(float));
+        static const std::array<float, 256> kU8ToF32 = [] {
+            std::array<float, 256> t{};
+            for (int i = 0; i < 256; ++i) t[i] = float(i) / 127.5f - 1.0f;
+            return t;
+        }();
+        float* dst = reinterpret_cast<float*>(impl_->patch_in_buf.contents);
+        const uint8_t* src = img.patches_u8.data();
+        for (uint32_t p = 0; p < n_p; ++p) {
+            float* d0 = dst + size_t(p) * 1536u;
+            float* d1 = d0 + 768u;
+            const uint8_t* s = src + size_t(p) * 768u;
+            for (size_t j = 0; j < 768u; ++j) {
+                const float v = kU8ToF32[s[j]];
+                d0[j] = v;
+                d1[j] = v;
+            }
+        }
 
         // Precompute bilinear 48x48 pos_embed indices/weights, 2D RoPE (row, col), and frame bounds in 2x2 merged block order!
         constexpr int G = 48; // sqrt(2304)

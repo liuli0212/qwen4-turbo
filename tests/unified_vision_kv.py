@@ -139,11 +139,13 @@ class ApiServer:
         self.close()
 
 
-def make_vision_bundle(img_hash, gh, gw, fill=0.25):
+def make_vision_bundle(img_hash, gh, gw, fill_u8=160, meta_only=False):
     gt = 1
-    n_floats = gt * gh * gw * 1536
-    header = struct.pack("<IIQIII", 0x56345131, 1, img_hash, gt, gh, gw)
-    payload = struct.pack("<f", fill) * n_floats
+    flags = 0 if meta_only else 1
+    header = struct.pack("<IIQIIII", 0x56345132, 1, img_hash, gt, gh, gw, flags)
+    if meta_only:
+        return header
+    payload = bytes([fill_u8]) * (gt * gh * gw * 768)
     return header + payload
 
 
@@ -199,14 +201,17 @@ def test_direct_worker_protocol_and_vision_lru():
             cached2 = int(done2.split()[1])
             assert cached2 >= 1200, (cached2, out2)
 
-            # Vision LRU grid-key checks: same hash across (16x16), (8x32) [same area], (16x18) [diff area]
-            def run_synth_img(img_hash, gh, gw, marker_tok):
-                bundle = make_vision_bundle(img_hash, gh, gw)
+            # Vision LRU grid-key checks + 0-byte metadata-only skip & MISSING_IMAGE_DATA isolation
+            def run_synth_img(img_hash, gh, gw, marker_tok, meta_only=False, expect_err=None):
+                bundle = make_vision_bundle(img_hash, gh, gw, meta_only=meta_only)
                 n_pads = (gh // 2) * (gw // 2)
                 toks = [marker_tok, 248053] + [248056] * n_pads + [248054, 42]
                 tok_bytes = struct.pack(f"<{len(toks)}i", *toks)
                 hdr = f"S 1 1 0 1 0 -1 @{len(toks)}"
                 out = cmd(hdr, tok_bytes + bundle)
+                if expect_err:
+                    assert any(expect_err in l for l in out), (expect_err, out)
+                    return None
                 assert not any(l.startswith("ERR ") for l in out), out
                 perf = next(l for l in out if l.startswith("PERF1 ")).split()
                 assert len(perf) == 18, perf  # "PERF1" + 17 fields
@@ -219,7 +224,9 @@ def test_direct_worker_protocol_and_vision_lru():
                 }
 
             h = 0xCAFEBABE12345678
-            # 16x16 first time -> GPU encode
+            # Unseen image sent as metadata-only (0 bytes) must return ERR MISSING_IMAGE_DATA cleanly
+            run_synth_img(h, 16, 16, 500, meta_only=True, expect_err="ERR MISSING_IMAGE_DATA")
+            # 16x16 first time (uint8 single-frame) -> GPU encode
             m1 = run_synth_img(h, 16, 16, 501)
             assert (m1["calls"], m1["lru_hits"], m1["gpu_encodes"]) == (1, 0, 1), m1
             # Same hash, same area (64 pads), different shape 8x32 -> MUST miss LRU and GPU encode!
@@ -228,10 +235,10 @@ def test_direct_worker_protocol_and_vision_lru():
             # Same hash, different area (72 pads) 16x18 -> MUST NOT error, MUST GPU encode!
             m3 = run_synth_img(h, 16, 18, 503)
             assert (m3["calls"], m3["lru_hits"], m3["gpu_encodes"]) == (1, 0, 1), m3
-            # Repeat 16x16 and 8x32 with fresh marker tokens (force vision path) -> BOTH must hit LRU!
-            m4 = run_synth_img(h, 16, 16, 504)
+            # Repeat 16x16 and 8x32 as 0-byte metadata-only -> BOTH must hit VisionEncoder LRU!
+            m4 = run_synth_img(h, 16, 16, 504, meta_only=True)
             assert (m4["calls"], m4["lru_hits"], m4["gpu_encodes"]) == (1, 1, 0), m4
-            m5 = run_synth_img(h, 8, 32, 505)
+            m5 = run_synth_img(h, 8, 32, 505, meta_only=True)
             assert (m5["calls"], m5["lru_hits"], m5["gpu_encodes"]) == (1, 1, 0), m5
         finally:
             proc.stdin.close()
@@ -431,7 +438,8 @@ def main():
             assert r3_ssd["perf_complete"] is True
             print(f"[Restart SSD T3] ssd_restored={r3_ssd['ssd_restored_tokens']} skipped={r3_ssd['images_skipped_by_kv']} ans={ans3_ssd!r}")
 
-        # Phase C: Cold recompute with Q4_PERSIST=0 -> exact greedy match & zero SSD files
+        # Phase C: Cold recompute with Q4_PERSIST=0 -> exact greedy match, zero SSD files,
+        # plus 3 x 1024x1024 images (> old 8192 patch budget) & TRIM + MISSING_IMAGE_DATA auto-retry
         with tempfile.TemporaryDirectory() as empty_cache:
             with ApiServer(empty_cache, perf_dir, extra_env={"Q4_PERSIST": "0"}) as srv3:
                 ans3_cold, _, r3_cold = srv3.chat(msgs_t3, max_tokens=8)
@@ -443,6 +451,30 @@ def main():
                 assert list(Path(empty_cache).rglob("*.idx")) == []
                 assert list(Path(empty_cache).rglob("*.kv")) == []
                 print(f"[Cold Q4_PERSIST=0 T3] gpu_encodes={r3_cold['vision_gpu_encodes']} ans={ans3_cold!r}")
+
+                # 3 x 1024x1024 images (12,288 patches > old 8,192 cap) + unload/reload MISSING_IMAGE_DATA retry
+                hd_r = png_url((230, 20, 20), (1024, 1024))
+                hd_g = png_url((20, 200, 20), (1024, 1024))
+                hd_b = png_url((20, 20, 230), (1024, 1024))
+                msgs_3hd = [{
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": hd_r}},
+                        {"type": "image_url", "image_url": {"url": hd_g}},
+                        {"type": "image_url", "image_url": {"url": hd_b}},
+                        {"type": "text", "text": "What color is the third image? Reply with one word."},
+                    ],
+                }]
+                ans_3hd, _, r_3hd = srv3.chat(msgs_3hd, max_tokens=8)
+                assert "blue" in ans_3hd.lower(), ans_3hd
+                assert r_3hd["images_total"] == 3 and r_3hd["vision_gpu_encodes"] == 3, r_3hd
+                # Unload worker (clears worker KV + VisionEncoder LRU while Python _IMAGE_META_CACHE stays warm)
+                # -> next call sends 0-byte metadata first, hits MISSING_IMAGE_DATA, auto-materializes uint8 & succeeds!
+                srv3.maintenance("unload")
+                ans_3hd_retry, _, r_3hd_retry = srv3.chat(msgs_3hd, max_tokens=8)
+                assert ans_3hd_retry == ans_3hd, (ans_3hd_retry, ans_3hd)
+                assert r_3hd_retry["images_total"] == 3 and r_3hd_retry["vision_gpu_encodes"] == 3, r_3hd_retry
+                print(f"[3x1M-px + unload MISSING_IMAGE_DATA auto-retry] ans={ans_3hd_retry!r}")
 
     # Phase D: Direct worker protocol error isolation & vision LRU grid keys
     test_direct_worker_protocol_and_vision_lru()

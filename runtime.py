@@ -55,7 +55,7 @@ class Job:
         self.decode_tokens = 0
         self.wait = 0
 
-    def write_frame(self, pipe, prompt, output, remaining, sampling, images):
+    def write_frame(self, pipe, prompt, output, remaining, sampling, images, force_patches=False):
         # Mirror the native header order. BASE excludes replayed output,
         # while ANCHOR identifies a checkpoint shared across tool repairs.
         fields = []
@@ -75,10 +75,15 @@ class Job:
         pipe.write(prompt)
         if output:
             pipe.write(output)
-        pipe.write(struct.pack("<II", 0x56345131, len(images)))
-        for key, gh, gw, patches in images:
-            pipe.write(struct.pack("<QIII", key, 1, gh, gw))
-            pipe.write(memoryview(patches).cast("B"))
+        pipe.write(struct.pack("<II", VISION_MAGIC, len(images)))
+        for key, gh, gw, payload in images:
+            if payload is None or isinstance(payload, (bytes, bytearray)):
+                pipe.write(struct.pack("<QIIII", key, 1, gh, gw, VISION_FLAG_META))
+            elif output and not force_patches:
+                pipe.write(struct.pack("<QIIII", key, 1, gh, gw, VISION_FLAG_META))
+            else:
+                pipe.write(struct.pack("<QIIII", key, 1, gh, gw, VISION_FLAG_UINT8))
+                pipe.write(memoryview(payload).cast("B"))
         pipe.flush()
         return count
 
@@ -251,6 +256,42 @@ def pressure():
     ):
         return 1
     return level.value
+
+
+VISION_MAGIC = 0x56345132  # "2Q4V"
+VISION_FLAG_META = 0
+VISION_FLAG_UINT8 = 1
+MAX_VISION_PATCHES = 32768
+
+
+def decode_image_u8(raw):
+    """Validate and decode inline PNG/JPEG/WebP bytes to single-frame uint8 patches."""
+    import io
+    import math
+    import numpy as np
+    from PIL import Image, ImageOps
+
+    try:
+        with Image.open(io.BytesIO(raw), formats=["PNG", "JPEG", "WEBP"]) as image:
+            if image.width * image.height > 25000000 or max(image.size) > 100 * min(image.size):
+                raise ValueError("Unsupported dimensions")
+            image = ImageOps.exif_transpose(image).convert("RGB")
+    except (Image.DecompressionBombError, OSError) as e:
+        raise ValueError("Invalid image") from e
+    w, h = image.size
+    scale = math.sqrt(min(1048576, max(65536, w * h)) / (w * h))
+    gw, gh = [2 * max(1, round(d * scale / 32)) for d in (w, h)]
+    if max(gw, gh) > 512:
+        raise ValueError("Image patch budget exceeded")
+    px = np.asarray(
+        image.resize((gw * 16, gh * 16), Image.Resampling.BICUBIC),
+        dtype=np.uint8,
+    )
+    patches = np.ascontiguousarray(
+        px.reshape(gh // 2, 2, 16, gw // 2, 2, 16, 3).transpose(0, 3, 1, 4, 2, 5, 6),
+        dtype=np.uint8,
+    )
+    return gh, gw, patches
 
 
 class AgentRequestError(ValueError):
@@ -471,7 +512,7 @@ class Worker:
             sig = signal.SIGUSR2 if pause else signal.SIGUSR1
             self.proc.send_signal(signal.SIGURG if stopped else sig)
 
-    def _run_slice(self, job, prompt, output, n, pulse, sampling, images):
+    def _run_slice(self, job, prompt, output, n, pulse, sampling, images, force_patches=False):
         """Yield one native frame's tokens and return whether it was paused."""
         cold = bool(job.trace) and (not self.proc or self.proc.poll() is not None)
         started_load = CLOCK() if cold else 0.0
@@ -482,7 +523,8 @@ class Worker:
         prev_store = self.store
         slice_tokens = 0
         input_count = job.write_frame(
-            self.proc.stdin, prompt, output, n - len(output), sampling, images
+            self.proc.stdin, prompt, output, n - len(output), sampling, images,
+            force_patches=force_patches,
         )
         paused = False
         started = CLOCK()
@@ -550,8 +592,38 @@ class Worker:
             # one contiguous token stream, with the emitted suffix after it.
             prompt = array("i", ids)
             sampling = f"{temp:.6g} {top_p:.6g} {top_k} {-1 if seed is None else seed}"
+            force_patches = False
+            retried_missing = False
             while True:
-                paused = yield from self._run_slice(job, prompt, output, n, pulse, sampling, images)
+                prev_slot = job.slot
+                try:
+                    paused = yield from self._run_slice(
+                        job, prompt, output, n, pulse, sampling, images,
+                        force_patches=force_patches,
+                    )
+                except AgentRequestError as exc:
+                    if (
+                        str(exc) == "MISSING_IMAGE_DATA"
+                        and not retried_missing
+                        and not output
+                        and any(isinstance(p, (bytes, bytearray)) for _, _, _, p in images)
+                    ):
+                        job.slot = prev_slot
+                        retried_missing = True
+                        materialized = []
+                        for key, gh, gw, p in images:
+                            if isinstance(p, (bytes, bytearray)):
+                                m_gh, m_gw, arr = decode_image_u8(p)
+                                if (m_gh, m_gw) != (gh, gw):
+                                    raise ValueError("Image dimensions changed")
+                                materialized.append((key, gh, gw, arr))
+                            else:
+                                materialized.append((key, gh, gw, p))
+                        images = materialized
+                        force_patches = True
+                        continue
+                    raise
+                force_patches = False
                 if (
                     not paused
                     or job.cancelled or job.stopped

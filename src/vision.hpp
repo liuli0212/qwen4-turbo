@@ -22,20 +22,27 @@ struct ImageSpan {
 };
 static_assert(sizeof(ImageSpan) == 24);
 static constexpr uint32_t kMaxImagesPerRequest = 8;
+static constexpr uint32_t kMaxVisionPatches = 32768;
+static constexpr uint32_t kVisionBundleMagic = 0x56345132u; // "2Q4V"
+static constexpr uint32_t kVisionFlagMetaOnly = 0u;
+static constexpr uint32_t kVisionFlagUint8 = 1u;
 
 struct VisionImageInput {
     uint64_t hash = 0;
     uint32_t grid_t = 1;
     uint32_t grid_h = 0;
     uint32_t grid_w = 0;
-    // Normalized float32 patch pixels of length (grid_t * grid_h * grid_w * 1536)
-    // ordered as (grid_t, grid_h/2, grid_w/2, 2, 2, tps=2, ps=16, ps=16, C=3).
-    std::vector<float> patches;
+    // Single-frame uint8 RGB patch pixels of length (grid_h * grid_w * 768)
+    // ordered as (grid_h/2, grid_w/2, 2, 2, ps=16, ps=16, C=3).
+    // Empty when sent as metadata-only (KV/LRU skip); VisionEncoder throws
+    // "MISSING_IMAGE_DATA" on an LRU miss so Python can materialize and retry.
+    std::vector<uint8_t> patches_u8;
 
+    bool has_patches() const { return !patches_u8.empty(); }
     uint32_t num_llm_tokens() const { return grid_t * (grid_h / 2u) * (grid_w / 2u); }
 };
 
-// Loads binary vision bundle written by agent_api.py ("1Q4V" magic).
+// Loads binary vision bundle written by runtime.py ("2Q4V" magic).
 std::vector<VisionImageInput> load_vision_bundle(std::istream& in);
 
 class VisionEncoder {

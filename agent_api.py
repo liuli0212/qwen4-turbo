@@ -1,6 +1,6 @@
 """Loopback-only Qwen4 chat completions for Hermes. All inference is local."""
 
-from runtime import LIMIT, Worker, Job
+from runtime import LIMIT, MAX_VISION_PATCHES, Worker, Job, decode_image_u8
 from request_policy import policy_for
 from inference_log import Trace
 from jsonschema import Draft202012Validator
@@ -61,11 +61,18 @@ def has_vision(messages):
     return False
 
 
-def image_bundle(messages):
-    """Only decode inline image data. Never follow a URL or open a client path."""
-    import numpy as np
-    from PIL import Image, ImageOps
+_IMAGE_META_LOCK = threading.Lock()
+_IMAGE_META_CACHE = OrderedDict()  # sha256_bytes -> (key_u64, gh, gw)
+_IMAGE_META_MAX = 256
 
+
+def image_bundle(messages):
+    """Only decode inline image data. Never follow a URL or open a client path.
+
+    Metadata for previously seen images is cached by full SHA256 (metadata only,
+    never raw pixels) so historical turns skip PIL decode/resize and send 0-byte
+    metadata headers unless the worker requests materialization via MISSING_IMAGE_DATA.
+    """
     images = []
     pixels = 0
     for m in messages:
@@ -89,40 +96,30 @@ def image_bundle(messages):
             if not header.endswith(";base64"):
                 raise ValueError("Expected inline base64")
             raw = base64.b64decode(body, validate=True)
-            try:
-                with Image.open(
-                    io.BytesIO(raw), formats=["PNG", "JPEG", "WEBP"]
-                ) as image:
-                    if image.width * image.height > 25000000 or max(
-                        image.size
-                    ) > 100 * min(image.size):
-                        raise ValueError("Unsupported dimensions")
-                    image = ImageOps.exif_transpose(image).convert("RGB")
-            except (Image.DecompressionBombError, OSError) as e:
-                raise ValueError("Invalid image") from e
-            # 2x2 spatial merge, one repeated temporal pair per still.
-            w, h = image.size
-            scale = math.sqrt(min(1048576, max(65536, w * h)) / (w * h))
-            gw, gh = [2 * max(1, round(d * scale / 32)) for d in (w, h)]
-            pixels += gw * gh
-            if pixels > 8192 or max(gw, gh) > 512:
-                raise ValueError("Image patch budget exceeded")
-            px = (
-                np.asarray(
-                    image.resize((gw * 16, gh * 16), Image.Resampling.BICUBIC),
-                    dtype=np.float32,
-                )
-                / 127.5
-                - 1
-            )
-            tiles = px.reshape(gh // 2, 2, 16, gw // 2, 2, 16, 3).transpose(
-                0, 3, 1, 4, 2, 5, 6
-            )
-            patches = np.repeat(tiles.reshape(-1, 1, 16, 16, 3), 2, axis=1).astype(
-                "<f4", copy=False
-            )
-            key = int.from_bytes(hashlib.sha256(raw).digest()[:8], "little") or 1
-            images.append((key, gh, gw, patches))
+            digest = hashlib.sha256(raw).digest()
+            with _IMAGE_META_LOCK:
+                meta = _IMAGE_META_CACHE.get(digest)
+                if meta is not None:
+                    _IMAGE_META_CACHE.move_to_end(digest)
+            if meta is not None:
+                key, gh, gw = meta
+                pixels += gw * gh
+                if pixels > MAX_VISION_PATCHES:
+                    raise ValueError("Image patch budget exceeded")
+                # Keep raw bytes scoped to this request for lazy materialization on miss.
+                images.append((key, gh, gw, raw))
+            else:
+                gh, gw, patches = decode_image_u8(raw)
+                pixels += gw * gh
+                if pixels > MAX_VISION_PATCHES:
+                    raise ValueError("Image patch budget exceeded")
+                key = int.from_bytes(digest[:8], "little") or 1
+                with _IMAGE_META_LOCK:
+                    _IMAGE_META_CACHE[digest] = (key, gh, gw)
+                    _IMAGE_META_CACHE.move_to_end(digest)
+                    while len(_IMAGE_META_CACHE) > _IMAGE_META_MAX:
+                        _IMAGE_META_CACHE.popitem(last=False)
+                images.append((key, gh, gw, patches))
             part["type"] = "image_url"
     return images
 
@@ -288,9 +285,11 @@ def parse_call(body, schemas):
     match = re.fullmatch(
         r"\s*<function=([^<>\n]+)>\s*(.*?)(?:</function>)?\s*", body, re.S
     )
-    if not match or match[1].strip() not in schemas:
-        raise ValueError("Unknown tool")
+    if not match:
+        raise ValueError("Malformed tool call")
     name = match[1].strip()
+    if name not in schemas:
+        raise ValueError(f"Unknown tool '{name[:64]}'")
     remaining = match[2]
     schema = schemas[name].get("parameters") or {}
     props = schema.get("properties", {})
@@ -302,13 +301,16 @@ def parse_call(body, schemas):
             re.S,
         )
         if not param:
-            raise ValueError("Malformed parameter")
+            raise ValueError(f"Malformed parameter in '{name[:64]}'")
         key, val = param.group(1).strip(), param.group(2)
         if key in args or (
             key not in props and schema.get("additionalProperties") is False
         ):
-            raise ValueError("Invalid parameter")
-        args[key] = _coerce_param(val, props.get(key, {}))
+            raise ValueError(f"Invalid parameter '{key[:64]}' for '{name[:64]}'")
+        try:
+            args[key] = _coerce_param(val, props.get(key, {}))
+        except ValueError as exc:
+            raise ValueError(f"Invalid JSON value for '{name[:64]}.{key[:64]}'") from exc
         remaining = remaining[param.end() :]
     for k, v in args.items():
         spec = props.get(k, {})
@@ -331,17 +333,20 @@ def parse_call(body, schemas):
             and actual not in types
             and not (actual == "integer" and "number" in types)
         ):
-            raise ValueError("Invalid parameter type")
+            raise ValueError(f"Invalid type for '{name[:64]}.{k[:64]}' (got {actual})")
         if "enum" in spec and v not in spec["enum"]:
-            raise ValueError("Invalid enum")
-    if not set(schema.get("required", [])).issubset(args):
-        raise ValueError("Missing argument")
+            raise ValueError(f"Invalid enum for '{name[:64]}.{k[:64]}'")
+    missing = sorted(set(schema.get("required", [])) - set(args))
+    if missing:
+        raise ValueError(
+            f"Missing required argument {', '.join(m[:64] for m in missing[:4])} for '{name[:64]}'"
+        )
     # Validate nested arrays, objects, numeric bounds and union alternatives.
     # An empty registry prevents network lookup of external schema references.
     try:
         Draft202012Validator(schema, registry=Registry()).validate(args)
     except Exception as exc:
-        raise ValueError("Arguments violate function schema") from exc
+        raise ValueError(f"Arguments violate schema for '{name[:64]}'") from exc
     return dict(
         id="call_" + uuid.uuid4().hex[:24],
         type="function",
@@ -367,12 +372,14 @@ def tool_boundary(ids, required):
     return start + 1
 
 
-def repair_input(messages):
+def repair_input(messages, reason=None):
     # Preserve the original dialogue and its cached prefix on a retry.
+    prefix = f"Previous tool call failed ({reason}). " if reason else ""
     repair = dict(
         role="system",
         content=(
-            "Return one valid native XML function call, no prose. Use only the listed functions. "
+            prefix
+            + "Return one valid native XML function call, no prose. Use only the listed functions. "
             "Include all required parameters. Encode nested parameters as strict JSON."
         ),
     )
@@ -392,6 +399,7 @@ class Decoder:
         self.body = None
         self.calls = []
         self.invalid = False
+        self.error = None
 
     def _emit_text(self, text):
         if not text:
@@ -437,8 +445,10 @@ class Decoder:
             self.body = None
             try:
                 self.calls.append(parse_call(raw, self.schemas))
-            except (ValueError, TypeError, OverflowError):
+            except (ValueError, TypeError, OverflowError) as exc:
                 self.invalid = True
+                if self.error is None:
+                    self.error = str(exc) or type(exc).__name__
                 return None
             return None
         if token == 248069:
@@ -602,7 +612,8 @@ class ChatResponse:
     def emit(self, delta):
         if not delta or (self.required and "content" in delta):
             return
-        self.visible = True
+        if delta.get("content"):
+            self.visible = True
         if self.streaming:
             self.chunk(delta)
             if delta.get("reasoning_content"):
@@ -891,17 +902,32 @@ class Handler(BaseHTTPRequestHandler):
 
             with worker.queue.cv:
                 worker.invalid_calls += 1
+            reason_msg = decoder.error or (
+                "Unclosed tool call" if decoder.body is not None else "No tool call emitted"
+            )
+            print(
+                f"invalid_tool_call attempt={attempt + 1} reason={reason_msg!r} "
+                f"images={len(images)} visible={response.visible}",
+                flush=True,
+            )
             # A truncated optional call may end as plain text. Never expose
             # a partial group, or start a retry after sending visible text.
             if reason == "length" and not decoder.invalid and not required:
                 return response.finish(reason, [])
-            if attempt or response.visible or images or reason == "length" or budget <= response.count:
+            if attempt or response.visible or reason == "length" or budget <= response.count:
                 break
 
-            with worker.encoding:
-                ids = worker.encoder.encode(repair_input(messages), tools, template)
-                if template == "high" and effort == "off":
-                    ids.append(248069)
+            try:
+                with worker.encoding:
+                    ids = worker.encoder.encode(repair_input(messages, reason_msg), tools, template)
+                    if template == "high" and effort == "off":
+                        ids.append(248069)
+                if images:
+                    ids = expand_images(ids, images)
+            except ContextOverflow:
+                break
+            if not response.streaming:
+                response.message.pop("reasoning_content", None)
             budget = min(budget - response.count, LIMIT - len(ids))
             if budget <= 0:
                 break

@@ -42,7 +42,7 @@ def test_slices(repeats=70000, anchor=0, transient=False):
         n = job.need - len(prefix)
         assert pipe.readline() == f"{reserve}S {n} 1 0 1 0 -1 @{len(prefix)}\n".encode()
         assert pipe.read(4 * len(prefix)) == array("i", prefix).tobytes()
-        assert pipe.read() == struct.pack("<II", 0x56345131, 0)
+        assert pipe.read() == struct.pack("<II", 0x56345132, 0)
         pipe.seek(0)
         pipe.truncate()
         before.append(chunk)

@@ -15,25 +15,31 @@ std::vector<VisionImageInput> load_vision_bundle(std::istream& in) {
     uint32_t magic = 0, count = 0;
     in.read(reinterpret_cast<char*>(&magic), 4);
     in.read(reinterpret_cast<char*>(&count), 4);
-    if (!in || magic != 0x56345131u || count > kMaxImagesPerRequest)
+    if (!in || magic != kVisionBundleMagic || count > kMaxImagesPerRequest)
         throw FrameError("Invalid vision bundle header");
     std::vector<VisionImageInput> images(count);
     for (auto& img : images) {
+        uint32_t flags = 0;
         in.read(reinterpret_cast<char*>(&img.hash), 8);
         in.read(reinterpret_cast<char*>(&img.grid_t), 4);
         in.read(reinterpret_cast<char*>(&img.grid_h), 4);
         in.read(reinterpret_cast<char*>(&img.grid_w), 4);
+        in.read(reinterpret_cast<char*>(&flags), 4);
         if (!in || !img.hash || img.grid_t != 1 ||
             !img.grid_h || img.grid_h > 512 || img.grid_h % 2 ||
             !img.grid_w || img.grid_w > 512 || img.grid_w % 2)
             throw FrameError("Invalid vision grid dimensions");
+        if (flags != kVisionFlagMetaOnly && flags != kVisionFlagUint8)
+            throw FrameError("Invalid vision image flags");
 
         const size_t patches = size_t(img.grid_h) * img.grid_w;
         total += patches;
-        if (total > 8192) throw FrameError("Invalid vision grid dimensions");
-        img.patches.resize(patches * 1536u);
-        in.read(reinterpret_cast<char*>(img.patches.data()), img.patches.size() * sizeof(float));
-        if (!in) throw FrameError("Truncated vision patch data");
+        if (total > kMaxVisionPatches) throw FrameError("Invalid vision grid dimensions");
+        if (flags == kVisionFlagUint8) {
+            img.patches_u8.resize(patches * 768u);
+            in.read(reinterpret_cast<char*>(img.patches_u8.data()), img.patches_u8.size());
+            if (!in) throw FrameError("Truncated vision patch data");
+        }
     }
     return images;
 }

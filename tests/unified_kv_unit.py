@@ -175,7 +175,85 @@ def test_cache_diff_qgp5():
     print("bench/cache_diff.py QGP5 parsing & multimodal prefix passed")
 
 
+def test_uint8_bundle_meta_cache_and_retry():
+    import numpy as np
+    from unittest.mock import Mock
+    from runtime import Job, Worker, VISION_MAGIC, VISION_FLAG_META, VISION_FLAG_UINT8
+
+    # Clear cache for deterministic test
+    with api._IMAGE_META_LOCK:
+        api._IMAGE_META_CACHE.clear()
+
+    # 1. Three 1024x1024 images (~4096 patches each = ~12288 > old 8192 limit!) must succeed
+    big_imgs = [make_png_data_url((40 * i, 100, 200), (1024, 1024)) for i in range(1, 4)]
+    msgs3 = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": u}} for u in big_imgs]}]
+    b1 = image_bundle(msgs3)
+    assert len(b1) == 3
+    for key, gh, gw, payload in b1:
+        assert isinstance(payload, np.ndarray) and payload.dtype == np.uint8
+        assert payload.nbytes == gh * gw * 768
+        assert gh * gw == 4096
+
+    # 2. Second call with same 3 images hits _IMAGE_META_CACHE -> lazy raw bytes (0 PIL/NumPy work)
+    b2 = image_bundle(msgs3)
+    assert len(b2) == 3
+    for (k1, gh1, gw1, _), (k2, gh2, gw2, p2) in zip(b1, b2):
+        assert (k1, gh1, gw1) == (k2, gh2, gw2)
+        assert isinstance(p2, bytes)
+
+    # 3. Job.write_frame writes flags=0 (0 payload bytes) for lazy bytes, flags=1 for uint8 ndarray
+    from array import array
+    pipe_meta = io.BytesIO()
+    job = Job([1, 2, 3], 4, False, 0)
+    job.write_frame(pipe_meta, array("i", [1, 2, 3]), array("i"), 4, "0 1 0 -1", b2)
+    raw_meta = pipe_meta.getvalue()
+    nl = raw_meta.index(b"\n") + 1
+    body_meta = raw_meta[nl + 12:]
+    assert struct.unpack_from("<II", body_meta, 0) == (VISION_MAGIC, 3)
+    assert len(body_meta) == 8 + 3 * 24  # header + 3 x 24B metadata entries, ZERO payload bytes!
+    for i in range(3):
+        _, gt, gh, gw, flags = struct.unpack_from("<QIIII", body_meta, 8 + i * 24)
+        assert (gt, gh, gw, flags) == (1, 64, 64, VISION_FLAG_META)
+
+    # 4. Worker.generate transparently retries on ERR MISSING_IMAGE_DATA by materializing uint8
+    w = Worker.__new__(Worker)
+    w.proc = Mock(stdin=io.BytesIO(), poll=lambda: None)
+    w.start = Mock()
+    w.store = {}
+    w.mem = 0
+    w.queue = Mock()
+    w.completed = w.stops = w.cancels = w.errors = 0
+    w.recent = []
+
+    seen_flags = []
+    def fake_lines(heartbeat, check):
+        w.proc.stdin.seek(0)
+        frame = w.proc.stdin.read()
+        w.proc.stdin.seek(0)
+        w.proc.stdin.truncate()
+        nl_i = frame.index(b"\n") + 1
+        bundle = frame[nl_i + 12:]
+        magic, cnt = struct.unpack_from("<II", bundle, 0)
+        assert magic == VISION_MAGIC and cnt == 1
+        _, _, gh, gw, flags = struct.unpack_from("<QIIII", bundle, 8)
+        seen_flags.append((flags, len(bundle) - 32))
+        if len(seen_flags) == 1:
+            yield "ERR MISSING_IMAGE_DATA"
+            return
+        assert len(bundle) - 32 == gh * gw * 768
+        yield "SLOT 0"
+        yield "TOK 42"
+        yield "DONE 0 10 5 1.0 30.0"
+
+    w.lines = fake_lines
+    out = list(w.generate(Job([1, 2, 3], 4, False, 0), [1, 2, 3], 4, lambda: None, images=[b2[0]]))
+    assert out == [42]
+    assert seen_flags == [(VISION_FLAG_META, 0), (VISION_FLAG_UINT8, 4096 * 768)], seen_flags
+    print("2Q4V uint8 bundle, 32768 budget, metadata cache & MISSING_IMAGE_DATA retry passed")
+
+
 if __name__ == "__main__":
     test_encode_prompt_template_stability()
     test_cache_diff_qgp5()
+    test_uint8_bundle_meta_cache_and_retry()
     print("All unified_kv_unit tests passed")

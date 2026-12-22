@@ -139,9 +139,11 @@ def interfaces():
     outputs = []
     include_eos = True
     budgets = []
+    seen_ids = []
 
     def generate(job, ids, *args, **kwargs):
         budgets.append(job.need - job.length)
+        seen_ids.append(list(ids))
         job.cached = len(ids) - 50
         yield from enc.tok.encode(outputs.pop(0), add_special_tokens=False).ids
         if include_eos:
@@ -158,9 +160,10 @@ def interfaces():
     )
 
     def call(**options):
+        messages = options.pop("messages", [dict(role="user", content=" a" * 3072)])
         req = dict(
             model=api.MODEL,
-            messages=[dict(role="user", content=" a" * 3072)],
+            messages=messages,
             **options,
         )
         h = object.__new__(api.Handler)
@@ -254,6 +257,47 @@ def interfaces():
         before = len(budgets)
         outputs.append("already visible<tool_call>broken</tool_call>")
         assert call(tools=tools)[0] == 422 and len(budgets) == before + 1
+
+        # Thinking-only output and multimodal requests must still trigger repair retry
+        # with the exact parse_call failure reason included in the retry prompt.
+        bad = "let me check</think><tool_call><function=bogus></function></tool_call>"
+        good = "fixed</think>" + valid
+        for stream in (True, False):
+            before = len(budgets)
+            outputs.extend([bad, good])
+            status, result = call(
+                stream=stream,
+                stream_options=dict(include_usage=True),
+                reasoning_effort="high",
+                tools=tools,
+            )
+            assert status == 200 and len(budgets) == before + 2
+            retry_text = enc.tok.decode(seen_ids[-1], skip_special_tokens=False)
+            assert "Unknown tool 'bogus'" in retry_text
+            if not stream:
+                msg = result["choices"][0]["message"]
+                assert msg["reasoning_content"] == "fixed"
+                assert msg["tool_calls"][0]["function"]["name"] == "f"
+
+        import base64
+        from PIL import Image
+        buf = io.BytesIO()
+        Image.new("RGB", (64, 64), (10, 20, 30)).save(buf, format="PNG")
+        img_url = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+        mm_messages = [dict(role="user", content=[
+            dict(type="image_url", image_url=dict(url=img_url)),
+            dict(type="text", text="describe and call"),
+        ])]
+        before = len(budgets)
+        outputs.extend([bad, good])
+        status, result = call(
+            messages=mm_messages,
+            reasoning_effort="high",
+            tools=tools,
+        )
+        assert status == 200 and len(budgets) == before + 2
+        assert seen_ids[-1].count(248056) == seen_ids[-2].count(248056) == 64
+        assert "Unknown tool 'bogus'" in enc.tok.decode(seen_ids[-1], skip_special_tokens=False)
 
         # An output limit in the middle of a group must not expose its first call.
         include_eos = False
