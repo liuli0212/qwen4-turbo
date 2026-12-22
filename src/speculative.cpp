@@ -78,7 +78,8 @@ SpeculativeStats DFlash2Engine::generate(Qwen4Engine& target,
                                          std::function<void(int)> on_token,
                                          bool reuse,
                                          const std::atomic<bool>* cancel,
-                                         const CacheRequest& request) {
+                                         const CacheRequest& request,
+                                         const std::vector<VisionImageInput>& images) {
     const int original_length = request.original_length;
     if (original_length < 0 || original_length > int(prompt_ids.size()))
         throw std::invalid_argument("Bad resume boundary");
@@ -100,12 +101,18 @@ SpeculativeStats DFlash2Engine::generate(Qwen4Engine& target,
         if (on_token) on_token(token);
     };
 
-    auto pre = reuse ? target.prefill_cached(prompt_ids, st.cached_tokens, max_new_tokens, sample, cancel, request)
+    auto pre = reuse ? target.prefill_cached(prompt_ids, st.cached_tokens, max_new_tokens, sample, cancel, request, images)
                      : target.forward_greedy(prompt_ids, nullptr, true, sample);
     st.prefill_tokens = std::max(0, target.current_pos() - st.cached_tokens);
     st.prefill_wall_ms = ms(Clock::now() - start);
     st.prefill_gpu_ms = pre.gpu_ms;
     st.ssd_restore_ms = pre.ssd_restore_ms;
+    st.vision_ms = pre.vision_ms;
+    st.images_total = pre.images_total;
+    st.images_skipped_by_kv = pre.images_skipped_by_kv;
+    st.vision_encoder_calls = pre.vision_encoder_calls;
+    st.vision_lru_hits = pre.vision_lru_hits;
+    st.vision_gpu_encodes = pre.vision_gpu_encodes;
     if (cancelled()) return st;
     int bonus = sampler.next(pre.next_token, logits());
     emit(bonus);

@@ -35,13 +35,14 @@ int main() {
     const std::time_t now = std::time(nullptr);
     const std::time_t ten_days_ago = now - 10 * 86400;
 
+    const auto v8 = [&](char tag) { return root / ("v8-" + std::string(64,tag)); };
     const auto v7 = [&](char tag) { return root / ("v7-" + std::string(64,tag)); };
     const std::string digest(64,'a');
-    const auto active=v7('a'), fresh_v7=v7('b'), locked_v7=v7('c'), foreign_v7=v7('d');
-    const auto stale_v6=root/"v6-9897660301909928090", stale_v7=v7('e');
-    const auto missing_lock=v7('f'), short_name=root/"v1-abc", monitor_dir=root/".monitor";
-    const auto linked=v7('1'), bad_index=v7('2'), unknown=v7('3'), bad_lock=v7('4');
-    for (const auto& d : {stale_v6,stale_v7,fresh_v7,locked_v7,foreign_v7,monitor_dir,
+    const auto active=v8('a'), fresh_v8=v8('b'), locked_v8=v8('c'), foreign_v8=v8('d');
+    const auto stale_v6=root/"v6-9897660301909928090", stale_v7=v7('e'), stale_v8=v8('e');
+    const auto missing_lock=v8('f'), short_name=root/"v1-abc", monitor_dir=root/".monitor";
+    const auto linked=v8('1'), bad_index=v8('2'), unknown=v8('3'), bad_lock=v8('4');
+    for (const auto& d : {stale_v6,stale_v7,stale_v8,fresh_v8,locked_v8,foreign_v8,monitor_dir,
                           missing_lock,short_name,linked,bad_index,unknown,bad_lock}) {
         fs::create_directories(d);
         if (d!=missing_lock && d!=bad_lock)
@@ -51,16 +52,16 @@ int main() {
         write_dummy(d/("256-"+digest+".idx"),"idx",ten_days_ago);
         write_dummy(d/(digest+".kv.tmp"),"tmp",ten_days_ago);
     }
-    write_dummy(fresh_v7/(digest+".kv"),"kv",now-60);
-    write_dummy(foreign_v7/"notes.tmp","keep",ten_days_ago);
+    write_dummy(fresh_v8/(digest+".kv"),"kv",now-60);
+    write_dummy(foreign_v8/"notes.tmp","keep",ten_days_ago);
     write_dummy(unknown/"other.kv","keep",ten_days_ago);
     write_dummy(bad_index/("999999-"+digest+".idx"),"keep",ten_days_ago);
     fs::create_symlink(stale_v6/".lock",bad_lock/".lock");
-    fs::create_symlink(foreign_v7/"notes.tmp",linked/(std::string(64,'b')+".state"));
-    fs::create_directory_symlink(foreign_v7,v7('5'));
+    fs::create_symlink(foreign_v8/"notes.tmp",linked/(std::string(64,'b')+".state"));
+    fs::create_directory_symlink(foreign_v8,v8('5'));
     for (const auto& d:fs::directory_iterator(root))
         if (!d.is_symlink()) set_mtime(d.path(),ten_days_ago);
-    int held_fd = ::open((locked_v7 / ".lock").c_str(), O_RDWR | O_NOFOLLOW);
+    int held_fd = ::open((locked_v8 / ".lock").c_str(), O_RDWR | O_NOFOLLOW);
     assert(held_fd>=0 && flock(held_fd,LOCK_EX|LOCK_NB)==0);
     fs::create_directories(active);
     for (const auto* name:{"notes.tmp","other.idx","data.state","blob.kv"})
@@ -75,11 +76,11 @@ int main() {
         assert(s.enabled);
         s.flush();
 
-        assert(!fs::exists(stale_v6) && !fs::exists(stale_v7));
-        for (const auto& d:{fresh_v7,locked_v7,foreign_v7,monitor_dir,missing_lock,
+        assert(!fs::exists(stale_v6) && !fs::exists(stale_v7) && !fs::exists(stale_v8));
+        for (const auto& d:{fresh_v8,locked_v8,foreign_v8,monitor_dir,missing_lock,
                              short_name,linked,bad_index,unknown,bad_lock})
             assert(fs::exists(d/(digest+".kv")));
-        assert(fs::is_symlink(v7('5')) && fs::exists(foreign_v7/"notes.tmp"));
+        assert(fs::is_symlink(v8('5')) && fs::exists(foreign_v8/"notes.tmp"));
         for (const auto* name:{"notes.tmp","other.idx","data.state","blob.kv"})
             assert(fs::exists(active/name));
         assert(!fs::exists(missing_lock/".lock"));
@@ -127,10 +128,58 @@ int main() {
         assert(s.exists(dA));
         assert(!s.exists(dB));
         assert(s.exists(dC));
+
+        // 3. Test QGP5 multimodal manifests: spans survive collect(), hash-isolated,
+        //    empty spans match pure-text filename, and malformed spans are rejected.
+        s.cap = 1ULL << 20;
+        std::vector<int> idsVis(256, 7);
+        const std::vector<q4t::ImageSpan> spans1 = {
+            q4t::ImageSpan{0x123456789abcdef0ULL, 10, 4, 6, 0},
+            q4t::ImageSpan{0xfedcba9876543210ULL, 50, 8, 8, 0},
+        };
+        const std::vector<q4t::ImageSpan> spans2 = {
+            q4t::ImageSpan{0x9999999999999999ULL, 10, 4, 6, 0},
+            q4t::ImageSpan{0xfedcba9876543210ULL, 50, 8, 8, 0},
+        };
+        // Empty spans must produce the exact same filename as pure-text index()
+        assert(s.index(idsVis.data(), 256) == s.index(idsVis.data(), 256, {}));
+        assert(s.index(idsVis.data(), 256, spans1) != s.index(idsVis.data(), 256, {}));
+        assert(s.index(idsVis.data(), 256, spans1) != s.index(idsVis.data(), 256, spans2));
+
+        auto lV = s.begin_stage();
+        auto dV = s.stage(Store::Bytes(4096, 44), lV);
+        auto tV = s.publish(idsVis, 256, 42, {dV}, Store::Bytes(4096, 4), std::move(lV), spans1);
+        s.flush();
+        assert(tV->load() == 256);
+
+        const fs::path idxV = s.index(idsVis.data(), 256, spans1);
+        assert(fs::exists(idxV));
+        assert(fs::file_size(idxV) == Store::index_size(256, 2));
+
+        // Trigger collect() explicitly -> multimodal index MUST NOT be deleted!
+        s.schedule([&]{ s.collect(); });
+        s.flush();
+        assert(fs::exists(idxV) && s.exists(dV));
+
+        Store::Manifest m;
+        assert(s.manifest(idxV, 256, m, idsVis.data(), &spans1));
+        assert(m.h.image_count == 2 && m.spans == spans1);
+        // Reject when caller expects different spans or empty spans
+        assert(!s.manifest(idxV, 256, m, idsVis.data(), &spans2));
+        assert(!s.manifest(idxV, 256, m, idsVis.data(), nullptr));
+
+        // Reject invalid spans at publish time
+        const std::vector<q4t::ImageSpan> bad_overlap = {
+            q4t::ImageSpan{1, 10, 4, 4, 0},
+            q4t::ImageSpan{2, 12, 4, 4, 0}, // overlaps [10, 14)
+        };
+        auto tBad = s.publish(idsVis, 256, 42, {dV}, Store::Bytes(4096, 5), {}, bad_overlap);
+        s.flush();
+        assert(tBad->load() == 0);
     }
 
     close(held_fd);
     fs::remove_all(root);
-    std::puts("PageStore LRU touch, debounce and stale namespace pruning passed");
+    std::puts("PageStore v8/QGP5 multimodal manifests, LRU touch, debounce and stale namespace pruning passed");
     return 0;
 }

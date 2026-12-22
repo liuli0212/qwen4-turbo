@@ -60,9 +60,24 @@ struct VisionEncoder::Impl {
     id<MTLBuffer> rc_buf = nil;         // [N_p] int2
     id<MTLBuffer> seg_buf = nil;        // [N_p] int2
 
-    // LRU cache of encoded image embeddings (up to 8 images)
-    std::deque<uint64_t> lru_order;
-    std::unordered_map<uint64_t, std::vector<float>> feat_cache;
+    struct FeatKey {
+        uint64_t hash;
+        uint32_t grid_t, grid_h, grid_w;
+        bool operator==(const FeatKey&) const = default;
+    };
+    struct FeatKeyHash {
+        size_t operator()(const FeatKey& k) const noexcept {
+            uint64_t h = k.hash;
+            uint64_t g = (uint64_t(k.grid_t) << 42) ^ (uint64_t(k.grid_h) << 21) ^ uint64_t(k.grid_w);
+            h ^= g + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            return size_t(h);
+        }
+    };
+
+    // LRU cache of encoded image embeddings keyed by (hash, grid_t, grid_h, grid_w).
+    std::deque<FeatKey> lru_order;
+    std::unordered_map<FeatKey, std::vector<float>, FeatKeyHash> feat_cache;
+    std::vector<float> uncached_feats;
 
     id<MTLBuffer> alloc_buf(size_t bytes) {
         size_t sz = std::max<size_t>(256, (bytes + 255u) & ~size_t(255u));
@@ -206,20 +221,26 @@ void VisionEncoder::ensure_loaded(void* mtl_device, void* mtl_queue,
     }
 }
 
-const std::vector<float>& VisionEncoder::encode_image(const VisionImageInput& img) {
+const std::vector<float>& VisionEncoder::encode_image(const VisionImageInput& img, bool* cache_hit) {
+    const uint32_t expected_merged = img.num_llm_tokens();
+    const Impl::FeatKey key{img.hash, img.grid_t, img.grid_h, img.grid_w};
     if (img.hash != 0) {
-        auto it = impl_->feat_cache.find(img.hash);
-        if (it != impl_->feat_cache.end()) {
-            auto& order=impl_->lru_order;
-            auto hit=std::find(order.begin(), order.end(), img.hash);
-            if (hit!=order.end()) std::rotate(hit,hit+1,order.end());
+        auto it = impl_->feat_cache.find(key);
+        if (it != impl_->feat_cache.end() && it->second.size() == size_t(expected_merged) * 2048u) {
+            auto& order = impl_->lru_order;
+            auto hit = std::find(order.begin(), order.end(), key);
+            if (hit != order.end()) std::rotate(hit, hit + 1, order.end());
+            if (cache_hit) *cache_hit = true;
             return it->second;
         }
     }
+    if (cache_hit) *cache_hit = false;
     @autoreleasepool {
         uint32_t gt = img.grid_t, gh = img.grid_h, gw = img.grid_w;
         uint32_t n_p = gt * gh * gw;
         uint32_t n_merged = gt * (gh / 2u) * (gw / 2u);
+        if (img.patches.size() != size_t(n_p) * 1536u)
+            throw std::invalid_argument("Invalid vision patch buffer size");
         impl_->ensure_scratch(n_p);
 
         std::memcpy(impl_->patch_in_buf.contents, img.patches.data(), size_t(n_p) * 1536u * sizeof(float));
@@ -328,9 +349,21 @@ const std::vector<float>& VisionEncoder::encode_image(const VisionImageInput& im
             std::memcpy(&feats[i], &r, 4);
         }
 
-        uint64_t key = img.hash ? img.hash : 1ULL;
+        if (img.hash == 0) {
+            impl_->uncached_feats = std::move(feats);
+            return impl_->uncached_feats;
+        }
+        auto existing = impl_->feat_cache.find(key);
+        if (existing != impl_->feat_cache.end()) {
+            existing->second = std::move(feats);
+            auto& order = impl_->lru_order;
+            auto pos = std::find(order.begin(), order.end(), key);
+            if (pos != order.end()) std::rotate(pos, pos + 1, order.end());
+            else order.push_back(key);
+            return existing->second;
+        }
         if (impl_->feat_cache.size() >= 8) {
-            uint64_t ev = impl_->lru_order.front();
+            Impl::FeatKey ev = impl_->lru_order.front();
             impl_->lru_order.pop_front();
             impl_->feat_cache.erase(ev);
         }

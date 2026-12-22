@@ -2,6 +2,7 @@
 #import <Metal/Metal.h>
 
 #include "engine.hpp"
+#include "mrope_positions.hpp"
 #include "page_store.hpp"
 #include "cold_kv.hpp"
 #include "kv_growth.hpp"
@@ -275,6 +276,7 @@ struct Qwen4Engine::Impl {
     struct Branch {
         std::vector<QsaCache> kv;
         std::vector<int> prefix;
+        std::vector<ImageSpan> images;
         std::deque<Snapshot> points;
         uint64_t uid = 0;
         int dflash_valid_pos = 0;
@@ -306,7 +308,6 @@ struct Qwen4Engine::Impl {
     PageStore store;
     std::array<Branch, slot::count> branches;
     int active = slot::primary;
-    int return_slot = -1;
     slot::Policy policy{0, 32768};
     uint64_t next_branch_uid = 0;
     Branch& current() { return branches[active]; }
@@ -349,14 +350,28 @@ struct Qwen4Engine::Impl {
 
     id<MTLBuffer> page_table = nil;
     id<MTLBuffer> positions = nil;
+    MRopePositionTracker pos_tracker;
+    std::string model_dir, vision_shader_path;
     VisionEncoder vision;
-    std::vector<uint64_t> image_key;
     id<MTLBuffer> vis_features = nil, vis_indices = nil;
     id<MTLComputePipelineState> scatter = nil;
     int first_image = 0, last_image = 0;
 
+    struct PreparedVision {
+        id<MTLBuffer> features = nil;
+        id<MTLBuffer> indices = nil;
+        int first_image = 0;
+        int last_image = 0;
+        double vision_ms = 0.0;
+        int images_total = 0;
+        int images_skipped_by_kv = 0;
+        int vision_encoder_calls = 0;
+        int vision_lru_hits = 0;
+        int vision_gpu_encodes = 0;
+    };
+
     void inject_images(id<MTLComputeCommandEncoder> enc, uint32_t T, int start) {
-        if (image_key.empty() || start >= last_image || start + int(T) <= first_image) return;
+        if (!vis_features || !vis_indices || start >= last_image || start + int(T) <= first_image) return;
         [enc setComputePipelineState:scatter];
         [enc setBuffer:vis_features offset:0 atIndex:0];
         [enc setBuffer:vis_indices offset:size_t(start)*sizeof(int) atIndex:1];
@@ -368,11 +383,59 @@ struct Qwen4Engine::Impl {
 
     void reset_positions(int capacity) {
         if (!positions) positions = alloc_buf(size_t(capacity)*16);
-        auto p = static_cast<int*>(positions.contents);
-        for (int i=0;i<capacity;++i) {
-            p[i*4]=p[i*4+1]=p[i*4+2]=i;
-            p[i*4+3]=0;
+        pos_tracker.reset(static_cast<int*>(positions.contents), capacity);
+    }
+
+    void rebuild_positions(const std::vector<ImageSpan>& spans, int total_len) {
+        pos_tracker.rebuild(static_cast<int*>(positions.contents), spans, total_len);
+    }
+
+    PreparedVision prepare_new_images(const std::vector<ImageSpan>& req_spans,
+                                      const std::vector<VisionImageInput>& images,
+                                      int reused, int length) {
+        PreparedVision out;
+        out.images_total = int(req_spans.size());
+        size_t new_vis_tokens = 0;
+        for (const auto& s : req_spans) {
+            if (int(s.end()) <= reused) {
+                ++out.images_skipped_by_kv;
+            } else {
+                new_vis_tokens += s.token_count();
+            }
         }
+        if (new_vis_tokens == 0) return out;
+
+        const auto t0 = std::chrono::steady_clock::now();
+        vision.ensure_loaded((__bridge void*)dev, (__bridge void*)queue, model_dir, vision_shader_path);
+        if (!scatter) scatter = make_pipe("scatter_vision_embed_tile4");
+        out.features = alloc_buf(new_vis_tokens * 2048u * sizeof(float));
+        out.indices = alloc_buf(size_t(length) * sizeof(int));
+        int* idx = static_cast<int*>(out.indices.contents);
+        std::fill_n(idx, length, -1);
+
+        out.first_image = length;
+        out.last_image = 0;
+        int row_idx = 0;
+        for (size_t k = 0; k < req_spans.size(); ++k) {
+            const auto& s = req_spans[k];
+            if (int(s.end()) <= reused) continue;
+            bool lru_hit = false;
+            const auto& vals = vision.encode_image(images[k], &lru_hit);
+            ++out.vision_encoder_calls;
+            if (lru_hit) ++out.vision_lru_hits;
+            else ++out.vision_gpu_encodes;
+            const uint32_t tc = s.token_count();
+            if (vals.size() != size_t(tc) * 2048u)
+                throw std::runtime_error("Bad image features");
+            std::memcpy(static_cast<float*>(out.features.contents) + size_t(row_idx) * 2048u,
+                        vals.data(), vals.size() * sizeof(float));
+            out.first_image = std::min(out.first_image, int(s.start));
+            out.last_image = std::max(out.last_image, int(s.end()));
+            for (uint32_t p = s.start; p < s.end(); ++p) idx[p] = row_idx++;
+        }
+        out.vision_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t0).count();
+        return out;
     }
     size_t max_rows = 4096;
     uint32_t qsa_scores_cap_blocks = 0;
@@ -418,6 +481,54 @@ struct Qwen4Engine::Impl {
         }
     }
 
+    void invalidate_current_branch() {
+        auto& branch = current();
+        // A failed restore can fall back to prefill within this same request.
+        const bool transient = branch.transient;
+        const int anchor = branch.prompt_anchor;
+        discard(branch);
+        branch.transient = transient;
+        branch.prompt_anchor = anchor;
+        branch.kv.resize(qsa_count());
+        pending.clear();
+        cur_pos = 0;
+        dflash_cap_end_pos = -1;
+    }
+
+    // Ensure K/V buffers are allocated and writable before SSD overwrite,
+    // clearing any INT8 cold-packed state left by pack_idle().
+    // Callers performing a destructive restore must hold a rollback/invalidation guard.
+    void ensure_writable_kv_pages(int needed_tokens) {
+        const uint32_t new_blocks = kv::score_blocks(qsa_scores_cap_blocks, needed_tokens, policy.limit(active));
+        if (new_blocks > qsa_scores_cap_blocks) {
+            qsa_scores_buf = alloc_buf(max_rows * size_t(new_blocks) * sizeof(uint16_t));
+            qsa_scores_cap_blocks = new_blocks;
+        }
+        for (auto& lc : current().kv) {
+            const uint32_t new_pages = kv::pages(lc.cap_pages, needed_tokens, policy.limit(active));
+            if (new_pages == lc.cap_pages && lc.k_cache && lc.v_cache && lc.ik_cache && lc.iblk_cache) {
+                lc.cold_k = ColdKV{};
+                lc.cold_v = ColdKV{};
+                continue;
+            }
+            @autoreleasepool {
+                id<MTLBuffer> nk    = alloc_buf(size_t(new_pages) * K_PAGE_BYTES);
+                id<MTLBuffer> nv    = alloc_buf(size_t(new_pages) * K_PAGE_BYTES);
+                id<MTLBuffer> nik   = alloc_buf(size_t(new_pages) * IK_PAGE_BYTES);
+                id<MTLBuffer> niblk = alloc_buf(size_t(new_pages) * IBLK_PAGE_BYTES);
+                lc.cold_k = ColdKV{};
+                lc.cold_v = ColdKV{};
+                lc.k_cache    = nk;
+                lc.v_cache    = nv;
+                lc.ik_cache   = nik;
+                lc.iblk_cache = niblk;
+                lc.cap_pages  = new_pages;
+                lc.built_blocks = 0;
+            }
+        }
+        current().approximate = false;
+    }
+
     void discard(Branch& branch) {
         store.abandon(branch.lease);
         branch = Branch{};
@@ -432,44 +543,28 @@ struct Qwen4Engine::Impl {
         pending.clear();
     }
 
-    // Vision has its own temporary slot and never displaces a text conversation.
-    void leave_vision() {
-        if (active != slot::vision) return;
-        discard(current());
-        switch_to(return_slot);
-        return_slot = -1;
-        image_key.clear();
-        vis_features = nil;
-        vis_indices = nil;
-        reset_positions(policy.capacity);
-    }
-
-    void select_branch(const std::vector<int>& ids, int budget, const CacheRequest& request) {
-        if (active == slot::vision) {
-            if (request.reserved_slot >= 0)
-                throw std::logic_error("Cannot reserve text slot for image");
-        } else {
-            const auto [source, destination] = policy.select(branches, ids, budget, request);
-            switch_to(source);
-            if (source != destination) {
-                // Only promotion moves ownership. The recurrent state stays valid.
-                discard(branches[destination]);
-                std::swap(branches[source], branches[destination]);
-                active = destination;
-            }
+    void apply_plan(const slot::Policy::Selection& sel) {
+        switch_to(sel.source);
+        if (sel.source != sel.destination) {
+            // Only promotion moves ownership. The recurrent state stays valid.
+            discard(branches[sel.destination]);
+            std::swap(branches[sel.source], branches[sel.destination]);
+            active = sel.destination;
         }
     }
 
     // Invalidate descendants before any writes to the shared prefix.
-    int rewind_branch(const std::vector<int>& tokens) {
+    int rewind_branch(const std::vector<int>& tokens, const std::vector<ImageSpan>& req_spans) {
         auto& branch = current();
-        const int common = slot::common_prefix(tokens, branch.prefix);
+        const int common = slot::common_multimodal_prefix(branch.prefix, branch.images, tokens, req_spans);
         auto& points = branch.points;
         while (!points.empty() && points.back().pos > common) {
             release_snap(std::move(points.back()));
             points.pop_back();
         }
         const int pos = points.empty() ? 0 : points.back().pos;
+        branch.prefix.resize(pos);
+        branch.images = slot::spans_before(branch.images, pos);
         auto& groups = branch.disk_groups;
         groups.resize(std::min(groups.size(), size_t(pos / PageStore::group)));
         if (pos < branch.saved_pos) branch.saved_pos = 0;
@@ -484,6 +579,7 @@ struct Qwen4Engine::Impl {
         const size_t old = size_t((pos - 8192) / 256) * 256 * 512;
         const size_t total = size_t((pos + 255) / 256) * 256 * 512;
         for (auto& lc : branch.kv) {
+            if (!lc.k_cache || !lc.v_cache) continue;
             lc.cold_k.pack((const uint16_t*)lc.k_cache.contents, old, total);
             lc.k_cache = nil;
             lc.cold_v.pack((const uint16_t*)lc.v_cache.contents, old, total);
@@ -496,10 +592,12 @@ struct Qwen4Engine::Impl {
         for (auto& lc : current().kv) {
             if (lc.cold_k.codes.empty()) continue;
             const size_t bytes = lc.cap_pages * K_PAGE_BYTES;
-            lc.k_cache = alloc_buf(bytes);
-            lc.cold_k.unpack((uint16_t*)lc.k_cache.contents, bytes / 2);
-            lc.v_cache = alloc_buf(bytes);
-            lc.cold_v.unpack((uint16_t*)lc.v_cache.contents, bytes / 2);
+            id<MTLBuffer> nk = alloc_buf(bytes);
+            id<MTLBuffer> nv = alloc_buf(bytes);
+            lc.cold_k.unpack((uint16_t*)nk.contents, bytes / 2);
+            lc.cold_v.unpack((uint16_t*)nv.contents, bytes / 2);
+            lc.k_cache = nk;
+            lc.v_cache = nv;
         }
     }
 
@@ -599,7 +697,6 @@ struct Qwen4Engine::Impl {
 
     std::string cache_namespace;
     std::string ssd_cache_dir() const {
-        if (!image_key.empty()) return {};
         const char* env = std::getenv("Q4_CACHE_DIR");
         if (env && *env) return std::string(env) + "/" + cache_namespace;
         return {}; // The API enables persistence by passing a private directory.
@@ -1432,12 +1529,17 @@ Qwen4Engine::~Qwen4Engine() {
 }
 int Qwen4Engine::current_pos() const { return impl_->cur_pos; }
 
-void Qwen4Engine::load(const std::string& model_dir, const std::string& shader_path, int max_seq_len) {
+void Qwen4Engine::load(const std::string& model_dir, const std::string& shader_path,
+                       int max_seq_len, const std::string& vision_shader_path) {
     @autoreleasepool {
         cfg_.max_seq_len = impl_->policy.capacity = max_seq_len;
         if (const char* value = std::getenv("Q4_SECONDARY_LIMIT"))
             impl_->policy.secondary_limit = std::clamp(std::atoi(value), 32768, 524288);
         namespace fs = std::filesystem;
+        impl_->model_dir = model_dir;
+        impl_->vision_shader_path = vision_shader_path.empty()
+            ? (fs::path(shader_path).parent_path() / "vision.metal").string()
+            : vision_shader_path;
         std::string signature = fs::canonical(model_dir).string();
         std::vector<std::string> shards;
         for (const auto& f : fs::directory_iterator(model_dir)) {
@@ -1446,13 +1548,17 @@ void Qwen4Engine::load(const std::string& model_dir, const std::string& shader_p
         }
         std::sort(shards.begin(),shards.end());
         for (const auto& shard : shards) signature += shard;
-        // Change this ABI tag when token semantics, recurrent state or KV
-        // layouts change. Hash the actual target shader as well as the model.
+        // Change this ABI tag when token semantics, recurrent state, vision
+        // preprocessing or KV layouts change. Hash both target and vision shaders.
         std::ifstream shader_file(shader_path, std::ios::binary);
         if (!shader_file) throw std::runtime_error("Missing target shader");
-        signature += "|qsa-bf16-state-f32-v7|";
+        signature += "|qsa-bf16-state-f32-v8|";
         signature.append(std::istreambuf_iterator<char>(shader_file),std::istreambuf_iterator<char>());
-        impl_->cache_namespace = "v7-" + PageStore::hex(PageStore::hash(signature.data(), signature.size()));
+        std::ifstream vision_file(impl_->vision_shader_path, std::ios::binary);
+        if (!vision_file) throw std::runtime_error("Missing vision shader");
+        signature += "|vision-preproc-v1|";
+        signature.append(std::istreambuf_iterator<char>(vision_file),std::istreambuf_iterator<char>());
+        impl_->cache_namespace = "v8-" + PageStore::hex(PageStore::hash(signature.data(), signature.size()));
         impl_->store.open(impl_->ssd_cache_dir());
         const char* env = std::getenv("Q4_CHUNK");
         cfg_.max_batch_tokens = std::clamp(env ? std::atoi(env) : 4096, 2048, 8192);
@@ -1728,69 +1834,6 @@ void Qwen4Engine::load(const std::string& model_dir, const std::string& shader_p
     }
 }
 
-void Qwen4Engine::set_images(const std::vector<int>& tokens, const std::vector<VisionImageInput>& images,
-                              const std::string& model_dir, const std::string& shader_path) {
-    auto& x = *impl_;
-    x.wait_pending_rollback();
-    if (images.empty()) { x.leave_vision(); return; }
-    if (tokens.size() > size_t(cfg_.max_seq_len)) throw std::invalid_argument("Image context overflow");
-    std::vector<uint64_t> key;
-    int total = 0;
-    for (const auto& img : images) {
-        key.push_back(img.hash);
-        key.push_back(uint64_t(img.grid_h)<<32 | img.grid_w);
-        total += img.num_llm_tokens();
-    }
-    for (int i=0; i<int(tokens.size()); ++i) if (tokens[i]==248056) key.push_back(i);
-    if (key.size() != images.size()*2 + total) throw std::invalid_argument("Image pad count mismatch");
-    if (key == x.image_key) return;
-    // Validate and encode all images into temporary buffers BEFORE mutating
-    // the active branch or image_key so errors never leave partial state.
-    x.vision.ensure_loaded(metal_device(),metal_queue(),model_dir,shader_path);
-    if (!x.scatter) x.scatter = x.make_pipe("scatter_vision_embed_tile4");
-    id<MTLBuffer> new_vis_features = x.alloc_buf(size_t(total)*2048*sizeof(float));
-    id<MTLBuffer> new_vis_indices = x.alloc_buf(size_t(cfg_.max_seq_len)*sizeof(int));
-    std::vector<int> new_pos(size_t(cfg_.max_seq_len)*4, 0);
-    auto idx = static_cast<int*>(new_vis_indices.contents);
-    std::fill_n(idx,cfg_.max_seq_len,-1);
-    int i=0, next=0, row=0;
-    int first_img = cfg_.max_seq_len;
-    auto text_pos = [&]() {
-        new_pos[4*i]=new_pos[4*i+1]=new_pos[4*i+2]=next++;
-        ++i;
-    };
-    for (const auto& img : images) {
-        while (i<int(tokens.size()) && tokens[i]!=248056) text_pos();
-        first_img = std::min(first_img,i);
-        const auto& vals = x.vision.encode_image(img);
-        int h=int(img.grid_h)/2, w=int(img.grid_w)/2;
-        if (vals.size()!=size_t(h*w)*2048) throw std::runtime_error("Bad image features");
-        std::memcpy(static_cast<float*>(new_vis_features.contents)+size_t(row)*2048, vals.data(),vals.size()*sizeof(float));
-        for (int r=0;r<h;++r) for(int c=0;c<w;++c) {
-            if (i>=int(tokens.size()) || tokens[i]!=248056) throw std::invalid_argument("Bad image placement");
-            new_pos[i*4]=next; new_pos[i*4+1]=next+r; new_pos[i*4+2]=next+c;
-            idx[i++]=row++;
-        }
-        next+=std::max(h,w);
-    }
-    int last_img=i;
-    while (i<cfg_.max_seq_len) text_pos();
-
-    // Commit atomically after all validation and encoding succeeded.
-    if (x.active != slot::vision) {
-        x.return_slot = x.active;
-        x.switch_to(slot::vision);
-    }
-    // A changed image invalidates only the transient branch.
-    reset_cache();
-    x.image_key = std::move(key);
-    x.vis_features = new_vis_features;
-    x.vis_indices = new_vis_indices;
-    x.first_image = first_img;
-    x.last_image = last_img;
-    std::memcpy(x.positions.contents, new_pos.data(), new_pos.size()*sizeof(int));
-}
-
 void Qwen4Engine::reset_cache() {
     auto& x = *impl_;
     x.wait_pending_rollback();
@@ -1805,6 +1848,7 @@ void Qwen4Engine::reset_cache() {
     branch.dflash_valid_pos = 0;
     branch.disk_groups.clear();
     branch.prefix.clear();
+    branch.images.clear();
     for (auto& lc : branch.kv) {
         if (!lc.cold_k.codes.empty()) lc = QsaCache{};
         lc.built_blocks = 0;
@@ -1832,7 +1876,7 @@ void Qwen4Engine::persist_cache() {
     auto& x = *impl_;
     x.wait_pending_rollback();
     auto& branch = x.current();
-    if (branch.points.empty() || branch.transient || x.active == slot::vision) return;
+    if (branch.points.empty() || branch.transient) return;
     // Protect the input and committed suffix even when SSD caching is off.
     branch.points.back().turn_boundary = true;
     if (auto* anchor = branch.point_at(branch.prompt_anchor)) anchor->turn_boundary = true;
@@ -1842,21 +1886,19 @@ void Qwen4Engine::persist_cache() {
 void Qwen4Engine::pack_idle() {
     auto& x = *impl_;
     x.wait_pending_rollback();
-    x.leave_vision();
-    for (int i = 0; i < slot::text_count; ++i) x.pack_idle(x.branches[i]);
+    for (int i = 0; i < slot::count; ++i) x.pack_idle(x.branches[i]);
     report_store();
 }
 
 bool Qwen4Engine::maintenance(bool trim, int spacing) {
     auto& x = *impl_;
     x.wait_pending_rollback();
-    if (trim || spacing != 0) x.leave_vision();
     if (spacing < 0) spacing = x.store.idle_stride;
     bool ok = true;
     if (x.store.enabled && spacing > 0) {
         // Prioritize the active conversation under a tight SSD quota.
         ok = x.save_idle(x.current(), spacing);
-        for (int i = 0; i < slot::text_count; ++i) {
+        for (int i = 0; i < slot::count; ++i) {
             if (i == x.active || x.branches[i].points.empty()) continue;
             if (!x.save_idle(x.branches[i], spacing)) ok = false;
         }
@@ -1866,6 +1908,7 @@ bool Qwen4Engine::maintenance(bool trim, int spacing) {
         for (auto& branch : x.branches) x.discard(branch);
         x.switch_to(slot::primary);
         reset_cache();
+        x.rebuild_positions({}, 0);
         x.snap_pool.clear();
         x.current().kv.resize(x.qsa_count());
         for (auto& lc : x.current().kv) x.init_qsa_layer_pages(lc, 4);
@@ -1878,7 +1921,7 @@ bool Qwen4Engine::maintenance(bool trim, int spacing) {
 
 bool Qwen4Engine::reclaim_slot(int index) {
     auto& x = *impl_;
-    if (!slot::is_text(index) || index == x.active || x.active == slot::vision)
+    if (!slot::is_valid(index) || index == x.active)
         return false;
     auto& branch = x.branches[index];
     if (branch.kv.empty()) return false;
@@ -1919,24 +1962,66 @@ void Qwen4Engine::record_commit(const std::vector<int>& tokens, int count, int n
 
 StepResult Qwen4Engine::prefill_cached(const std::vector<int>& tokens, int& reused, int budget,
                                         bool want_logits, const std::atomic<bool>* cancel,
-                                        const CacheRequest& request) {
+                                        const CacheRequest& request,
+                                        const std::vector<VisionImageInput>& images) {
     auto& x = *impl_;
     x.wait_pending_rollback();
+
+    // --- Phase 1: Read-only validation, planning, SSD probe & non-destructive vision encode ---
+    if (tokens.empty() || budget < 0 || tokens.size() > size_t(cfg_.max_seq_len) ||
+        tokens.size() + size_t(budget) > size_t(cfg_.max_seq_len))
+        throw std::invalid_argument("Empty input or sequence exceeds --max-seq");
+    for (int tok : tokens)
+        if (tok < 0 || tok >= cfg_.vocab_size) throw std::invalid_argument("Token outside vocabulary");
+
+    const int length = int(tokens.size());
+    const auto req_spans = parse_image_spans(tokens, images, cfg_.max_seq_len);
+    const auto plan = x.policy.plan(x.branches, tokens, req_spans, budget, request);
+
+    const auto& src_branch = x.branches[plan.source];
+    const bool will_protect_parent = request.transient && std::any_of(
+        src_branch.points.begin(), src_branch.points.end(),
+        [&](const Impl::Snapshot& s) { return s.turn_boundary && s.pos <= plan.mem_pos; });
+    const bool ssd_could_skip_image = !req_spans.empty() && std::any_of(
+        req_spans.begin(), req_spans.end(),
+        [&](const ImageSpan& s) { return int(s.end()) > plan.mem_pos; });
+    const int ssd_pos = (!will_protect_parent && ssd_could_skip_image)
+        ? x.probe_ssd_checkpoint(tokens, req_spans, plan.mem_pos)
+        : 0;
+    const int planned_reused = std::max(plan.mem_pos, ssd_pos);
+    auto prepared = x.prepare_new_images(req_spans, images, planned_reused, length);
+
+    // --- Phase 2: Commit slot switch/promotion, restore, and run span-safe chunked prefill ---
+    struct VisionGuard {
+        Impl& impl;
+        ~VisionGuard() {
+            impl.vis_features = nil;
+            impl.vis_indices = nil;
+            impl.first_image = 0;
+            impl.last_image = 0;
+        }
+    } vis_guard{x};
+
     x.pending.clear();
-    x.select_branch(tokens, budget, request);
+    x.apply_plan(plan);
     auto& branch = x.current();
     branch.transient = request.transient;
     if (branch.transient) x.store.abandon(branch.lease);
     x.settle_save(branch);
     if (cancel) printf("SLOT %d\n", x.active);
-    const int length = int(tokens.size());
     x.input_end = length;
     branch.prompt_anchor = request.prompt_anchor(tokens);
-    const int mem_pos = x.rewind_branch(tokens);
+    for (const auto& s : req_spans) {
+        if (int(s.start) < branch.prompt_anchor && branch.prompt_anchor < int(s.end())) {
+            branch.prompt_anchor = int(s.start);
+            break;
+        }
+    }
+    const int mem_pos = x.rewind_branch(tokens, req_spans);
     StepResult result{};
     const auto start = std::chrono::steady_clock::now();
     // SSD restore replaces all KV pages. A read-only fork must keep its parent.
-    if (!branch.protects_parent() && x.load_ssd_checkpoint(tokens, mem_pos)) {
+    if (!branch.protects_parent() && x.load_ssd_checkpoint(tokens, req_spans, mem_pos)) {
         result.ssd_restore_ms = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - start).count();
     } else if (branch.points.empty()) {
@@ -1947,11 +2032,39 @@ StepResult Qwen4Engine::prefill_cached(const std::vector<int>& tokens, int& reus
         if (x.cur_pos != point.pos) x.transfer(point, false);
         x.cur_pos = point.pos;
         branch.prefix.resize(point.pos);
+        branch.images = slot::spans_before(branch.images, point.pos);
         x.next_id = point.next;
     }
     reused = x.cur_pos;
     branch.dflash_valid_pos = std::min(branch.dflash_valid_pos, reused);
     result.next_token = x.next_id;
+
+    // If SSD load failed after probe succeeded, encode any newly exposed images.
+    if (reused < planned_reused && !req_spans.empty()) {
+        auto extra = x.prepare_new_images(req_spans, images, reused, length);
+        prepared.features = extra.features;
+        prepared.indices = extra.indices;
+        prepared.first_image = extra.first_image;
+        prepared.last_image = extra.last_image;
+        prepared.vision_ms += extra.vision_ms;
+        prepared.images_skipped_by_kv = extra.images_skipped_by_kv;
+        prepared.vision_encoder_calls += extra.vision_encoder_calls;
+        prepared.vision_lru_hits += extra.vision_lru_hits;
+        prepared.vision_gpu_encodes += extra.vision_gpu_encodes;
+    }
+
+    x.vis_features = prepared.features;
+    x.vis_indices = prepared.indices;
+    x.first_image = prepared.first_image;
+    x.last_image = prepared.last_image;
+    result.vision_ms = prepared.vision_ms;
+    result.images_total = prepared.images_total;
+    result.images_skipped_by_kv = prepared.images_skipped_by_kv;
+    result.vision_encoder_calls = prepared.vision_encoder_calls;
+    result.vision_lru_hits = prepared.vision_lru_hits;
+    result.vision_gpu_encodes = prepared.vision_gpu_encodes;
+
+    x.rebuild_positions(req_spans, std::min(length + budget, cfg_.max_seq_len));
 
     auto cancelled = [&] { return cancel && cancel->load(std::memory_order_relaxed); };
     // Reserve the known prompt once, without charging unused output budget.
@@ -1964,16 +2077,44 @@ StepResult Qwen4Engine::prefill_cached(const std::vector<int>& tokens, int& reus
     else if (branch.transient) step = std::min(step, 2048); // yield during long summaries
     auto chunk_end = [&](int pos) {
         const int boundary = pos < branch.prompt_anchor ? branch.prompt_anchor : length;
-        return std::min(pos + step, boundary);
+        int end = std::min(pos + step, boundary);
+        for (const auto& s : req_spans) {
+            if (int(s.start) < end && end < int(s.end())) {
+                end = (int(s.start) > pos) ? int(s.start) : std::min(int(s.end()), boundary);
+                break;
+            }
+        }
+        return end;
     };
     while (x.cur_pos < length) {
-        const int end = chunk_end(x.cur_pos);
-        std::vector<int> chunk(tokens.begin() + x.cur_pos, tokens.begin() + end);
-        auto r = forward_greedy(chunk, nullptr, true, want_logits && end == length);
+        const int prev_pos = x.cur_pos;
+        const int end = chunk_end(prev_pos);
+        std::vector<int> chunk(tokens.begin() + prev_pos, tokens.begin() + end);
+        StepResult r;
+        try {
+            r = forward_greedy(chunk, nullptr, true, want_logits && end == length);
+        } catch (...) {
+            if (!branch.points.empty()) {
+                auto& pt = branch.points.back();
+                x.transfer(pt, false);
+                x.cur_pos = pt.pos;
+                branch.prefix.resize(pt.pos);
+                branch.images = slot::spans_before(branch.images, pt.pos);
+                x.next_id = pt.next;
+                branch.dflash_valid_pos = std::min(branch.dflash_valid_pos, pt.pos);
+            } else {
+                reset_cache();
+            }
+            throw;
+        }
         result.next_token = x.next_id = r.next_token;
         result.gpu_ms += r.gpu_ms;
         result.wall_ms += r.wall_ms;
         branch.prefix.insert(branch.prefix.end(), chunk.begin(), chunk.end());
+        for (const auto& s : req_spans) {
+            if (int(s.start) >= prev_pos && int(s.end()) <= end)
+                branch.images.push_back(s);
+        }
 
         // A short next chunk will need this tail. A pause also needs an exact
         // checkpoint, even when it arrives while staging pages on SSD.

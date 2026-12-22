@@ -110,11 +110,8 @@ def decisions():
     fg = Job(range(200000), 200, False, 0)
     fg.priority = "foreground"
     fg.slot = 0
-    q.remember(fg)
-    hot = Job(range(200017), 200, False, 0)
+    hot = Job(range(500), 200, False, 0)
     hot.priority = "foreground"
-    q.estimate(hot)
-    assert hot.new_tokens < 1024 and hot.preferred == 0
     bg = Job(range(65000), 200, False, 0)
     bg.priority = "background"
     q.active = bg
@@ -130,7 +127,7 @@ def decisions():
     assert q.choose() is hot
     bg.queued -= 12
     assert q.choose() is bg
-    print("Effort, priorities, prefix estimates, admission and aging passed")
+    print("Effort, priorities, admission and aging passed")
 
 
 def interfaces():

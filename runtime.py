@@ -5,7 +5,6 @@ from write_monitor import WriteMonitor
 from collections import deque
 from pathlib import Path
 import ctypes
-import hashlib
 import json
 import os
 import select
@@ -30,19 +29,7 @@ def secondary_limit():
 
 
 CAPACITY = (LIMIT, secondary_limit(), 16384)
-PREFIX_TOKENS = 1024
 CLOCK = time.monotonic
-
-
-def prefix_blocks(ids):
-    # Scheduling hints only. Reuse is always decided by full native comparison.
-    # Keep no conversation content after the job and no hashes in logs.
-    if len(ids) < PREFIX_TOKENS:
-        return ()
-    data = memoryview(array("i", ids))
-    size = PREFIX_TOKENS
-    return tuple(hashlib.blake2s(data[i:i + size], digest_size=12).digest()
-                 for i in range(0, len(data) - size + 1, size))
 
 
 class Job:
@@ -51,14 +38,12 @@ class Job:
         self.priority = "normal"
         self.task = "chat"
         self.transient = False
-        self.blocks = () if visual else prefix_blocks(ids)
-        self.new_tokens = self.length
-        self.preferred = None
         self.need = len(ids) + budget
         self.visual = visual
         self.greedy = temperature == 0
         self.start = self.queued = CLOCK()
         self.slot = None
+        self.pin_mask = 0
         self.cached = None
         self.cancelled = self.stopped = False
         self.anchor = 0
@@ -69,16 +54,6 @@ class Job:
         self.decode_ms = 0.0
         self.decode_tokens = 0
         self.wait = 0
-
-    def available_slot(self, held):
-        # When another job is suspended, try a matching prefix first, then
-        # reserve the smallest free slot that fits the prompt and output.
-        if self.visual:
-            return None
-        for slot in (self.preferred, 2, 1, 0):
-            if slot is not None and slot not in held and self.need <= CAPACITY[slot]:
-                return slot
-        return None
 
     def write_frame(self, pipe, prompt, output, remaining, sampling, images):
         # Mirror the native header order. BASE excludes replayed output,
@@ -92,6 +67,8 @@ class Job:
             fields.append(f"ANCHOR {self.anchor}")
         if self.slot is not None:
             fields.append(f"R {self.slot}")
+        elif self.pin_mask:
+            fields.append(f"PIN {self.pin_mask}")
         count = len(prompt) + len(output)
         fields.append(f"S {remaining} 1 {sampling} @{count}\n")
         pipe.write(" ".join(fields).encode())
@@ -106,8 +83,6 @@ class Job:
         return count
 
     def cache_result(self, restored, errors):
-        if self.visual:
-            return "vision"
         if self.cached:
             return "ssd" if restored else "ram"
         if self.transient:
@@ -151,7 +126,6 @@ class Job:
         return dict(
             prompt=self.length,
             priority=self.priority, task=self.task, transient=self.transient,
-            estimated_new_tokens=self.new_tokens,
             cached=self.cached or 0,
             generated=self.generated,
             decode_tokens=self.decode_tokens,
@@ -168,7 +142,7 @@ class Job:
 
 
 class Queue:
-    """A suspended continuation reserves its slot. Never interleave vision state."""
+    """A suspended continuation reserves its slot. Pin held slots for new requests."""
 
     def __init__(self):
         self.cv = threading.Condition()
@@ -176,33 +150,11 @@ class Queue:
         self.waiting = []
         self.next = None
         self.yields = 0
-        self.prefixes = {}
-
-    def estimate(self, job):
-        # Called once at admission, never in the per-token preemption loop.
-        best = 0
-        for slot, blocks in self.prefixes.items():
-            if job.need > CAPACITY[slot]:
-                continue
-            match = 0
-            for a, b in zip(blocks, job.blocks):
-                if a != b:
-                    break
-                match += PREFIX_TOKENS
-            if match > best:
-                best = match
-                job.preferred = slot
-        job.new_tokens = job.length - best
-        if job.trace is not None and job.trace.jobs[0] is job:
-            job.trace.row["estimated_new_tokens"] = job.new_tokens
-
-    def remember(self, job):
-        if not job.visual and job.slot is not None:
-            with self.cv:
-                self.prefixes[job.slot] = () if job.cancelled else job.blocks
 
     def eligible(self, candidate, held):
-        return candidate.slot is not None or not held or candidate.available_slot(held) is not None
+        if candidate.slot is not None:
+            return True
+        return any(s not in held and candidate.need <= CAPACITY[s] for s in range(len(CAPACITY)))
 
     def choose(self, extra=None):
         held = {j.slot for j in self.waiting if j.slot is not None}
@@ -212,7 +164,7 @@ class Queue:
         def rank(job):
             # Age out both boosts. Time already spent waiting still counts
             # while newer short requests arrive. Resume uses its own clock.
-            cost = 0 if job.generated else min(4, job.new_tokens / 2048)
+            cost = 0 if job.generated else min(4, job.length / 2048)
             bias = {"foreground": 0, "normal": 2, "background": 7}[job.priority]
             return job.queued + cost + bias
 
@@ -226,8 +178,6 @@ class Queue:
                 self.active = None
                 self.yields += 1
                 self.cv.notify_all()
-            else:
-                self.estimate(job)
             job.queued = CLOCK()
             self.waiting.append(job)
             try:
@@ -244,9 +194,7 @@ class Queue:
                 self.next = None
                 self.waiting.remove(job)
                 held = {j.slot for j in self.waiting if j.slot is not None}
-                if held and job.slot is None:
-                    job.slot = job.available_slot(held)
-                    assert job.slot is not None
+                job.pin_mask = 0 if job.slot is not None else sum(1 << s for s in held)
                 self.active = job
                 job.wait += CLOCK() - job.queued
                 job.slices += 1
@@ -272,7 +220,7 @@ class Queue:
                 minimum = 5.0 if job.priority == "foreground" else 2.0
             elif job.priority == "background" and other.priority != "background":
                 minimum = 0.25
-            elif not other.slices and other.new_tokens <= 1024:
+            elif not other.slices and other.length <= 1024:
                 minimum = 0.10 if job.generated and job.slices == 1 else 0.25
             elif job.priority == "normal" and other.priority == "foreground":
                 minimum = 0.25
@@ -448,7 +396,6 @@ class Worker:
         self.mem = 0
         with self.queue.cv:
             self.slot_memory.reset()
-            self.queue.prefixes.clear()
         with self.encoding:
             self.encoder.clear()
 
@@ -619,7 +566,6 @@ class Worker:
                 except OSError:
                     job.cancelled = True
                     break
-            self.queue.remember(job)
             if not job.cancelled:
                 self.completed += 1
                 self.stops += int(job.stopped)
@@ -729,7 +675,6 @@ class Worker:
         if slot is not None:
             with self.queue.cv:
                 if ok:
-                    self.queue.prefixes.pop(slot, None)
                     self.slot_memory.reclaimed += 1
                     self.slot_memory.released_bytes += released
                 else:
@@ -743,8 +688,6 @@ class Worker:
             self.retry_save = CLOCK() + 60
         if trimming:
             self.last_trim = CLOCK()
-            with self.queue.cv:
-                self.queue.prefixes.clear()
             with self.encoding:
                 self.encoder.clear()
             self.trims += 1

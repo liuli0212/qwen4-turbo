@@ -471,7 +471,7 @@ static bool handle_maintenance(Qwen4Engine& eng, const std::string& command, std
     bool ok;
     if (command == "RECLAIM") {
         int index;
-        if (!(input >> index) || !(input >> std::ws).eof() || !slot::is_text(index))
+        if (!(input >> index) || !(input >> std::ws).eof() || !slot::is_valid(index))
             throw std::invalid_argument("Invalid reclaim slot");
         ok = eng.reclaim_slot(index);
         eng.report_store();
@@ -489,18 +489,20 @@ static bool handle_maintenance(Qwen4Engine& eng, const std::string& command, std
     return true;
 }
 
-static void finish_request(Qwen4Engine& eng, const SpeculativeStats& st, double vision_ms) {
+static void finish_request(Qwen4Engine& eng, const SpeculativeStats& st) {
     // A stop string completes the turn. A pause keeps staged pages for resume.
     const int reason = g_cancel.load() ? g_reason.load() : 0;
     if (!reason || reason == SIGURG) eng.persist_cache();
     else if (reason != SIGUSR2) eng.discard_staging();
     eng.report_store();
     if (std::getenv("Q4_PERF_STATS")) {
-        printf("PERF1 %d %d %d %d %d %d %.3f %.3f %.3f %.3f %.3f %.3f\n",
+        printf("PERF1 %d %d %d %d %d %d %.3f %.3f %.3f %.3f %.3f %.3f %d %d %d %d %d\n",
                st.prefill_tokens, st.total_steps, st.draft_proposed, st.draft_accepted,
                st.lookup_proposed, st.lookup_accepted, st.prefill_gpu_ms,
                st.total_draft_gpu_ms, st.total_verify_gpu_ms, st.total_rollback_gpu_ms,
-               vision_ms, st.ssd_restore_ms);
+               st.vision_ms, st.ssd_restore_ms,
+               st.images_total, st.images_skipped_by_kv, st.vision_encoder_calls,
+               st.vision_lru_hits, st.vision_gpu_encodes);
     }
     printf("DONE %d %.3f %.3f %.3f %.2f\n", st.cached_tokens, st.prefill_wall_ms,
            st.total_wall_ms, st.avg_accept_len, phys_footprint_gb());
@@ -531,8 +533,7 @@ static void generate_greedy(Qwen4Engine& eng, const std::vector<int>& pids, int 
             gen, dec_wall, dec_wall ? dec_n * 1000.0 / dec_wall : 0., dec_gpu ? dec_n * 1000.0 / dec_gpu : 0., phys_footprint_gb());
 }
 
-static void generate(Qwen4Engine& eng, DFlash2Engine* draft, const GenerationRequest& req,
-                     bool agent, double vision_ms = 0) {
+static void generate(Qwen4Engine& eng, DFlash2Engine* draft, const GenerationRequest& req, bool agent) {
     const auto& pids = req.tokens;
     const int limit = eng.config().max_seq_len;
     if (req.max_tokens > limit || pids.empty() || pids.size() > size_t(limit - req.max_tokens))
@@ -541,8 +542,8 @@ static void generate(Qwen4Engine& eng, DFlash2Engine* draft, const GenerationReq
 
     std::vector<int> out;
     auto st = draft->generate(eng, pids, req.max_tokens, out, req.sampling, req.stop_on_eos,
-                              false, emit_token, agent, &g_cancel, req.cache);
-    if (agent) return finish_request(eng, st, vision_ms);
+                              false, emit_token, agent, &g_cancel, req.cache, req.images);
+    if (agent) return finish_request(eng, st);
     fprintf(stderr, "[qwen4-turbo] prompt=%zu toks (TTFT=%.1f ms, %.1f tok/s) | gen=%d toks in %.1f ms -> %.1f tok/s (DFlash2 AL=%.2f, block=%.2f, draft=%.2fms, verify=%.2fms, rb=%.2fms) | mem=%.2f GB\n",
             pids.size(), st.prefill_wall_ms, pids.size() * 1000.0 / st.prefill_wall_ms,
             (int)out.size(), st.total_wall_ms, st.tok_per_sec, st.avg_accept_len,
@@ -554,7 +555,7 @@ static void generate(Qwen4Engine& eng, DFlash2Engine* draft, const GenerationReq
 }
 
 static void run_stream(Qwen4Engine& eng, DFlash2Engine* draft, const GenerationRequest& defaults,
-                       bool agent, const std::string& model_dir, const std::string& vision_shader) {
+                       bool agent) {
     if (agent) {
         if (!draft) throw std::invalid_argument("--agent requires DFlash2");
         std::signal(SIGUSR1, interrupt_generation);
@@ -580,11 +581,7 @@ static void run_stream(Qwen4Engine& eng, DFlash2Engine* draft, const GenerationR
             if (!(input >> first) || handle_maintenance(eng, first, input)) continue;
             auto req = read_agent_request(first, input, std::cin, eng.config().max_seq_len);
             InferenceActivity busy;
-            const auto start = std::chrono::steady_clock::now();
-            eng.set_images(req.tokens, req.images, model_dir, vision_shader);
-            const auto elapsed = std::chrono::steady_clock::now() - start;
-            const double vision_ms = req.images.empty() ? 0 : std::chrono::duration<double, std::milli>(elapsed).count();
-            generate(eng, draft, req, true, vision_ms);
+            generate(eng, draft, req, true);
         } catch (const FrameError&) {
             throw; // Cannot realign the stream after a truncated binary frame.
         } catch (const std::exception& e) {
@@ -651,7 +648,7 @@ int main(int argc, char** argv) try {
     const bool streaming = mode == "agent" || mode == "stream";
     InferenceActivity busy(!streaming);
     Qwen4Engine eng;
-    eng.load(model_dir, shader_path, max_seq);
+    eng.load(model_dir, shader_path, max_seq, root + "/shaders/vision.metal");
 
     if (mode == "verify") return verify(eng, ref_dir);
     if (mode == "profile") profile_decode(eng);
@@ -666,8 +663,7 @@ int main(int argc, char** argv) try {
         } else if (mode == "bench_omlx") {
             benchmark_files(eng, draft, bench_files, request.max_tokens, spec_only);
         } else if (streaming) {
-            run_stream(eng, use_dflash ? &draft : nullptr, request, mode == "agent",
-                       model_dir, root + "/shaders/vision.metal");
+            run_stream(eng, use_dflash ? &draft : nullptr, request, mode == "agent");
         } else {
             request.tokens = tokens_file.empty() ? prompt_ids : load_token_ids(tokens_file);
             generate(eng, use_dflash ? &draft : nullptr, request, false);

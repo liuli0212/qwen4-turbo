@@ -83,10 +83,13 @@ with (
                 max_tokens=12,
             )
             assert color in answer, answer
-        cached = [post(prompt)[1] for prompt in prompts]
-        print("after images", lengths, cached)
-        assert lengths == cached
-        v = Path(d) / "v7-test"
+        # Unified 3-slot layout: short vision requests land in slot 2 (short_chat)
+        # and do NOT evict long text sessions in slots 0 and 1.
+        assert all(r["slot"] == 2 for r in stats()["recent"][-3:])
+        cached = [post(prompt)[1] for prompt in prompts[:2]]
+        print("after images", lengths[:2], cached)
+        assert lengths[:2] == cached
+        v = Path(d) / "v8-test"
         v.mkdir()
         with (v / "test.kv").open("wb") as temp:
             temp.truncate(2**26)

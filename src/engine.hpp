@@ -78,6 +78,12 @@ struct StepResult {
     double gpu_ms = 0.0;
     double wall_ms = 0.0;
     double ssd_restore_ms = 0.0;
+    double vision_ms = 0.0;
+    int images_total = 0;
+    int images_skipped_by_kv = 0;
+    int vision_encoder_calls = 0;
+    int vision_lru_hits = 0;
+    int vision_gpu_encodes = 0;
 };
 
 // Callback invoked during verification to inspect GPU activations (name, float* data, count)
@@ -90,13 +96,13 @@ public:
     Qwen4Engine(const Qwen4Engine&) = delete;
     Qwen4Engine& operator=(const Qwen4Engine&) = delete;
 
-    void load(const std::string& model_dir, const std::string& shader_path, int max_seq_len = 20480);
+    void load(const std::string& model_dir, const std::string& shader_path,
+              int max_seq_len = 20480, const std::string& vision_shader_path = {});
     void reset_cache();
-    void set_images(const std::vector<int>& tokens, const std::vector<VisionImageInput>& images,
-                    const std::string& model_dir, const std::string& shader_path);
     StepResult prefill_cached(const std::vector<int>& tokens, int& reused, int budget,
                               bool want_logits = false, const std::atomic<bool>* cancel = nullptr,
-                              const CacheRequest& request = {});
+                              const CacheRequest& request = {},
+                              const std::vector<VisionImageInput>& images = {});
     void persist_cache();
     void discard_staging();
     bool maintenance(bool trim, int spacing);

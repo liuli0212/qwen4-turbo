@@ -15,7 +15,7 @@ std::vector<VisionImageInput> load_vision_bundle(std::istream& in) {
     uint32_t magic = 0, count = 0;
     in.read(reinterpret_cast<char*>(&magic), 4);
     in.read(reinterpret_cast<char*>(&count), 4);
-    if (!in || magic != 0x56345131u || count > 8u)
+    if (!in || magic != 0x56345131u || count > kMaxImagesPerRequest)
         throw FrameError("Invalid vision bundle header");
     std::vector<VisionImageInput> images(count);
     for (auto& img : images) {
@@ -52,9 +52,17 @@ static void read_options(std::string first, std::istream& input, int max_seq, Ge
     };
     boundary("BASE", cache.original_length, "Invalid original prompt length");
     boundary("ANCHOR", cache.boundary, "Invalid prompt boundary");
-    if (first == "R" && (!(input >> cache.reserved_slot >> first) || first != "S" ||
-                         !slot::is_text(cache.reserved_slot)))
-        throw std::invalid_argument("Invalid slot request");
+    if (first == "R") {
+        if (!(input >> cache.reserved_slot >> first) || first != "S" ||
+            !slot::is_valid(cache.reserved_slot))
+            throw std::invalid_argument("Invalid slot request");
+    } else if (first == "PIN") {
+        int mask = -1;
+        if (!(input >> mask >> first) || first != "S" ||
+            mask < 0 || mask > int(slot::all_slots_mask))
+            throw std::invalid_argument("Invalid pin mask");
+        cache.pinned_mask = uint32_t(mask);
+    }
 
     if (first != "S") {
         req.max_tokens = std::stoi(first);

@@ -33,6 +33,11 @@ _INT_STAT_KEYS = (
     "ssd_written_bytes",
     "ssd_restored_tokens",
     "ssd_errors",
+    "images_total",
+    "images_skipped_by_kv",
+    "vision_encoder_calls",
+    "vision_lru_hits",
+    "vision_gpu_encodes",
 )
 
 _FLOAT_STAT_KEYS = (
@@ -174,25 +179,36 @@ class Trace:
     ):
         # A missing, truncated or incompatible optional telemetry frame must
         # never abort a generation. DONE still supplies the decode duration.
+        has_vis_counters = False
         try:
-            if not fields or len(fields) not in (10, 11, 12):
+            if not fields or len(fields) not in (10, 11, 12, 17):
                 raise ValueError("missing or incompatible PERF1")
             new, steps, proposed, accepted, lookups, hits = map(int, fields[:6])
             if (min(new, steps, proposed, accepted, lookups, hits) < 0
                     or accepted > proposed or hits > lookups):
                 raise ValueError("invalid counters")
-            if not all(math.isfinite(float(v)) for v in (*fields[6:], prefill, decode)):
+            if not all(math.isfinite(float(v)) for v in (*fields[6:12], prefill, decode)):
                 self.row["perf_complete"] = False
             pg, dg, vg, rg = (_finite(v) for v in fields[6:10])
             vis = _finite(fields[10]) if len(fields) > 10 else 0.0
             ssd = _finite(fields[11]) if len(fields) > 11 else 0.0
+            if len(fields) == 17:
+                img_total, img_skipped, vis_calls, vis_lru, vis_gpu = map(int, fields[12:17])
+                if (min(img_total, img_skipped, vis_calls, vis_lru, vis_gpu) < 0
+                        or img_skipped > img_total or vis_lru + vis_gpu != vis_calls):
+                    raise ValueError("invalid vision counters")
+                has_vis_counters = True
+            else:
+                img_total = img_skipped = vis_calls = vis_lru = vis_gpu = 0
         except (TypeError, ValueError, OverflowError):
             self.row["perf_complete"] = False
             new = steps = proposed = accepted = lookups = hits = 0
             pg = dg = vg = rg = vis = ssd = 0.0
+            img_total = img_skipped = vis_calls = vis_lru = vis_gpu = 0
         prefill_val = max(0.0, _finite(prefill))
         decode_val = max(0.0, _finite(decode))
         ssd_val = max(0.0, ssd)
+        vis_val = max(0.0, vis)
         if is_resume:
             self._ints["resume_tokens"] += max(0, new)
             self._floats["resume_ms"] += prefill_val
@@ -201,9 +217,15 @@ class Trace:
             self._ints["prefill_tokens"] += max(0, new)
             self._floats["prefill_ms"] += prefill_val
             if new:
-                compute_ms = max(0.0, prefill_val - ssd_val)
+                overhead = ssd_val + (vis_val if has_vis_counters else 0.0)
+                compute_ms = max(0.0, prefill_val - overhead)
                 self._floats["prefill_active_ms"] += compute_ms if compute_ms > 0.0 else prefill_val
             self._floats["prefill_gpu_ms"] += max(0.0, pg)
+            self._ints["images_total"] += max(0, img_total)
+            self._ints["images_skipped_by_kv"] += max(0, img_skipped)
+        self._ints["vision_encoder_calls"] += max(0, vis_calls)
+        self._ints["vision_lru_hits"] += max(0, vis_lru)
+        self._ints["vision_gpu_encodes"] += max(0, vis_gpu)
         self._ints["engine_tokens"] += emitted
         self._ints["decode_tokens"] += max(0, int(emitted) - 1)
         self._ints["steps"] += max(0, steps)
@@ -214,7 +236,7 @@ class Trace:
         self._ints["ssd_written_bytes"] += max(0, int(ssd_written))
         self._ints["ssd_restored_tokens"] += max(0, int(ssd_restored))
         self._ints["ssd_errors"] += max(0, int(ssd_errors))
-        self._floats["vision_ms"] += max(0.0, vis)
+        self._floats["vision_ms"] += vis_val
         self._floats["ssd_restore_ms"] += ssd_val
         self._floats["decode_ms"] += decode_val
         self._floats["draft_gpu_ms"] += max(0.0, dg)

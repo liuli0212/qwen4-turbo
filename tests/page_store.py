@@ -29,11 +29,13 @@ def worker(d):
     raise RuntimeError(proc.wait())
 
 
-def call(p, ids):
+def call(p, ids, *, transient=False):
     t = time.monotonic()
     if isinstance(ids, str):
         print(ids, file=p.stdin, flush=True)
     else:
+        if transient:
+            print("TRANSIENT", end=" ", file=p.stdin)
         print(1, 1, *ids, file=p.stdin, flush=True)
     token = None
     for line in p.stdout:
@@ -85,9 +87,19 @@ def main():
             f.seek(0)
             f.write(bytes([old[0] ^ 1]))
         with worker(d) as p:
+            # Both restore candidates fail after copying some pages. A read-only
+            # retry must not stage new groups or repair the corrupted page.
+            _, c, failed = call(p, tokens[:12289], transient=True)
+            assert c == 0 and failed[3] >= 2, failed
+            _, written, _ = call(p, "TRIM")
+            assert written == 0, written
+
+            # A writable retry must retain its prompt anchor and repair the
+            # checkpoint so the next worker can restore it without recomputing.
             x, c, stats = call(p, tokens[:9216])
-            assert c == 0 and stats[3] and x is not None
-            call(p, "FLUSH")
+            assert c == 0 and stats[3] > failed[3] and x is not None
+            _, written, _ = call(p, "FLUSH")
+            assert written > 0, written
             p.stdin.close()
         with worker(d) as p:
             t, c, stats = call(p, tokens[:9216])

@@ -92,21 +92,18 @@ def test_slot_policy():
     worker.queue, worker.slot_memory = runtime.Queue(), slots
     worker.proc, worker.used = Mock(), 1000
     worker.proc.poll.return_value = None
-    worker.queue.prefixes = {0: (1,), 1: (2,)}
     worker.lines = Mock(side_effect=[["IDLE 33 0"], ["IDLE 33 1"],
                                     ["IDLE 32 1"], ["IDLE 31 1"]])
     with patch.object(runtime, "CLOCK", return_value=1801):
         assert not worker.maintenance("RECLAIM 1")
         assert not worker.maintenance("RECLAIM 0")
         assert slots.deferred == 1 and slots.candidate(2100) is None
-        assert len(worker.queue.prefixes) == 2
     with patch.object(runtime, "CLOCK", return_value=2101):
         # A newly active request blocks even a previously eligible slot.
         worker.queue.active = object()
         assert not worker.maintenance("RECLAIM 0")
         worker.queue.active = None
         assert worker.maintenance("RECLAIM 0")
-        assert worker.queue.prefixes == {1: (2,)}
         assert slots.reclaimed == 1 and slots.released_bytes == 144
         assert worker.mem == 31
     slots.reset()

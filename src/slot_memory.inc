@@ -4,10 +4,12 @@
         const int pos = branch.saved_pos;
         if (!pos || target - pos >= int(store.idle_stride)) return false;
         const auto& prefix = branch.prefix;
-        if (!can_read_ssd(pos) || pos > int(prefix.size())) return false;
+        if (!can_read_ssd(pos) || pos > int(prefix.size()) || slot::in_any_span(branch.images, pos)) return false;
+        const auto spans = slot::spans_before(branch.images, pos);
         std::shared_lock lock(store.fs_mu);
         PageStore::Manifest m;
-        if (!store.manifest_unlocked(store.index(prefix.data(), pos), pos, m, prefix.data())) return false;
+        if (!store.manifest_unlocked(store.index(prefix.data(), pos, spans), pos, m, prefix.data(), &spans))
+            return false;
         std::error_code ec;
         const size_t state_bytes =
             sizeof(Snapshot::hidden) + (state_floats + size_t(std::min(2047, pos)) * row) * sizeof(float);
@@ -55,8 +57,7 @@
     void report_memory() const {
         printf("MEMORY {\"active_slot\":%d,\"score_bytes\":%zu,\"pool_bytes\":%zu,\"slots\":[", active,
                size_t(qsa_scores_buf.length), snapshot_bytes(snap_pool));
-        const int count = active == slot::vision ? slot::count : slot::text_count;
-        for (int i = 0; i < count; ++i) {
+        for (int i = 0; i < slot::count; ++i) {
             const auto& branch = branches[i];
             size_t bytes = 0, packed = 0, capacity = 0;
             for (const auto& lc : branch.kv) {

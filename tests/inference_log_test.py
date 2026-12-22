@@ -467,6 +467,46 @@ def test_ssd_restore_timing_separation():
         assert "SSD恢复 700,000 tok (4000.0 ms, 50,000 tok/s)" in out
 
 
+def test_vision_perf1_counters():
+    with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, Q4_PERF_DIR=tmp):
+        il._cleaned = None
+        t = il.Trace("Qwen4-test")
+        t.row.update(status=200, finish_reason="stop", context_tokens=20000, images=2, stream=True)
+        # 17-field PERF1: 120ms vision + 80ms ssd inside 400ms prefill -> 200ms compute for 1000 tokens = 5000 tok/s
+        t.segment(
+            "1000 4 20 10 0 0 180.0 5.0 40.0 1.0 120.0 80.0 2 1 1 0 1".split(),
+            400.0,
+            100.0,
+            11,
+            32.0,
+            ssd_restored=19000,
+        )
+        t.finish()
+
+        # Invalid vision counters (lru + gpu != calls) must flag perf_complete=False
+        t_bad = il.Trace("Qwen4-test")
+        t_bad.segment(
+            "100 1 5 2 0 0 10.0 1.0 5.0 0.0 12.0 0.0 2 0 1 1 1".split(),
+            50.0,
+            20.0,
+            2,
+            31.0,
+        )
+        t_bad.finish()
+
+        r_ok, r_bad = read_rows(tmp)
+        assert r_ok["perf_complete"] is True
+        assert r_ok["vision_ms"] == 120.0
+        assert r_ok["images_total"] == 2
+        assert r_ok["images_skipped_by_kv"] == 1
+        assert r_ok["vision_encoder_calls"] == 1
+        assert r_ok["vision_lru_hits"] == 0
+        assert r_ok["vision_gpu_encodes"] == 1
+        assert r_ok["prefill_active_ms"] == 200.0
+        assert r_ok["prefill_tps"] == 5000.0
+        assert r_bad["perf_complete"] is False
+
+
 if __name__ == "__main__":
     test_request_clocks_and_speculation()
     test_missing_counters_and_tail_boundaries()
@@ -476,4 +516,5 @@ if __name__ == "__main__":
     test_reverse_tail_retention_and_offline_status_cli()
     test_agent_api_handler_tracing()
     test_ssd_restore_timing_separation()
+    test_vision_perf1_counters()
     print("All inference_log and status CLI tests passed")

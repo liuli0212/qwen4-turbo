@@ -1,10 +1,27 @@
 #pragma once
+#include <algorithm>
 #include <istream>
 #include <cstdint>
 #include <string>
 #include <vector>
 
 namespace q4t {
+
+struct ImageSpan {
+    uint64_t hash = 0;      // First 8 bytes of raw image SHA256 (non-zero, matches VisionImageInput::hash)
+    uint32_t start = 0;     // Index of the first <|image_pad|> (248056) token in prompt
+    uint32_t grid_h = 0;    // Vision grid height (even >= 2, LLM tokens = (grid_h/2) * (grid_w/2))
+    uint32_t grid_w = 0;    // Vision grid width (even >= 2)
+    uint32_t _pad = 0;      // Explicit zero padding for deterministic SHA256 and memcmp
+
+    uint32_t token_count() const { return (grid_h / 2u) * (grid_w / 2u); }
+    uint32_t end() const { return start + token_count(); }
+    uint32_t mrope_span() const { return std::max(grid_h / 2u, grid_w / 2u); }
+    uint32_t mrope_delta() const { return token_count() - mrope_span(); }
+    bool operator==(const ImageSpan&) const = default;
+};
+static_assert(sizeof(ImageSpan) == 24);
+static constexpr uint32_t kMaxImagesPerRequest = 8;
 
 struct VisionImageInput {
     uint64_t hash = 0;
@@ -33,7 +50,7 @@ public:
                        const std::string& model_dir, const std::string& vision_shader_path);
 
     // Encodes `img` to [num_llm_tokens(), 2048] FP32 embeddings (with in-RAM LRU feature cache!).
-    const std::vector<float>& encode_image(const VisionImageInput& img);
+    const std::vector<float>& encode_image(const VisionImageInput& img, bool* cache_hit = nullptr);
 
 private:
     struct Impl;

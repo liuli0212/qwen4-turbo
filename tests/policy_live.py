@@ -125,7 +125,7 @@ def check():
         for line in f.read_text().splitlines()
     ]
     assert [r["effort"] for r in logs[-3:]] == ["off", "high", "high"]
-    assert logs[-2]["estimated_new_tokens"] < 1024
+    assert logs[-2]["prefill_tokens"] < 1024
     assert logs[-1]["ssd_restored_tokens"] >= 17000
     assert [r["cache_result"] for r in logs[-3:]] == ["no_candidate", "ram", "ssd"]
     print(

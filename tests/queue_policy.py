@@ -52,14 +52,12 @@ with patch("runtime.CAPACITY", (524288, 262144, 16384)):
     assert q.eligible(secondary, {0})
     assert not q.eligible(secondary, {0, 1})
     assert q.eligible(short, {0, 1})
-    assert short.available_slot({0}) == 2
-    short.preferred = 1
-    assert short.available_slot({0}) == 1
-    assert short.available_slot({0, 1}) == 2
-    assert short.available_slot({0, 1, 2}) is None
+    assert not q.eligible(short, {0, 1, 2})
     assert not q.eligible(job(262144), {0})  # output budget also counts
+    # Visual jobs now follow unified 3-slot admission (not blocked by a suspended slot if another fits)
     secondary.visual = True
-    assert not q.eligible(secondary, {0})
+    assert q.eligible(secondary, {0})
+    assert not q.eligible(secondary, {0, 1})
 
 with patch("runtime.CAPACITY", (524288, 327680, 16384)):
     for length in (237613, 294912):
@@ -68,4 +66,23 @@ with patch("runtime.CAPACITY", (524288, 327680, 16384)):
     assert not q.eligible(Job(range(500), 32768, False, 0), {0, 1})
     assert q.eligible(Job(range(500), 256, False, 0), {0, 1})
 
-print("Interactive slice, fairness, output budget and reservations passed")
+# Verify PIN <mask> vs R <slot> frame header serialization
+from array import array
+import io
+
+pipe = io.BytesIO()
+new_job = Job(range(10), 16, True, 0)
+new_job.pin_mask = 0b101
+new_job.write_frame(pipe, array("i", range(10)), array("i"), 16, "0 1 0 -1", ())
+header = pipe.getvalue().split(b"\n", 1)[0].decode()
+assert header == "PIN 5 S 16 1 0 1 0 -1 @10", header
+
+pipe = io.BytesIO()
+resumed_job = Job(range(10), 16, False, 0)
+resumed_job.slot = 1
+resumed_job.pin_mask = 0b101  # R <slot> takes precedence over PIN on resume
+resumed_job.write_frame(pipe, array("i", range(10)), array("i", [42]), 15, "0 1 0 -1", ())
+header = pipe.getvalue().split(b"\n", 1)[0].decode()
+assert header == "BASE 10 R 1 S 15 1 0 1 0 -1 @11", header
+
+print("Interactive slice, fairness, output budget, unified visual admission and PIN/R framing passed")

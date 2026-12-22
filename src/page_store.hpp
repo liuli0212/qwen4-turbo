@@ -1,4 +1,5 @@
 #pragma once
+#include "vision.hpp"
 #include <CommonCrypto/CommonDigest.h>
 #include <condition_variable>
 #include <mutex>
@@ -35,9 +36,11 @@ struct PageStore {
         uint32_t magic, pos;
         int32_t next;
         uint32_t count;
+        uint32_t image_count;
         Digest state;
     };
-    static constexpr uint32_t magic = 0x34504751;
+    static_assert(sizeof(Header) == 52);
+    static constexpr uint32_t magic = 0x35504751; // "QGP5"
     static constexpr int group = 1024;
     static Digest hash(const void* data, size_t n) {
         Digest d;
@@ -79,7 +82,7 @@ struct PageStore {
         return r.ec==std::errc{} && r.ptr==end && n>=lo && n<=hi;
     }
     static bool is_namespace_name(std::string_view s) {
-        return (s.starts_with("v7-") && digest_name(s.substr(3))) ||
+        return ((s.starts_with("v8-") || s.starts_with("v7-")) && digest_name(s.substr(3))) ||
                (s.starts_with("v6-") && decimal(s.substr(3),0,UINT64_MAX));
     }
     // Accept only names produced by index(), state(), page() and put().
@@ -263,30 +266,64 @@ struct PageStore {
         });
         return d;
     }
-    static size_t index_size(uint32_t pos) {
-        return sizeof(Header)+pos*4+((pos+group-1)/group+1)*32;
+    static size_t index_size(uint32_t pos, uint32_t image_count = 0) {
+        return sizeof(Header) + size_t(pos) * 4 + size_t(image_count) * sizeof(ImageSpan)
+               + ((pos + group - 1) / group + 1) * 32;
     }
-    fs::path index(const int* ids,int pos) const {
-        return dir/(std::to_string(pos)+"-"+hex(hash(ids,pos*4))+".idx");
+    static bool validate_spans(const std::vector<ImageSpan>& spans, uint32_t pos) {
+        if (spans.size() > kMaxImagesPerRequest) return false;
+        uint64_t prev_end = 0;
+        for (size_t i = 0; i < spans.size(); ++i) {
+            const auto& s = spans[i];
+            if (!s.hash || s._pad != 0) return false;
+            if (s.grid_h < 2 || s.grid_h > 512 || (s.grid_h % 2) != 0) return false;
+            if (s.grid_w < 2 || s.grid_w > 512 || (s.grid_w % 2) != 0) return false;
+            const uint64_t tc = uint64_t(s.grid_h / 2u) * uint64_t(s.grid_w / 2u);
+            if (tc == 0) return false;
+            const uint64_t end = uint64_t(s.start) + tc;
+            if (end > pos) return false;
+            if (i > 0 && s.start < prev_end) return false;
+            prev_end = end;
+        }
+        return true;
+    }
+    fs::path index(const int* ids, int pos, const std::vector<ImageSpan>& spans = {}) const {
+        CC_SHA256_CTX ctx;
+        CC_SHA256_Init(&ctx);
+        CC_SHA256_Update(&ctx, ids, CC_LONG(size_t(pos) * 4));
+        if (!spans.empty())
+            CC_SHA256_Update(&ctx, spans.data(), CC_LONG(spans.size() * sizeof(ImageSpan)));
+        Digest d;
+        CC_SHA256_Final(d.data(), &ctx);
+        return dir / (std::to_string(pos) + "-" + hex(d) + ".idx");
     }
     // A queued write is not a committed recovery point. Resolve its ticket
     // only after atomically publishing its index on the writer thread.
     using Ticket=std::shared_ptr<std::atomic<int>>;
-    Ticket publish(const std::vector<int>& ids, int pos, int next, std::vector<Digest> pages, Bytes&& data, Lease lease={}) {
-        auto dest=index(ids.data(),pos);
-        std::vector<int> prompt(ids.begin(),ids.begin()+pos);
+    Ticket publish(const std::vector<int>& ids, int pos, int next, std::vector<Digest> pages, Bytes&& data,
+                   Lease lease = {}, std::vector<ImageSpan> spans = {}) {
         auto ticket=std::make_shared<std::atomic<int>>(0);
-        schedule([this,ticket,pos,next,dest,lease=std::move(lease),pages=std::move(pages),prompt=std::move(prompt),buf=std::move(data)]() mutable {
+        if (pos < 256 || pos > 524288 || !validate_spans(spans, uint32_t(pos))) {
+            ++faults;
+            return ticket;
+        }
+        auto dest=index(ids.data(), pos, spans);
+        std::vector<int> prompt(ids.begin(),ids.begin()+pos);
+        schedule([this,ticket,pos,next,dest,lease=std::move(lease),pages=std::move(pages),
+                  prompt=std::move(prompt),spans=std::move(spans),buf=std::move(data)]() mutable {
             // Prior writer jobs have finished. This writer cannot run a
             // collection concurrently with publication.
             lease.reset();
             for (const auto& d:pages) if (!exists(d)) { ++faults; collect(); return; }
-            Header h{magic,uint32_t(pos),next,uint32_t(pages.size()),hash(buf.data(),buf.size())};
-            if (!room(buf.size()+index_size(pos))) { ++faults; collect(); return; }
+            Header h{magic, uint32_t(pos), next, uint32_t(pages.size()),
+                     uint32_t(spans.size()), hash(buf.data(), buf.size())};
+            if (!room(buf.size() + index_size(uint32_t(pos), h.image_count))) { ++faults; collect(); return; }
             if (!put_blob(state(h.state),h.state,buf)) { collect(); return; }
             Bytes m;
+            m.reserve(index_size(uint32_t(pos), h.image_count));
             append(m,&h,sizeof(h));
             append(m,prompt.data(),prompt.size()*4);
+            if (!spans.empty()) append(m, spans.data(), spans.size() * sizeof(ImageSpan));
             append(m,pages.data(),pages.size()*32);
             auto sig=hash(m.data(),m.size());
             append(m,sig.data(),32);
@@ -298,23 +335,53 @@ struct PageStore {
         });
         return ticket;
     }
-    struct Manifest { Header h; std::vector<Digest> pages; };
-    bool manifest_unlocked(const fs::path& file, int pos, Manifest& out,const int* ids=nullptr) {
-        if (pos<256 || pos>524288) return false;
+    struct Manifest { Header h; std::vector<ImageSpan> spans; std::vector<Digest> pages; };
+    bool manifest_unlocked(const fs::path& file, int pos, Manifest& out,
+                           const int* expected_ids = nullptr,
+                           const std::vector<ImageSpan>* expected_spans = nullptr) {
+        if (pos < 256 || pos > 524288) return false;
+        std::error_code ec;
+        if (fs::is_symlink(file, ec) || ec) return false;
+        const uint64_t fsz = fs::file_size(file, ec);
+        if (ec) return false;
+        const size_t min_sz = index_size(uint32_t(pos), 0);
+        const size_t max_sz = index_size(uint32_t(pos), kMaxImagesPerRequest);
+        if (fsz < min_sz || fsz > max_sz) return false;
+
         Bytes b;
-        if (!read_checked_unlocked(file,index_size(pos),b)) return false;
-        auto& h=out.h;
-        memcpy(&h,b.data(),sizeof(h));
-        if (h.magic!=magic || h.pos!=uint32_t(pos) || h.count!=(h.pos+group-1)/group ||
-            h.next<0 || h.next>=248320) return false;
-        if (ids && memcmp(ids,b.data()+sizeof(h),pos*4)) return false;
+        if (!read_checked_unlocked(file, size_t(fsz), b)) return false;
+        auto& h = out.h;
+        memcpy(&h, b.data(), sizeof(h));
+        if (h.magic != magic || h.pos != uint32_t(pos) || h.count != (h.pos + group - 1) / group ||
+            h.image_count > kMaxImagesPerRequest || h.next < 0 || h.next >= 248320 ||
+            fsz != index_size(h.pos, h.image_count))
+            return false;
+
+        const size_t spans_off = sizeof(h) + size_t(pos) * 4;
+        out.spans.resize(h.image_count);
+        if (h.image_count)
+            memcpy(out.spans.data(), b.data() + spans_off, size_t(h.image_count) * sizeof(ImageSpan));
+        if (!validate_spans(out.spans, h.pos)) return false;
+
+        const size_t pages_off = spans_off + size_t(h.image_count) * sizeof(ImageSpan);
         out.pages.resize(h.count);
-        memcpy(out.pages.data(),b.data()+sizeof(h)+pos*4,h.count*32);
+        memcpy(out.pages.data(), b.data() + pages_off, size_t(h.count) * 32);
+
+        if (expected_ids) {
+            if (memcmp(expected_ids, b.data() + sizeof(h), size_t(pos) * 4) != 0) return false;
+            if (expected_spans) {
+                if (out.spans != *expected_spans) return false;
+            } else if (!out.spans.empty()) {
+                return false;
+            }
+        }
         return true;
     }
-    bool manifest(const fs::path& file, int pos, Manifest& out,const int* ids=nullptr) {
+    bool manifest(const fs::path& file, int pos, Manifest& out,
+                  const int* expected_ids = nullptr,
+                  const std::vector<ImageSpan>* expected_spans = nullptr) {
         std::shared_lock<std::shared_mutex> flk(fs_mu);
-        return manifest_unlocked(file, pos, out, ids);
+        return manifest_unlocked(file, pos, out, expected_ids, expected_spans);
     }
     std::vector<int> candidates_unlocked(int low,int high) {
         std::vector<int> positions;
@@ -429,7 +496,7 @@ struct PageStore {
             if (!manifest_unlocked(file,pos,m)) {fs::remove(file,ec);continue;}
             std::vector<fs::path> files{state(m.h.state)};
             for (auto& d:m.pages) files.push_back(page(d));
-            uint64_t extra=index_size(pos);
+            uint64_t extra = index_size(m.h.pos, m.h.image_count);
             for (auto& f:files) if (!keep.count(f.string())) {
                 auto n=fs::file_size(f,ec);
                 if (ec || n>cap) {extra=cap+1; break;}

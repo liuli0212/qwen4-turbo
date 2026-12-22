@@ -547,18 +547,20 @@ def expand_images(ids, images):
 
 def encode_prompt(messages, tools, images, policy, requested_effort):
     effort = policy.effort
+    image_extra = sum((gh // 2) * (gw // 2) - 1 for _, gh, gw, _ in images)
     with worker.encoding:
         ids = worker.encoder.encode(messages, tools, effort)
-        # Keep the header stable across long adaptive turns. For a direct
-        # answer, close the thinking block at the end of the prompt.
-        stable = (requested_effort == "auto" and len(ids) >= 16384
-                  and policy.task in ("chat", "review") and not images)
+        # Keep the header stable across long adaptive turns (text and multimodal).
+        # For a direct answer, close the thinking block at the end of the prompt.
+        effective_len = len(ids) + image_extra
+        stable = (requested_effort == "auto" and effective_len >= 16384
+                  and policy.task in ("chat", "review"))
         template = "high" if stable else effort
         if template != effort:
             ids = worker.encoder.encode(messages, tools, template)
             if effort == "off":
                 ids.append(248069)
-                if len(ids) >= LIMIT:
+                if len(ids) + image_extra >= LIMIT:
                     raise ContextOverflow()
             else:
                 effort = template

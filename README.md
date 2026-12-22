@@ -19,7 +19,7 @@ A native **Apple Silicon Metal** inference engine and local OpenAI-compatible HT
   - Preemptible chunked prefill & decode scheduling across up to 16 concurrent admissions and 3 KV slots (`512K` primary, RAM-scaled `320K`/`256K`/`32K` secondary, `16K` short slot).
   - Request priority (`foreground` / `normal` / `background`), read-only cache policies for background tasks (compression, titles, memory/review), and branch boundary protection.
 - **Incremental SSD KV & State Persistence (`src/page_store.hpp`, `src/cold_kv.hpp`)**
-  - Stores verified v7 KV pages and DeltaNet/model state snapshots incrementally on disk (`~/.cache/qwen4-turbo/pages/`), with hash/prefix verification, atomic index updates, and automatic stale/capacity eviction.
+  - Stores verified v8 (`QGP5`) KV pages, `ImageSpan` metadata, and DeltaNet/model state snapshots incrementally on disk (`~/.cache/qwen4-turbo/pages/`), with hash/prefix verification, atomic index updates, and automatic stale/capacity eviction across both text and multimodal sessions.
 - **Local OpenAI-Compatible API & Monitoring (`agent_api.py`, `status.py`, `monitor.html`)**
   - Loopback-only (`127.0.0.1:8317`) `/v1/chat/completions`, `/v1/models`, `/v1/metrics`, `/v1/cache/{save,flush,trim,unload}`, and `/health`.
   - Streaming SSE, JSON-Schema-validated tool calls, reasoning effort control (`none` / `low` / `high` / `xhigh` / `auto`), daily JSONL inference logs (`inference_log.py`), and macOS SMART SSD write telemetry (`src/ssd_health.c`).
@@ -100,9 +100,9 @@ python3 qwen4_cli.py --model /path/to/model --draft /path/to/dflash2 --no-dflash
 
 ### 2. Local OpenAI-Compatible API Server (`agent_api.py`)
 
-**Local privacy / 本机隐私** — By default, long text requests can persist recoverable token IDs and model state under `~/.cache/qwen4-turbo/pages/` without separate encryption. Keep this directory private and outside synced folders. Set `Q4_PERSIST=0` before starting the server to disable disk KV caching. Existing cache files and separate performance logs remain on disk.
+**Local privacy / 本机隐私** — By default, long text and multimodal requests can persist recoverable prompt token IDs, `ImageSpan` metadata (8-byte raw image SHA-256 prefix, token position, and vision grid dimensions — **no raw image pixels**), KV cache pages, and recurrent model state under `~/.cache/qwen4-turbo/pages/` without separate encryption. Keep this directory private and outside synced folders. Set `Q4_PERSIST=0` before starting the server to disable disk KV caching. Existing cache files and separate performance logs remain on disk; diagnostic logs and write ledgers never record raw image bytes or base64 payloads.
 
-长文本请求默认可能把可还原对话的 token 和模型状态保存到本机，缓存文件未单独加密。请勿分享或同步缓存目录。启动前设置 `Q4_PERSIST=0` 可关闭磁盘 KV 缓存，已有缓存和独立的性能日志仍会保留。详见 [HERMES.md](HERMES.md)。
+长文本及多模态请求默认可能把可还原对话的 token ID、`ImageSpan` 元数据（原图 SHA-256 前 8 字节指纹、token 位置与网格尺寸，**不含原图像素**）、KV cache 页和递归模型状态保存到本机私有目录 `~/.cache/qwen4-turbo/pages/`，缓存文件未单独加密。请勿分享或同步缓存目录。启动前设置 `Q4_PERSIST=0` 可关闭磁盘 KV 缓存，已有缓存和独立的性能日志仍会保留；诊断日志与写量账本绝不写入原图字节或 base64 内容。详见 [HERMES.md](HERMES.md)。
 
 1. Create a private bearer key on first use. If the key already exists, reuse it. The server requires at least 32 characters.
 
@@ -239,8 +239,8 @@ Cross-process v7 SSD checkpoint persistence (`524,224` tokens, synthetic transcr
 | `Q4_DEFAULT_MAX_TOKENS` | `32768` | Default `max_tokens` reservation / 默认输出预留长度 |
 | `Q4_SECONDARY_LIMIT` | Auto (`327680` / `262144` / `32768`) | Secondary slot capacity by host RAM / 辅助槽上限 |
 | `Q4_AUTO_EFFORT` | `0` | Enable automatic reasoning effort (`1` to enable) / 自动思考档位 |
-| `Q4_PERSIST` | `1` | Enable v7 SSD KV persistence (`0` to disable) / 磁盘缓存开关 |
-| `Q4_SLOT_IDLE_SECONDS` | `1800` | Check parked text slots for eviction after this many idle seconds, 0 disables / 单会话闲置回收秒数，0 关闭 |
+| `Q4_PERSIST` | `1` | Enable v8 SSD KV persistence (`0` to disable) / 磁盘缓存开关 |
+| `Q4_SLOT_IDLE_SECONDS` | `1800` | Check parked slots for eviction after this many idle seconds, 0 disables / 单会话闲置回收秒数，0 关闭 |
 | `Q4_CACHE_DIR` | `~/.cache/qwen4-turbo/pages` | SSD KV page store directory / 磁盘缓存目录 |
 | `Q4_CACHE_MAX_GB` | `32` | Per-namespace SSD cache budget (GiB) / 单命名空间缓存上限 |
 | `Q4_PERF_DIR` | `~/.local/state/qwen4-turbo/performance` | Daily inference JSONL log directory / 推理日志目录 |

@@ -96,8 +96,10 @@ struct DFlash2Engine::Impl {
         DraftWindow window;
     };
     DFLayerWeights layers[5];
-    CacheBank banks[slot::count];
-    int active_bank = slot::vision; // also used for uncached requests
+    static constexpr int scratch_bank = slot::count;
+    static constexpr int bank_count = slot::count + 1;
+    CacheBank banks[bank_count];
+    int active_bank = scratch_bank; // also used for uncached requests
 
     // Scratch buffers
     id<MTLBuffer> tok_ids = nil;    // [8] int
@@ -542,13 +544,15 @@ void DFlash2Engine::load(const std::string& draft_dir, const std::string& shader
         impl_->init_rows({});
         impl_->out_draft  = impl_->alloc_buf(16 * sizeof(int));
 
-        reset_cache();
+        for (auto& bank : impl_->banks) bank.window.reset();
         double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         printf("[qwen4-turbo] Loaded DFlash2-5L-BF16 draft model into Metal in %.2fs\n", sec);
     }
 }
 
 void DFlash2Engine::reset_cache() {
+    if (impl_->active_bank < 0 || impl_->active_bank >= Impl::bank_count)
+        throw std::logic_error("Invalid DFlash2 active bank");
     impl_->banks[impl_->active_bank].window.reset();
 }
 
@@ -584,7 +588,9 @@ void DFlash2Engine::prepare_draft(Qwen4Engine& target, const std::vector<int>& p
         impl_->init_rows(prompt);
         draft.vocab_ready = true;
     }
-    impl_->active_bank = reuse ? target.active_slot() : slot::vision;
+    impl_->active_bank = reuse ? target.active_slot() : Impl::scratch_bank;
+    if (impl_->active_bank < 0 || impl_->active_bank >= Impl::bank_count)
+        throw std::logic_error("Invalid DFlash2 active bank");
     auto& window = impl_->banks[impl_->active_bank].window;
     if (!reuse) {
         draft.rows = target.dflash_cap_len();
@@ -593,7 +599,7 @@ void DFlash2Engine::prepare_draft(Qwen4Engine& target, const std::vector<int>& p
     }
     const int pos = target.current_pos();
     const int synced = window.resume_from(target.branch_uid(), target.dflash_valid_pos(), pos);
-    if (slot::is_text(impl_->active_bank) && synced >= 0 &&
+    if (impl_->active_bank < slot::count && synced >= 0 &&
         target.load_dflash_tail(pos - synced, draft.offset) == pos - synced) {
         draft.rows = pos - synced;
         window.rewind(synced);
@@ -605,6 +611,8 @@ void DFlash2Engine::prepare_draft(Qwen4Engine& target, const std::vector<int>& p
 
 double DFlash2Engine::propose(Qwen4Engine& target, DraftContext& draft, int bonus,
                              bool reuse, bool causal) {
+    if (impl_->active_bank < 0 || impl_->active_bank >= Impl::bank_count)
+        throw std::logic_error("Invalid DFlash2 active bank");
     impl_->observe_bonus(bonus);
     const double ms = draft_step(bonus, draft.rows, draft.tokens, causal, draft.offset);
     draft.offset = 0;

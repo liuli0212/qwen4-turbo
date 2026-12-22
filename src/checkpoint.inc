@@ -1,7 +1,7 @@
     // Called only for committed states, never for speculative KV rows.
     static constexpr size_t bytes_per_page = 10 * (2 * K_PAGE_BYTES + IK_PAGE_BYTES + IBLK_PAGE_BYTES);
     static constexpr size_t state_floats = 30 * (3 * 8192 + 32 * 128 * 128) + 9 * 8192;
-    bool can_read_ssd(int n) const { return store.enabled && image_key.empty() && n >= int(store.minimum); }
+    bool can_read_ssd(int n) const { return store.enabled && n >= int(store.minimum); }
     bool can_write_ssd(const Branch& branch, int n) const { return !branch.transient && can_read_ssd(n); }
 
     bool settle_save(Branch& branch) {
@@ -30,6 +30,7 @@
         if (!stage_end && !point) return true;
         settle_save(branch);
         if (branch.approximate || !can_write_ssd(branch, n) || n > int(branch.prefix.size())) return true;
+        if (!stage_end && slot::in_any_span(branch.images, n)) return true;
         if (!spacing) spacing = int(store.stride);
         if (branch.saved_pos && n - branch.saved_pos < spacing) return true;
 
@@ -87,8 +88,10 @@
         PageStore::append(buf, s.hidden, sizeof(s.hidden));
         PageStore::append(buf, s.states.data(), s.states.size() * 4);
         PageStore::append(buf, s.tail.data(), s.tail.size() * 4);
+        auto spans = slot::spans_before(branch.images, n);
         branch.ticket =
-            store.publish(branch.prefix, n, s.next, disk_groups, std::move(buf), std::move(branch.lease));
+            store.publish(branch.prefix, n, s.next, disk_groups, std::move(buf),
+                          std::move(branch.lease), std::move(spans));
         if (n % PageStore::group) disk_groups.pop_back();
         return true;
     }
@@ -106,7 +109,39 @@
         return settle_save(branch) && ok;
     }
 
-    bool load_ssd_checkpoint(const std::vector<int>& tokens, int min_pos) {
+    int probe_ssd_checkpoint(const std::vector<int>& tokens,
+                             const std::vector<ImageSpan>& req_spans, int min_pos) {
+        if (!can_read_ssd(int(tokens.size())) || min_pos >= int(tokens.size())) return 0;
+        store.flush();
+        std::shared_lock<std::shared_mutex> flk(store.fs_mu);
+        const auto candidates = store.candidates_unlocked(min_pos, int(tokens.size()));
+        for (int n : candidates) {
+            if (slot::in_any_span(req_spans, n)) continue;
+            auto spans = slot::spans_before(req_spans, n);
+            auto file = store.index(tokens.data(), n, spans);
+            PageStore::Manifest m;
+            if (!store.manifest_unlocked(file, n, m, tokens.data(), &spans)) continue;
+            std::error_code ec;
+            const size_t state_bytes =
+                sizeof(Snapshot::hidden) + (state_floats + size_t(std::min(2047, n)) * row) * sizeof(float);
+            if (fs::file_size(store.state(m.h.state), ec) != state_bytes || ec) continue;
+            size_t pages = (n + QSA_PAGE_TOKENS - 1) / QSA_PAGE_TOKENS;
+            bool ok = true;
+            for (const auto& d : m.pages) {
+                const size_t count = std::min(pages, size_t(PageStore::group / QSA_PAGE_TOKENS));
+                if (fs::file_size(store.page(d), ec) != count * bytes_per_page || ec) {
+                    ok = false;
+                    break;
+                }
+                pages -= count;
+            }
+            if (ok && pages == 0) return n;
+        }
+        return 0;
+    }
+
+    bool load_ssd_checkpoint(const std::vector<int>& tokens,
+                             const std::vector<ImageSpan>& req_spans, int min_pos) {
         auto& branch = current();
         if (!can_read_ssd(int(tokens.size())) || min_pos >= int(tokens.size())) return false;
         // Drain any cross-branch background writes/collections first, then hold
@@ -115,10 +150,20 @@
         std::shared_lock<std::shared_mutex> flk(store.fs_mu);
         const auto candidates = store.candidates_unlocked(min_pos, int(tokens.size()));
         if (!min_pos && std::getenv("Q4_PERF_STATS")) printf("CANDIDATES %zu\n", candidates.size());
+        struct RestoreGuard {
+            Impl& impl;
+            bool dirty = false;
+            bool committed = false;
+            ~RestoreGuard() {
+                if (dirty && !committed) impl.invalidate_current_branch();
+            }
+        } guard{*this};
         for (int n : candidates) {
-            auto file = store.index(tokens.data(), n);
+            if (slot::in_any_span(req_spans, n)) continue;
+            auto spans = slot::spans_before(req_spans, n);
+            auto file = store.index(tokens.data(), n, spans);
             PageStore::Manifest m;
-            if (!store.manifest_unlocked(file, n, m, tokens.data())) {
+            if (!store.manifest_unlocked(file, n, m, tokens.data(), &spans)) {
                 std::error_code ec;
                 if (fs::is_regular_file(file, ec)) ++store.faults;
                 continue;
@@ -143,8 +188,13 @@
             memcpy(s.states.data(), buf.data() + sizeof(s.hidden), state_floats * 4);
             memcpy(s.tail.data(), buf.data() + sizeof(s.hidden) + state_floats * 4, tail * 4);
             PageStore::Bytes().swap(buf);
-            // Avoid moving the just-restored prefix again on the first chunk.
-            ensure_kv_pages(!branch.transient && tokens.size() >= kv::threshold ? int(tokens.size()) : n);
+            // Ensure K/V buffers are writable (even after INT8 pack_idle) and
+            // avoid moving the just-restored prefix again on the first chunk.
+            // Arm RestoreGuard before the first destructive mutation so any
+            // allocation, I/O, copy or state-transfer failure leaves the slot
+            // cleanly invalidated instead of exposing half-overwritten KV.
+            guard.dirty = true;
+            ensure_writable_kv_pages(!branch.transient && tokens.size() >= kv::threshold ? int(tokens.size()) : n);
             bool valid = true;
             for (size_t g = 0; g < m.pages.size(); ++g) {
                 size_t first = g * (PageStore::group / 256);
@@ -156,6 +206,7 @@
                     branch.points.clear();
                     pending.clear();
                     branch.prefix.clear();
+                    branch.images.clear();
                     branch.disk_groups.clear();
                     branch.saved_pos = cur_pos = 0;
                     valid = false;
@@ -172,6 +223,7 @@
             branch.points.clear();
             pending.clear();
             branch.prefix.assign(tokens.begin(), tokens.begin() + n);
+            branch.images = std::move(spans);
             transfer(s, false);
             branch.approximate = false;
             cur_pos = branch.saved_pos = n;
@@ -182,6 +234,7 @@
             branch.disk_groups = std::move(m.pages);
             if (n % PageStore::group) branch.disk_groups.pop_back();
             branch.points.push_back(std::move(s));
+            guard.committed = true;
             if (!branch.transient) store.touch_unlocked(file);
             store.restored += n;
             return true;

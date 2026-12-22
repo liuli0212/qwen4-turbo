@@ -36,7 +36,15 @@ int main() {
         assert(false);
     } catch (const FrameError&) {}
 
-    for (const auto& text : {"R 3 S 4 1 0 1 0 -1 7", "BASE 0 4 0 7", "R 0 S invalid",
+    for (int mask = 0; mask <= 7; ++mask) {
+        auto pinned = read("PIN " + std::to_string(mask) + " S 8 1 0 1 0 -1 @4", data);
+        assert(pinned.cache.pinned_mask == uint32_t(mask) && pinned.cache.reserved_slot == -1);
+    }
+
+    for (const auto& text : {"R 3 S 4 1 0 1 0 -1 7", "PIN -1 S 4 1 0 1 0 -1 7",
+                             "PIN 8 S 4 1 0 1 0 -1 7", "PIN 1 4 0 7",
+                             "R 0 PIN 1 S 4 1 0 1 0 -1 7",
+                             "BASE 0 4 0 7", "R 0 S invalid",
                              "S 4 0 0 1 0 -2 7", "4 0 7 junk"}) {
         try {
             read(text);
