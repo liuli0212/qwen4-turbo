@@ -66,6 +66,8 @@ class Job:
         self.trace = None
         self.slices = 0
         self.generated = 0
+        self.decode_ms = 0.0
+        self.decode_tokens = 0
         self.wait = 0
 
     def available_slot(self, held):
@@ -116,6 +118,53 @@ class Job:
         if candidates is None:
             return "ram_miss"
         return "prefix_mismatch" if candidates else "no_candidate"
+
+    def record_slice(self, done, emitted, perf, input_count, before, after):
+        _, cached, ttft, decode, accepted, mem = done.split()
+        # Each slice emits one prefill token before starting its decode timer.
+        if emitted > 1:
+            self.decode_tokens += emitted - 1
+            self.decode_ms += float(decode)
+        first_slice = self.cached is None
+        if first_slice:
+            self.cached = int(cached)
+        if self.trace:
+            # STORE replaces all counters together at each DONE.
+            def delta(key):
+                return max(0, after.get(key, 0) - before.get(key, 0))
+
+            restored, errors = delta("restored_tokens"), delta("errors")
+            self.trace.segment(
+                perf, ttft, decode, emitted, mem, is_resume=input_count > self.length,
+                ssd_written=delta("written_bytes"), ssd_restored=restored, ssd_errors=errors,
+            )
+            if first_slice and self.trace.jobs[0] is self:
+                self.trace.row["cache_result"] = self.cache_result(restored, errors)
+        print(
+            f"prompt={input_count} cached={cached} ttft_ms={ttft} decode_ms={decode} "
+            f"accepted={accepted} GB={mem} slot={self.slot}",
+            flush=True,
+        )
+        return float(mem)
+
+    def summary(self):
+        return dict(
+            prompt=self.length,
+            priority=self.priority, task=self.task, transient=self.transient,
+            estimated_new_tokens=self.new_tokens,
+            cached=self.cached or 0,
+            generated=self.generated,
+            decode_tokens=self.decode_tokens,
+            decode_ms=round(self.decode_ms, 3),
+            decode_tps=round(self.decode_tokens * 1000 / self.decode_ms, 2) if self.decode_ms > 0 else None,
+            slot=self.slot,
+            slices=self.slices,
+            queue_ms=round(self.wait * 1000),
+            first_ms=round((self.first - self.start) * 1000) if self.first else None,
+            total_ms=round((CLOCK() - self.start) * 1000),
+            cancelled=self.cancelled,
+            stopped=self.stopped,
+        )
 
 
 class Queue:
@@ -475,111 +524,87 @@ class Worker:
             sig = signal.SIGUSR2 if pause else signal.SIGUSR1
             self.proc.send_signal(signal.SIGURG if stopped else sig)
 
+    def _run_slice(self, job, prompt, output, n, pulse, sampling, images):
+        """Yield one native frame's tokens and return whether it was paused."""
+        cold = bool(job.trace) and (not self.proc or self.proc.poll() is not None)
+        started_load = CLOCK() if cold else 0.0
+        self.start(pulse)
+        if cold:
+            job.trace.add_load_ms((CLOCK() - started_load) * 1000.0)
+        perf = None
+        prev_store = self.store
+        slice_tokens = 0
+        input_count = job.write_frame(
+            self.proc.stdin, prompt, output, n - len(output), sampling, images
+        )
+        paused = False
+        started = CLOCK()
+
+        def check():
+            nonlocal paused
+            if job.cancelled or job.stopped or paused or job.visual or not job.greedy:
+                return
+            elapsed = CLOCK() - started
+            if job.slot is None or elapsed < 0.10:
+                return
+            if self.queue.yield_to_waiter(job, job.slot, elapsed):
+                paused = True
+                self.interrupt(pause=True)
+
+        def heartbeat():
+            # A lost client must not kill unrelated suspended requests.
+            if job.cancelled or job.stopped:
+                return
+            try:
+                pulse()
+            except OSError:
+                job.cancelled = True
+                self.interrupt()
+
+        for line in self.lines(heartbeat, check):
+            if line.startswith("ERR "):
+                raise AgentRequestError(line[4:])
+            elif line.startswith("SLOT "):
+                job.slot = int(line.split()[1])
+            elif line.startswith("CANDIDATES ") and job.trace and job.slices == 1:
+                job.trace.row.setdefault("ssd_candidates", int(line.split()[1]))
+            elif line.startswith("PERF1 "):
+                perf = line.split()[1:]
+            elif line.startswith("TOK "):
+                slice_tokens += 1
+                if job.first is None:
+                    job.first = CLOCK()
+                    if job.trace:
+                        job.trace.first_token(job)
+                if job.cancelled or job.stopped:
+                    continue
+                output.append(int(line[4:]))
+                job.generated += 1
+                yield output[-1]
+            elif line.startswith("DONE "):
+                self.mem = job.record_slice(
+                    line, slice_tokens, perf, input_count, prev_store, self.store
+                )
+                return paused
+
     def generate(
         self, job, ids, n, pulse, temp=0.0, top_p=1.0, top_k=0, seed=None, images=()
     ):
         try:
             self.queue.acquire(job, pulse)
-        except (ConnectionError, OSError):
+        except OSError:
             job.cancelled = True
             with self.queue.cv:
                 self.cancels += 1
             raise
         output = array("i")
-        decode_ms = 0.0
-        decode_tokens = 0
         try:
             # Pack a long prompt once. On resume the native reader still sees
             # one contiguous token stream, with the emitted suffix after it.
             prompt = array("i", ids)
             sampling = f"{temp:.6g} {top_p:.6g} {top_k} {-1 if seed is None else seed}"
             while True:
-                cold = bool(job.trace) and (not self.proc or self.proc.poll() is not None)
-                started_load = CLOCK() if cold else 0.0
-                self.start(pulse)
-                if cold:
-                    job.trace.add_load_ms((CLOCK() - started_load) * 1000.0)
-                perf = None
-                prev_store = self.store if job.trace else None
-                is_resume = bool(output)
-                slice_tokens = 0
-                input_count = job.write_frame(
-                    self.proc.stdin, prompt, output, n - len(output), sampling, images
-                )
-                paused = False
-                started = CLOCK()
-
-                def check():
-                    nonlocal paused
-                    if job.cancelled or job.stopped or paused or job.visual or not job.greedy:
-                        return
-                    elapsed = CLOCK() - started
-                    if job.slot is None or elapsed < 0.10:
-                        return
-                    if self.queue.yield_to_waiter(job, job.slot, elapsed):
-                        paused = True
-                        self.interrupt(pause=True)
-
-                def heartbeat():
-                    # A lost client must not kill unrelated suspended requests.
-                    if job.cancelled or job.stopped:
-                        return
-                    try:
-                        pulse()
-                    except (OSError, ConnectionError):
-                        job.cancelled = True
-                        self.interrupt()
-
-                for line in self.lines(heartbeat, check):
-                    if line.startswith("ERR "):
-                        raise AgentRequestError(line[4:])
-                    elif line.startswith("SLOT "):
-                        job.slot = int(line.split()[1])
-                    elif line.startswith("CANDIDATES ") and job.trace and job.slices == 1:
-                        job.trace.row.setdefault("ssd_candidates", int(line.split()[1]))
-                    elif line.startswith("PERF1 "):
-                        perf = line.split()[1:]
-                    elif line.startswith("TOK "):
-                        slice_tokens += 1
-                        if job.first is None:
-                            job.first = CLOCK()
-                            if job.trace:
-                                job.trace.first_token(job)
-                        if job.cancelled or job.stopped:
-                            continue
-                        output.append(int(line[4:]))
-                        job.generated += 1
-                        yield output[-1]
-                    elif line.startswith("DONE "):
-                        _, cached, ttft, decode, al, mem = line.split()
-                        # Each slice emits one prefill token before starting
-                        # its decode timer. Sum decode times across slices.
-                        if slice_tokens > 1:
-                            decode_tokens += slice_tokens - 1
-                            decode_ms += float(decode)
-                        first_slice = job.cached is None
-                        if first_slice:
-                            job.cached = int(cached)
-                        if job.trace:
-                            # STORE replaces the counters together at each DONE.
-                            def delta(key):
-                                return max(0, self.store.get(key, 0) - prev_store.get(key, 0))
-
-                            restored = delta("restored_tokens")
-                            errors = delta("errors")
-                            job.trace.segment(
-                                perf, ttft, decode, slice_tokens, mem, is_resume=is_resume,
-                                ssd_written=delta("written_bytes"), ssd_restored=restored,
-                                ssd_errors=errors,
-                            )
-                            if first_slice and job.trace.jobs[0] is job:
-                                job.trace.row["cache_result"] = job.cache_result(restored, errors)
-                        self.mem = float(mem)
-                        print(
-                            f"prompt={input_count} cached={cached} ttft_ms={ttft} decode_ms={decode} accepted={al} GB={mem} slot={job.slot}",
-                            flush=True,
-                        )
-                        break
+                paused = yield from self._run_slice(job, prompt, output, n, pulse, sampling, images)
                 if (
                     not paused
                     or job.cancelled or job.stopped
@@ -591,7 +616,7 @@ class Worker:
                 # not yet entered the recurrent state, so it must be re-fed.
                 try:
                     self.queue.acquire(job, pulse, resume=True)
-                except (ConnectionError, OSError):
+                except OSError:
                     job.cancelled = True
                     break
             self.queue.remember(job)
@@ -611,27 +636,7 @@ class Worker:
             self.used = CLOCK()
             if job.cancelled:
                 self.cancels += 1
-            self.recent.append(
-                dict(
-                    prompt=job.length,
-                    priority=job.priority, task=job.task, transient=job.transient,
-                    estimated_new_tokens=job.new_tokens,
-                    cached=job.cached or 0,
-                    generated=job.generated,
-                    decode_tokens=decode_tokens,
-                    decode_ms=round(decode_ms, 3),
-                    decode_tps=round(decode_tokens * 1000 / decode_ms, 2) if decode_ms > 0 else None,
-                    slot=job.slot,
-                    slices=job.slices,
-                    queue_ms=round(job.wait * 1000),
-                    first_ms=round((job.first - job.start) * 1000)
-                    if job.first
-                    else None,
-                    total_ms=round((CLOCK() - job.start) * 1000),
-                    cancelled=job.cancelled,
-                    stopped=job.stopped,
-                )
-            )
+            self.recent.append(job.summary())
             self.queue.release(job)
 
     def drain(self, job, gen, *, stopped=False):
@@ -644,73 +649,47 @@ class Worker:
         for _ in gen:
             pass
 
-    def maintenance(self, cmd):
-        slot = int(cmd.split()[1]) if cmd.startswith("RECLAIM ") else None
-        guard = getattr(self, "_idle_guard", None)
-        check = getattr(guard, "spec", None) if guard else None
+    def _idle_command(self):
+        """Choose one action in priority order while the queue is locked."""
+        if not self.proc:
+            return None
+        now = CLOCK()
+        elapsed = now - self.used
+        level = pressure()
+        can_trim = self.last_trim < self.used
+        if level >= 4 and elapsed > 15:
+            return "EVICT"
+        if level >= 2 and elapsed > 10 and can_trim:
+            return "DROP"
+        if elapsed >= self.unload_after:
+            return "UNLOAD"
+        if can_trim and elapsed >= self.trim_after and self.mem > self.trim_gib:
+            return "PACK" if self.cold_int8 else "TRIM"
+        if (elapsed >= self.save_after and self.last_save < self.used
+                and now >= self.retry_save and self.store.get("enabled")):
+            return "IDLESAVE"
+        if elapsed >= 5:
+            slot = self.slot_memory.candidate(now)
+            if slot is not None:
+                return f"RECLAIM {slot}"
+        return None
+
+    def maintenance(self, cmd=None):
+        # Decide and reserve under the same lock. An incoming job can neither
+        # invalidate the idle decision nor take the stream before we claim it.
         with self.queue.cv:
             if self.queue.active or self.queue.waiting:
                 return False
-            if check is not None:
-                used_seen, min_idle = check
-                if self.used != used_seen or CLOCK() - self.used < min_idle:
+            if cmd is None:
+                cmd = self._idle_command()
+                if cmd is None:
                     return False
-            if slot is not None:
-                if self.slot_memory.candidate(CLOCK()) != slot:
-                    return False
-                prior = self.slot_memory.report["slots"][slot]
-                released = prior["kv_bytes"] + prior["snapshot_bytes"]
+            slot = int(cmd.split()[1]) if cmd.startswith("RECLAIM ") else None
+            if slot is not None and self.slot_memory.candidate(CLOCK()) != slot:
+                return False
             self.queue.active = "maintenance"
         try:
-            if self.proc:
-                if self.proc.poll() is not None:
-                    self.stop()
-                    return cmd != "SAVE"
-                # Metal/ObjC releases some buffers at the end of a command's
-                # autorelease pool. Read footprint again after that boundary.
-                if cmd == "SAVE" and not self.store.get("enabled"):
-                    return False
-                first = {"UNLOAD": "IDLESAVE", "EVICT": "FLUSH"}.get(cmd, cmd)
-                trimming = cmd in ("PACK", "TRIM", "DROP")
-                commands = [first, "FLUSH"] if trimming or slot is not None else [first]
-                ok = True
-                for instruction in commands:
-                    self.proc.stdin.write((instruction+"\n").encode())
-                    self.proc.stdin.flush()
-                    for line in self.lines(lambda: None):
-                        if line.startswith("ERR "):
-                            return False
-                        if line.startswith("IDLE "):
-                            _, footprint, success = line.split()
-                            self.mem = float(footprint)
-                            ok = ok and success == "1"
-                            break
-                if slot is not None:
-                    with self.queue.cv:
-                        if ok:
-                            self.queue.prefixes.pop(slot, None)
-                            self.slot_memory.reclaimed += 1
-                            self.slot_memory.released_bytes += released
-                        else:
-                            self.slot_memory.deferred += 1
-                            self.slot_memory.retry[slot] = CLOCK() + 300
-                    print(f"slot={slot} reclaim={ok} released_bytes={released if ok else 0}", flush=True)
-                    return ok
-                if ok and first in ("SAVE", "IDLESAVE", "TRIM", "PACK"):
-                    self.last_save = CLOCK()
-                if not ok:
-                    self.retry_save = CLOCK() + 60
-                if trimming:
-                    self.last_trim = CLOCK()
-                    with self.queue.cv:
-                        self.queue.prefixes.clear()
-                    with self.encoding:
-                        self.encoder.clear()
-                    self.trims += 1
-                if cmd in ("UNLOAD", "EVICT"):
-                    self.stop()
-                return ok
-            return cmd != "SAVE"
+            return self._perform_maintenance(cmd, slot)
         except Exception:
             self.errors += 1
             self.stop()
@@ -718,44 +697,62 @@ class Worker:
         finally:
             self.queue.release("maintenance")
 
+    def _perform_maintenance(self, cmd, slot):
+        if not self.proc:
+            return cmd != "SAVE"
+        if self.proc.poll() is not None:
+            self.stop()
+            return cmd != "SAVE"
+        if cmd == "SAVE" and not self.store.get("enabled"):
+            return False
+
+        if slot is not None:
+            prior = self.slot_memory.report["slots"][slot]
+            released = prior["kv_bytes"] + prior["snapshot_bytes"]
+        first = {"UNLOAD": "IDLESAVE", "EVICT": "FLUSH"}.get(cmd, cmd)
+        trimming = cmd in ("PACK", "TRIM", "DROP")
+        # Read the footprint again after Metal drains its autorelease pool.
+        commands = [first, "FLUSH"] if trimming or slot is not None else [first]
+        ok = True
+        for instruction in commands:
+            self.proc.stdin.write((instruction + "\n").encode())
+            self.proc.stdin.flush()
+            for line in self.lines(lambda: None):
+                if line.startswith("ERR "):
+                    return False
+                if line.startswith("IDLE "):
+                    _, footprint, success = line.split()
+                    self.mem = float(footprint)
+                    ok = ok and success == "1"
+                    break
+
+        if slot is not None:
+            with self.queue.cv:
+                if ok:
+                    self.queue.prefixes.pop(slot, None)
+                    self.slot_memory.reclaimed += 1
+                    self.slot_memory.released_bytes += released
+                else:
+                    self.slot_memory.deferred += 1
+                    self.slot_memory.retry[slot] = CLOCK() + 300
+            print(f"slot={slot} reclaim={ok} released_bytes={released if ok else 0}", flush=True)
+            return ok
+        if ok and first in ("SAVE", "IDLESAVE", "TRIM", "PACK"):
+            self.last_save = CLOCK()
+        if not ok:
+            self.retry_save = CLOCK() + 60
+        if trimming:
+            self.last_trim = CLOCK()
+            with self.queue.cv:
+                self.queue.prefixes.clear()
+            with self.encoding:
+                self.encoder.clear()
+            self.trims += 1
+        if cmd in ("UNLOAD", "EVICT"):
+            self.stop()
+        return ok
+
     def unload_idle(self):
-        guard = getattr(self, "_idle_guard", None)
-        if guard is None:
-            guard = self._idle_guard = threading.local()
         while True:
             time.sleep(10)
-            with self.queue.cv:
-                if not self.proc or self.queue.active or self.queue.waiting:
-                    continue
-                used = self.used
-                last_trim = self.last_trim
-                last_save = self.last_save
-                mem = self.mem
-                retry_save = self.retry_save
-                store_enabled = self.store.get("enabled")
-                slot = self.slot_memory.candidate(CLOCK())
-            now = CLOCK()
-            elapsed = now - used
-            level = pressure()
-            cmd = None
-            min_idle = 0
-            if level >= 4 and elapsed > 15:
-                cmd, min_idle = "EVICT", 15
-            elif level >= 2 and elapsed > 10 and last_trim < used:
-                cmd, min_idle = "DROP", 10
-            elif elapsed >= self.unload_after:
-                cmd, min_idle = "UNLOAD", self.unload_after
-            elif (last_trim < used and elapsed >= self.trim_after
-                  and mem > self.trim_gib):
-                cmd, min_idle = ("PACK" if self.cold_int8 else "TRIM"), self.trim_after
-            elif (elapsed >= self.save_after and last_save < used
-                  and now >= retry_save and store_enabled):
-                cmd, min_idle = "IDLESAVE", self.save_after
-            elif slot is not None and elapsed >= 5:
-                cmd, min_idle = f"RECLAIM {slot}", 5
-            if cmd is not None:
-                guard.spec = (used, min_idle)
-                try:
-                    self.maintenance(cmd)
-                finally:
-                    guard.spec = None
+            self.maintenance()

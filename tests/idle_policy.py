@@ -1,4 +1,4 @@
-"""Test the live watchdog loop without waiting half an hour or using Metal."""
+"""Test one watchdog cycle at a time without waiting or using Metal."""
 
 from pathlib import Path
 import sys
@@ -29,18 +29,19 @@ def run(elapsed, gib, level=1, cold=False, trimmed=False, busy=False, saved=Fals
     calls = []
     if busy:
         worker.queue.active = object()
-    else:
-        worker.maintenance = calls.append
+
+    def execute(cmd, slot):
+        assert worker.queue.active == "maintenance"
+        calls.append(cmd)
+        return True
+
+    worker._perform_maintenance = execute
     with (
-        patch.object(runtime.time, "sleep", side_effect=[None, StopIteration()]),
         patch.object(runtime, "CLOCK", return_value=worker.used + elapsed),
         patch.object(runtime, "pressure", return_value=level),
     ):
-        try:
-            worker.unload_idle()
-        except StopIteration:
-            pass
-    assert worker.proc is not None
+        assert worker.maintenance() == bool(calls)
+    assert bool(worker.queue.active) == busy
     return calls
 
 
@@ -73,6 +74,10 @@ def test_slot_policy():
         slots.update(dict(report, active_slot=1), False)
     assert slots.candidate(1799) is None and slots.candidate(1800) == 0
     assert run(801, 45, saved=True, slots=slots) == ["RECLAIM 0"]
+    slots.timeout = 1000
+    assert run(4, 45, saved=True, slots=slots) == []
+    assert run(5, 45, saved=True, slots=slots) == ["RECLAIM 0"]
+    slots.timeout = 1800
     assert run(801, 45, saved=True, slots=slots, waiting=True) == []
     assert run(801, 45, saved=True, slots=slots, busy=True) == []
     assert run(801, 45, saved=True, slots=slots, level=2) == ["DROP"]
@@ -96,10 +101,10 @@ def test_slot_policy():
         assert slots.deferred == 1 and slots.candidate(2100) is None
         assert len(worker.queue.prefixes) == 2
     with patch.object(runtime, "CLOCK", return_value=2101):
-        worker._idle_guard = Mock()
-        worker._idle_guard.spec = (999, 5)
+        # A newly active request blocks even a previously eligible slot.
+        worker.queue.active = object()
         assert not worker.maintenance("RECLAIM 0")
-        worker._idle_guard.spec = (1000, 5)
+        worker.queue.active = None
         assert worker.maintenance("RECLAIM 0")
         assert worker.queue.prefixes == {1: (2,)}
         assert slots.reclaimed == 1 and slots.released_bytes == 144

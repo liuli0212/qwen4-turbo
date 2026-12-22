@@ -14,33 +14,6 @@
 
 namespace q4t {
 
-std::vector<VisionImageInput> load_vision_bundle(std::istream& in) {
-    size_t total = 0;
-    uint32_t magic = 0, count = 0;
-    in.read(reinterpret_cast<char*>(&magic), 4);
-    in.read(reinterpret_cast<char*>(&count), 4);
-    if (!in || magic != 0x56345131u || count > 8u)
-        throw std::runtime_error("Invalid vision bundle header");
-    std::vector<VisionImageInput> out(count);
-    for (uint32_t i = 0; i < count; ++i) {
-        auto& img = out[i];
-        in.read(reinterpret_cast<char*>(&img.hash), 8);
-        in.read(reinterpret_cast<char*>(&img.grid_t), 4);
-        in.read(reinterpret_cast<char*>(&img.grid_h), 4);
-        in.read(reinterpret_cast<char*>(&img.grid_w), 4);
-        if (!in || img.grid_t == 0 || img.grid_h == 0 || img.grid_w == 0 ||
-            (img.grid_h % 2u) != 0 || (img.grid_w % 2u) != 0 ||
-            img.grid_t != 1 || img.grid_h > 512 || img.grid_w > 512 || !img.hash ||
-            (total += size_t(img.grid_h) * img.grid_w) > 8192)
-            throw std::runtime_error("Invalid vision grid dimensions");
-        size_t n_floats = size_t(img.grid_t) * img.grid_h * img.grid_w * 1536u;
-        img.patches.resize(n_floats);
-        in.read(reinterpret_cast<char*>(img.patches.data()), n_floats * sizeof(float));
-        if (!in) throw std::runtime_error("Truncated vision patch data");
-    }
-    return out;
-}
-
 struct VisionEncoder::Impl {
     bool loaded = false;
     id<MTLDevice> dev = nil;

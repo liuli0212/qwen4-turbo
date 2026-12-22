@@ -19,6 +19,7 @@ def test_slices(repeats=70000, anchor=0, transient=False):
     pipe = BytesIO()
     worker = object.__new__(Worker)
     worker.proc = Mock(stdin=pipe)
+    worker.store = {}
     worker.start = Mock()
     worker.interrupt = Mock()
     worker.queue = Mock()

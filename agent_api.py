@@ -25,6 +25,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from collections import OrderedDict
+from contextlib import ExitStack, suppress
 from functools import lru_cache
 from tokenizers import Tokenizer
 from tokenizers.decoders import DecodeStream
@@ -513,7 +514,155 @@ def sampling_options(req):
         raise RequestError(invalid)
     if seed is not None and (not isinstance(seed, int) or not 0 <= seed < 2**64):
         raise RequestError(invalid)
-    return temp, top_p, top_k, seed, stops
+    return dict(temp=temp, top_p=top_p, top_k=top_k, seed=seed), stops
+
+
+def output_budget(req, length, tools, task):
+    limit = req.get("max_completion_tokens")
+    if limit is None:
+        limit = req.get("max_tokens")
+    if isinstance(limit, bool):
+        raise RequestError("Invalid output limit")
+    n = default_max_tokens(length, tools, task) if limit is None else int(limit)
+    if n < 1:
+        raise RequestError("Invalid output limit")
+    return min(n, LIMIT - length)
+
+
+def expand_images(ids, images):
+    expanded = []
+    remaining = iter(images)
+    for token in ids:
+        if token == 248056:
+            _, height, width, _ = next(remaining)
+            expanded.extend([token] * (height * width // 4))
+        else:
+            expanded.append(token)
+    if len(expanded) >= LIMIT:
+        raise ContextOverflow()
+    if next(remaining, None) is not None:
+        raise RequestError("Invalid image placement")
+    return expanded
+
+
+def encode_prompt(messages, tools, images, policy, requested_effort):
+    effort = policy.effort
+    with worker.encoding:
+        ids = worker.encoder.encode(messages, tools, effort)
+        # Keep the header stable across long adaptive turns. For a direct
+        # answer, close the thinking block at the end of the prompt.
+        stable = (requested_effort == "auto" and len(ids) >= 16384
+                  and policy.task in ("chat", "review") and not images)
+        template = "high" if stable else effort
+        if template != effort:
+            ids = worker.encoder.encode(messages, tools, template)
+            if effort == "off":
+                ids.append(248069)
+                if len(ids) >= LIMIT:
+                    raise ContextOverflow()
+            else:
+                effort = template
+    if images:
+        ids = expand_images(ids, images)
+    return ids, effort, template
+
+
+class ChatResponse:
+    """One reply, including any tool repair, sent as JSON or streamed as SSE."""
+
+    def __init__(self, handler, req, required):
+        self.handler = handler
+        self.trace = handler.trace
+        self.req = req
+        self.required = required
+        self.streaming = bool(req.get("stream"))
+        self.message = {"role": "assistant", "content": ""}
+        self.count = 0
+        self.visible = False
+        self.meta = dict(
+            id=self.trace.row["id"], model=MODEL, created=int(time.time()),
+            object="chat.completion.chunk" if self.streaming else "chat.completion",
+        )
+
+    def start(self):
+        if self.streaming:
+            self.handler.send_response(200)
+            self.handler.send_header("Content-Type", "text/event-stream")
+            self.handler.send_header("Cache-Control", "no-cache")
+            self.handler.end_headers()
+            self.handler.started = True
+            self.chunk({"role": "assistant"})
+
+    def chunk(self, delta, finish=None):
+        choice = dict(index=0, delta=delta, finish_reason=finish)
+        self.handler.sse(dict(**self.meta, choices=[choice]))
+
+    def emit(self, delta):
+        if not delta or (self.required and "content" in delta):
+            return
+        self.visible = True
+        if self.streaming:
+            self.chunk(delta)
+            if delta.get("reasoning_content"):
+                self.trace.reasoning()
+            if delta.get("content"):
+                self.trace.visible()
+        else:
+            for key, text in delta.items():
+                self.message[key] = self.message.get(key, "") + text
+
+    def consume(self, job, gen, decoder):
+        last_token = None
+        try:
+            for last_token in gen:
+                self.count += 1
+                self.emit(decoder.push(last_token))
+                if decoder.stopped:
+                    worker.drain(job, gen, stopped=True)
+                    break
+        except BaseException:
+            # Drain the native frame before another request takes the stream.
+            with suppress(Exception):
+                worker.drain(job, gen)
+            raise
+        self.emit(decoder.flush())
+        return "stop" if last_token in END or decoder.stopped else "length"
+
+    def usage(self):
+        jobs = self.trace.jobs
+        prompt = sum(job.length for job in jobs)
+        usage = dict(
+            prompt_tokens=prompt,
+            completion_tokens=self.count,
+            total_tokens=prompt + self.count,
+            prompt_tokens_details=dict(cached_tokens=sum(job.cached or 0 for job in jobs)),
+        )
+        if len(jobs) > 1:
+            # Hermes uses the initial request alone for its context meter.
+            usage.update(initial_prompt_tokens=jobs[0].length, initial_cached_tokens=jobs[0].cached or 0)
+        return usage
+
+    def finish(self, reason, calls):
+        if calls:
+            if self.req.get("parallel_tool_calls") is False:
+                calls = calls[:1]
+            reason = "tool_calls"
+            self.trace.row["tool_calls"] = len(calls)
+            if self.streaming:
+                self.chunk({"tool_calls": [dict(c, index=i) for i, c in enumerate(calls)]})
+                self.trace.visible()
+            else:
+                self.message["tool_calls"] = calls
+                self.message["content"] = self.message["content"] or None
+        if self.streaming:
+            self.chunk({}, reason)
+            if (self.req.get("stream_options") or {}).get("include_usage"):
+                self.handler.sse(dict(**self.meta, choices=[], usage=self.usage()))
+            self.handler.wfile.write(b"data: [DONE]\n\n")
+        else:
+            choice = dict(index=0, message=self.message, finish_reason=reason)
+            self.handler.send_json(200, dict(**self.meta, choices=[choice], usage=self.usage()))
+        self.trace.row.update(status=200, finish_reason=reason)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -641,19 +790,15 @@ class Handler(BaseHTTPRequestHandler):
             self.trace.row.update(priority=policy.priority, task=policy.task,
                                   transient=policy.transient)
             # Leave two admission slots for interactive traffic under load.
-            background = policy.priority == "background"
-            if background and not worker.background.acquire(blocking=False):
-                return self.error(503, "Background queue full")
-            try:
+            with ExitStack() as admission:
+                if policy.priority == "background":
+                    if not worker.background.acquire(blocking=False):
+                        return self.error(503, "Background queue full")
+                    admission.callback(worker.background.release)
                 if not worker.admit.acquire(blocking=False):
                     return self.error(503, "Local GPU busy")
-                try:
-                    self.chat(req, policy)
-                finally:
-                    worker.admit.release()
-            finally:
-                if background:
-                    worker.background.release()
+                admission.callback(worker.admit.release)
+                self.chat(req, policy)
         except RequestError as exc:
             self.error(400, str(exc))
         except ContextOverflow:
@@ -699,7 +844,7 @@ class Handler(BaseHTTPRequestHandler):
                 400, "Use inline base64 PNG, JPEG or WebP within the image limits"
             )
         tools, schemas, required = request_tools(req)
-        temp, top_p, top_k, seed, stops = sampling_options(req)
+        sampling, stops = sampling_options(req)
         messages = req["messages"]
         if required:
             messages = [*messages, dict(
@@ -709,226 +854,56 @@ class Handler(BaseHTTPRequestHandler):
         if len(tools) > 512:
             return self.error(400, "Invalid tool count or message list")
 
-        effort = policy.effort
-        with worker.encoding:
-            ids = worker.encoder.encode(messages, tools, effort)
-            # The model places the effort instruction BEFORE the tools. For
-            # long adaptive chats keep the same high header on every turn.
-            # Close the native thinking block at the tail for direct answers.
-            stable = (self.trace.row["requested_effort"] == "auto" and len(ids) >= 16384 and
-                      policy.task in ("chat", "review") and not images)
-            if stable and effort != "high":
-                ids = worker.encoder.encode(messages, tools, "high")
-                if effort == "off":
-                    ids.append(248069)
-                    if len(ids) >= LIMIT:
-                        raise ContextOverflow()
-                else:
-                    effort = "high"
-            self.trace.row["template_effort"] = "high" if stable else effort
-        if images:
-            expanded = []
-            it = iter(images)
-            for tok in ids:
-                if tok == 248056:
-                    _, gh, gw, _ = next(it)
-                    expanded.extend([tok] * (gh * gw // 4))
-                else:
-                    expanded.append(tok)
-            if len(expanded) >= LIMIT:
-                raise ContextOverflow()
-            if next(it, None) is not None:
-                return self.error(400, "Invalid image placement")
-            ids = expanded
+        ids, effort, template = encode_prompt(
+            messages, tools, images, policy, self.trace.row["requested_effort"]
+        )
+        budget = output_budget(req, len(ids), tools, policy.task)
+        temp = sampling["temp"]
+        response = ChatResponse(self, req, required)
         print(
-            f"request prompt={len(ids)} tools={len(tools)} effort={effort} stream={bool(req.get('stream'))} temp={temp}",
+            f"request prompt={len(ids)} tools={len(tools)} effort={effort} stream={response.streaming} temp={temp}",
             flush=True,
         )
-        limit = req.get("max_completion_tokens")
-        if limit is None:
-            limit = req.get("max_tokens")
-        if isinstance(limit, bool):
-            return self.error(400, "Invalid output limit")
-        n = (
-            default_max_tokens(len(ids), tools, policy.task)
-            if limit is None
-            else int(limit)
-        )
-        if n < 1:
-            return self.error(400, "Invalid output limit")
-        n = min(n, LIMIT - len(ids))
-        streaming = bool(req.get("stream"))
         self.trace.row.update(
-            context_tokens=len(ids),
-            tools=len(tools),
-            images=len(images),
-            effort=effort,
-            stream=streaming,
-            temperature=temp,
-            max_tokens=n,
-            prepare_ms=self.trace.elapsed(),
+            context_tokens=len(ids), tools=len(tools), images=len(images),
+            effort=effort, template_effort=template, stream=response.streaming,
+            temperature=temp, max_tokens=budget, prepare_ms=self.trace.elapsed(),
         )
-        meta = dict(
-            id=self.trace.row["id"],
-            model=MODEL,
-            created=int(time.time()),
-            object="chat.completion.chunk" if streaming else "chat.completion",
-        )
-
-        def chunk(delta, finish=None):
-            self.sse(
-                dict(**meta, choices=[dict(index=0, delta=delta, finish_reason=finish)])
-            )
-
-        if streaming:
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Cache-Control", "no-cache")
-            self.end_headers()
-            self.started = True
-            chunk({"role": "assistant"})
-        count = 0
-        prompt_count = 0
-        cached = 0
-        msg = {"role": "assistant", "content": ""}
         anchor = tool_boundary(ids, required) if tools and not images else 0
+        response.start()
         for attempt in range(2):
             decoder = Decoder(worker.encoder.tok, schemas, effort != "off", stops=stops)
-            job = Job(ids, n, bool(images), temp)
+            job = Job(ids, budget, bool(images), temp)
             job.anchor = anchor
             job.priority = policy.priority
             job.transient = policy.transient
             job.task = policy.task
             job.trace = self.trace
             self.trace.jobs.append(job)
-            gen = worker.generate(
-                job,
-                ids,
-                n,
-                self.pulse,
-                temp=temp,
-                top_p=top_p,
-                top_k=top_k,
-                seed=seed,
-                images=images,
-            )
-            last_tok = None
-            visible = False
+            gen = worker.generate(job, ids, budget, self.pulse, images=images, **sampling)
+            reason = response.consume(job, gen, decoder)
 
-            def emit(delta):
-                nonlocal visible
-                if not delta:
-                    return
-                if required and "content" in delta:
-                    return
-                visible = True
-                if streaming:
-                    chunk(delta)
-                    if delta.get("reasoning_content"):
-                        self.trace.reasoning()
-                    if delta.get("content"):
-                        self.trace.visible()
-                else:
-                    for k, v in delta.items():
-                        msg[k] = msg.get(k, "") + v
+            complete = not decoder.invalid and decoder.body is None
+            if complete and (decoder.calls or not required):
+                return response.finish(reason, decoder.calls)
 
-            try:
-                for token in gen:
-                    last_tok = token
-                    count += 1
-                    emit(decoder.push(token))
-                    if decoder.stopped:
-                        worker.drain(job, gen, stopped=True)
-                        break
-            except BaseException:
-                try:
-                    worker.drain(job, gen)
-                except Exception:
-                    pass
-                raise
-            prompt_count += len(ids)
-            cached += job.cached or 0
-            emit(decoder.flush())
-            finish = "stop" if last_tok in END or decoder.stopped else "length"
-            bad = (
-                decoder.invalid
-                or decoder.body is not None
-                or (required and not decoder.calls)
-            )
-            if not bad:
-                break
             with worker.queue.cv:
                 worker.invalid_calls += 1
-            # Never execute a partial or malformed group. Retry once only if
-            # nothing has been exposed to the caller and budget remains.
-            if (
-                not attempt
-                and not visible
-                and not images
-                and finish != "length"
-                and n > count
-            ):
-                with worker.encoding:
-                    ids = worker.encoder.encode(repair_input(messages), tools,
-                                                "high" if stable else effort)
-                    if stable and effort == "off":
-                        ids.append(248069)
-                n = min(n - count, LIMIT - len(ids))
-                if n > 0:
-                    continue
-            if finish == "length" and not decoder.invalid:
-                if decoder.calls and decoder.body is None:
-                    break
-                if not required:
-                    decoder.calls = []
-                    break
-            return self.error(
-                422, "Model did not emit a valid tool call. No action was dispatched."
-            )
-        if decoder.calls:
-            if req.get("parallel_tool_calls") is False:
-                decoder.calls = decoder.calls[:1]
-            finish = "tool_calls"
-            self.trace.row["tool_calls"] = len(decoder.calls)
-            if streaming:
-                chunk(
-                    {
-                        "tool_calls": [
-                            dict(**c, index=i) for i, c in enumerate(decoder.calls)
-                        ]
-                    }
-                )
-                self.trace.visible()
-            else:
-                msg["tool_calls"] = decoder.calls
-                msg["content"] = msg["content"] or None
-        usage = dict(
-            prompt_tokens=prompt_count,
-            completion_tokens=count,
-            total_tokens=prompt_count + count,
-            prompt_tokens_details=dict(cached_tokens=cached),
-        )
-        if len(self.trace.jobs) > 1:
-            # Aggregate compute remains visible for accounting. Hermes uses
-            # these first-attempt fields for its window and compression meter.
-            first = self.trace.jobs[0]
-            usage.update(initial_prompt_tokens=first.length,
-                         initial_cached_tokens=first.cached or 0)
-        if streaming:
-            chunk({}, finish)
-            if (req.get("stream_options") or {}).get("include_usage"):
-                self.sse(dict(**meta, choices=[], usage=usage))
-            self.wfile.write(b"data: [DONE]\n\n")
-        else:
-            self.send_json(
-                200,
-                dict(
-                    **meta,
-                    choices=[dict(index=0, message=msg, finish_reason=finish)],
-                    usage=usage,
-                ),
-            )
-        self.trace.row.update(status=200, finish_reason=finish)
+            # A truncated optional call may end as plain text. Never expose
+            # a partial group, or start a retry after sending visible text.
+            if reason == "length" and not decoder.invalid and not required:
+                return response.finish(reason, [])
+            if attempt or response.visible or images or reason == "length" or budget <= response.count:
+                break
+
+            with worker.encoding:
+                ids = worker.encoder.encode(repair_input(messages), tools, template)
+                if template == "high" and effort == "off":
+                    ids.append(248069)
+            budget = min(budget - response.count, LIMIT - len(ids))
+            if budget <= 0:
+                break
+        return self.error(422, "Model did not emit a valid tool call. No action was dispatched.")
 
 
 if __name__ == "__main__":

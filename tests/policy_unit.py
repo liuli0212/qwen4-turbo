@@ -140,13 +140,15 @@ def interfaces():
 
     enc = api.Encoder()
     outputs = []
+    include_eos = True
     budgets = []
 
     def generate(job, ids, *args, **kwargs):
         budgets.append(job.need - job.length)
         job.cached = len(ids) - 50
         yield from enc.tok.encode(outputs.pop(0), add_special_tokens=False).ids
-        yield 248046
+        if include_eos:
+            yield 248046
 
     worker = SimpleNamespace(
         encoder=enc,
@@ -236,19 +238,36 @@ def interfaces():
             exc = error(response_format={"type": kind})
             assert _is_structured_output_rejection(exc)
             assert not classify_api_error(exc).should_compress
+        tools = [dict(type="function", function=dict(name="f"))]
+        valid = "<tool_call><function=f></function></tool_call>"
         for stream in (True, False):
-            outputs.extend(["oops", "<tool_call><function=f></function></tool_call>"])
+            outputs.extend(["oops", valid])
             status, result = call(
                 stream=stream,
                 stream_options=dict(include_usage=True),
                 tool_choice="required",
-                tools=[dict(type="function", function=dict(name="f"))],
+                tools=tools,
             )
             assert status == 200
             u = openai.types.CompletionUsage(**result["usage"])
             assert 3000 < u.initial_prompt_tokens < 4000 and u.prompt_tokens > 6000
             assert u.initial_cached_tokens == u.initial_prompt_tokens - 50
             assert u.prompt_tokens_details.cached_tokens == u.prompt_tokens - 100
+        # Visible output must not be replayed, even on a malformed tool group.
+        before = len(budgets)
+        outputs.append("already visible<tool_call>broken</tool_call>")
+        assert call(tools=tools)[0] == 422 and len(budgets) == before + 1
+
+        # An output limit in the middle of a group must not expose its first call.
+        include_eos = False
+        outputs.append("partial" + valid + "<tool_call>")
+        status, result = call(tools=tools)
+        choice = result["choices"][0]
+        assert status == 200 and choice["finish_reason"] == "length"
+        assert choice["message"] == {"role": "assistant", "content": "partial"}
+        outputs.append(valid + "<tool_call>")
+        assert call(tools=tools, tool_choice="required")[0] == 422
+
     print(
         "Hermes overflow classification, structured output fallback, SSE and JSON retry usage passed"
     )
