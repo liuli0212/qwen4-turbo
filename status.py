@@ -10,7 +10,7 @@ import threading
 import time
 import webbrowser
 
-from config import KEY_FILE as KEY, PORT, format_bytes as amount, slot_label
+from config import KEY_FILE as KEY, PORT, format_bytes as amount
 
 BASE = f"http://127.0.0.1:{PORT}/v1"
 _client = None
@@ -54,7 +54,7 @@ def console(s):
     )
     if s.get("slot_limits"):
         limits = " / ".join(f"{n:,}" for n in s["slot_limits"])
-        print(f"会话上限    主会话 / 辅助会话 / 短请求    {limits} token（含输出预算）")
+        print(f"会话上限    槽位 0 / 1 / 2    {limits} token（含输出预算）")
     mem = s.get("memory", {})
     if mem.get("slots"):
         print(f"会话 KV {mem['kv_bytes']/2**30:.2f} GiB    快照 {mem['snapshot_bytes']/2**30:.2f} GiB"
@@ -63,7 +63,7 @@ def console(s):
         for row in mem["slots"]:
             if not (row["kv_bytes"] or row["snapshot_bytes"]):
                 continue
-            label = slot_label(row["slot"])
+            label = f"槽位 {row['slot']}"
             if row["packed_bytes"]:
                 label += "（压缩）"
             idle = row["idle_seconds"]

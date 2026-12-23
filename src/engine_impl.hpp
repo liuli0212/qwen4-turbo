@@ -344,11 +344,13 @@ struct Qwen4Engine::Impl {
         std::vector<ImageSpan> images;
         std::deque<Snapshot> points;
         uint64_t uid = 0;
+        uint64_t last_used = 0;
         int dflash_valid_pos = 0;
         int prompt_anchor = -1;
         bool transient = false;
         bool approximate = false;
 
+        int reused_pos = 0;
         int saved_pos = 0;
         PageStore::Lease lease;
         PageStore::Ticket ticket;
@@ -373,8 +375,9 @@ struct Qwen4Engine::Impl {
 
     PageStore store;
     std::array<Branch, slot::count> branches;
-    int active = slot::primary;
-    slot::Policy policy{0, 32768};
+    int active = 0;
+    int slot_limit = 0;
+    uint64_t use_counter = 0;
     uint64_t next_branch_uid = 0;
     Branch& current() { return branches[active]; }
     size_t qsa_count() const { return weights.layers.size() - linear.size(); }
@@ -499,7 +502,6 @@ struct Qwen4Engine::Impl {
     void invalidate_current_branch();
     void discard(Branch& branch);
     void switch_to(int index);
-    void apply_plan(const slot::Policy::Selection& sel);
     void rewind_branch(int checkpoint_pos);
     void pack_idle(Branch& branch);
     void unpack_kv();

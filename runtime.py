@@ -3,7 +3,6 @@
 from array import array
 from collections import deque
 import json
-import os
 import signal
 import sys
 import threading
@@ -24,17 +23,7 @@ from vision import materialize_missing_images
 from write_monitor import WriteMonitor
 
 
-def secondary_limit():
-    # KV pages grow on demand. Keep the smaller default on low-memory hosts.
-    try:
-        ram = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
-    except (ValueError, OSError):
-        ram = 0
-    default = 327680 if ram >= 128 * 2**30 else (262144 if ram >= 96 * 2**30 else 32768)
-    return min(LIMIT, max(32768, int(os.environ.get("Q4_SECONDARY_LIMIT", default))))
-
-
-CAPACITY = (LIMIT, secondary_limit(), 16384)
+SLOT_COUNT = 3
 CLOCK = time.monotonic
 
 
@@ -189,11 +178,8 @@ class Queue:
         held = self.held_slots()
         if extra is not None:
             held.add(extra)
-        # All new requests share the same capacity ceiling. Suspended jobs
-        # already own a slot, so they remain eligible even if all are held.
-        limit = max(CAPACITY)
-        if held:
-            limit = max((cap for i, cap in enumerate(CAPACITY) if i not in held), default=0)
+        # Resumes own their slot. A new job needs any free slot.
+        limit = LIMIT if len(held) < SLOT_COUNT else 0
         ready = [j for j in self.waiting if j.slot is not None or j.need <= limit]
         return min(ready, key=self.rank, default=None)
 
@@ -276,7 +262,7 @@ class Worker:
         self.admit = threading.BoundedSemaphore(16)
         self.background = threading.BoundedSemaphore(14)
         self.used = CLOCK()
-        self.slot_memory = SlotMemory(self.config.slot_idle_seconds, len(CAPACITY))
+        self.slot_memory = SlotMemory(self.config.slot_idle_seconds, SLOT_COUNT)
         self.idle = IdlePolicy(self.config)
         self.mem = 0
         self.store = {}
@@ -315,7 +301,7 @@ class Worker:
                     k: sum(job.priority == k for job in self.queue.waiting)
                     for k in Queue.PRIORITY_DELAY
                 },
-                slot_limits=list(CAPACITY),
+                slot_limits=[LIMIT] * SLOT_COUNT,
                 yields=self.queue.yields,
                 completed=self.completed,
                 stopped=self.stops,
@@ -348,7 +334,7 @@ class Worker:
             return
         if self.client.proc:
             self.stop()
-        env = self.config.subprocess_env(CAPACITY[1], self.monitor.root)
+        env = self.config.subprocess_env(self.monitor.root)
         with self.queue.cv:
             self.store = {}
         self.client.spawn(LIMIT, env)

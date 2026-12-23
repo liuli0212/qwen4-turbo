@@ -83,7 +83,7 @@ with (
                 max_tokens=12,
             )
             assert color in answer, answer
-        # Unified 3-slot layout: short vision requests land in slot 2 (short_chat)
+        # The title in slot 2 is cheaper to replace than either text session
         # and do NOT evict long text sessions in slots 0 and 1.
         assert all(r["slot"] == 2 for r in stats()["recent"][-3:])
         cached = [post(prompt)[1] for prompt in prompts[:2]]

@@ -8,6 +8,12 @@ constexpr uint32_t page_tokens = 256;
 constexpr uint32_t step_tokens = 64 * 1024;
 constexpr uint32_t threshold = 2 * step_tokens;
 
+// Only on a full miss. A rewind must retain all pages covering its prefix.
+constexpr bool oversized(uint32_t allocated_pages, uint32_t tokens) {
+    const uint32_t allocated = allocated_pages * page_tokens;
+    return allocated >= 32768 && tokens <= allocated / 4;
+}
+
 // Only grow. A restore may jump directly to an arbitrary prefix length.
 // Keep small allocations geometric, then round up on a fixed token grid.
 constexpr uint32_t capacity(uint32_t current, uint32_t required, uint32_t limit,

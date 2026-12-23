@@ -16,7 +16,7 @@ A native **Apple Silicon Metal** inference engine and local OpenAI-compatible HT
   - `dflash2.mm` shares one Metal dispatch sequence between inference and profiling. `draft_window.hpp` tracks which context rows each slot can reuse after a rewind.
   - Greedy tool-call suffix lookup (`ToolDraft`) accelerates repeated/continued tool-call patterns with full target-model verification.
 - **Cooperative Scheduling & Multi-Slot KV Cache (`runtime.py`, `request_policy.py`)**
-  - Preemptible chunked prefill & decode scheduling across up to 16 concurrent admissions and 3 KV slots (`512K` primary, RAM-scaled `320K`/`256K`/`32K` secondary, `16K` short slot).
+  - Preemptible chunked prefill & decode scheduling across up to 16 concurrent admissions and 3 equal KV slots. Each supports up to 524,288 tokens including the output budget. KV pages grow on demand and conversations stay in their slot as they grow.
   - Request priority (`foreground` / `normal` / `background`), read-only cache policies for background tasks (compression, titles, memory/review), and branch boundary protection.
 - **Incremental SSD KV & State Persistence (`src/page_store.hpp`, `src/cold_kv.hpp`)**
   - Stores verified v8 (`QGP5`) KV pages, `ImageSpan` metadata, and DeltaNet/model state snapshots incrementally on disk (`~/.cache/qwen4-turbo/pages/`), with hash/prefix verification, atomic index updates, and automatic stale/capacity eviction across both text and multimodal sessions.
@@ -28,7 +28,7 @@ A native **Apple Silicon Metal** inference engine and local OpenAI-compatible HT
 
 ## Requirements / 运行环境与依赖
 
-- **Hardware / OS**: Apple Silicon Mac (macOS; long-context 512K + 320K multi-slot workloads target high-memory Macs such as 96–128 GiB Unified Memory)
+- **Hardware / OS**: Apple Silicon Mac (macOS; long simultaneous conversations benefit from 96–128 GiB of unified memory. Three fully allocated 512K slots use about 34.7 GiB for KV alone, in addition to weights, snapshots and scratch buffers)
 - **Toolchain**: Xcode Command Line Tools (`clang++`, `clang`, `make`, `Foundation`, `Metal`, `IOKit`, `CoreFoundation`)
 - **Python**: Python 3.11 recommended (tested with `tokenizers==0.22.2`, see `requirements.txt`)
 
@@ -237,7 +237,6 @@ Cross-process v7 SSD checkpoint persistence (`524,224` tokens, synthetic transcr
 | `Q4_PORT` | `8317` | Loopback HTTP port / 本机 HTTP 端口 |
 | `Q4_API_KEY_FILE` | `~/.hermes/qwen-turbo.key` | Bearer key file path / Bearer 密钥文件路径 |
 | `Q4_DEFAULT_MAX_TOKENS` | `32768` | Default `max_tokens` reservation / 默认输出预留长度 |
-| `Q4_SECONDARY_LIMIT` | Auto (`327680` / `262144` / `32768`) | Secondary slot capacity by host RAM / 辅助槽上限 |
 | `Q4_AUTO_EFFORT` | `0` | Enable automatic reasoning effort (`1` to enable) / 自动思考档位 |
 | `Q4_PERSIST` | `1` | Enable v8 SSD KV persistence (`0` to disable) / 磁盘缓存开关 |
 | `Q4_SLOT_IDLE_SECONDS` | `1800` | Check parked slots for eviction after this many idle seconds, 0 disables / 单会话闲置回收秒数，0 关闭 |

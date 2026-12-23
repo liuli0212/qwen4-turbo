@@ -39,6 +39,17 @@ def main():
     with tempfile.TemporaryDirectory() as empty, worker(empty, minimum=16384, stride=16384) as p:
         expected, hit = generate(p, edited)
         assert hit == 0 and result == expected
+        # A real fork at 18,673 shares the earlier 16K point. Prefer it to
+        # a fresh 20K tail on the fork, without adding a third manifest.
+        sibling = edited.copy()
+        sibling[18673] += 1
+        assert call(p, sibling)[1] == 16384
+        assert call(p, "FLUSH")[2][3] == 0
+        assert len(list(Path(empty).rglob("16384-*.idx"))) == 1
+        assert len(list(Path(empty).rglob("20480-*.idx"))) <= 1
+        call(p, "DROP")
+        sibling[18673] += 1
+        assert call(p, sibling)[1] == 16384
         p.stdin.close()
     print("Aligned restart, full anchor, shared pages and greedy parity passed")
 

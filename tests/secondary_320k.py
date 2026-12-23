@@ -1,7 +1,7 @@
-"""Exercise the 320 Ki-token secondary slot with a 32 Ki-token output budget.
+"""Exercise a second long conversation, preemption, and in-place replay.
 
 Uses a private Metal process, synthetic prompts and no disk checkpoints.
-The answer is intentionally short. Allow several minutes for first prefill.
+Pass --quick for a shorter input with a large output reservation.
 """
 import os
 from pathlib import Path
@@ -15,7 +15,9 @@ from idle_api import client, service, stats
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from agent_api import Encoder, MODEL  # noqa: E402
 
-os.environ.update(Q4_PERSIST="0", Q4_SECONDARY_LIMIT="327680", Q4_DEFAULT_MAX_TOKENS="32768")
+# The quick case exceeds the old 320K limit without generating a long answer.
+size, budget = (22500, 400000) if "--quick" in sys.argv else (237613, 32768)
+os.environ.update(Q4_PERSIST="0", Q4_DEFAULT_MAX_TOKENS=str(budget))
 client.timeout = 900
 enc = Encoder()
 
@@ -31,12 +33,11 @@ def background(n):
                  "\nReply only with the code ORANGE.")]
 
 
-size = 237613
 large = background(size + 10 - len(enc.encode(background(10))))
 assert len(enc.encode(large)) == size
 small = [dict(role="user", content="Reply with only the number 13.")]
 with tempfile.TemporaryDirectory() as tmp, service(tmp), ThreadPoolExecutor(1) as pool:
-    assert stats()["slot_limits"] == [524288, 327680, 16384]
+    assert stats()["slot_limits"] == [524288] * 3
     first, _ = request(small)
     assert "13" in first and stats()["recent"][-1]["slot"] == 0
     long_job = pool.submit(request, large, q4_priority="background")
@@ -54,6 +55,9 @@ with tempfile.TemporaryDirectory() as tmp, service(tmp), ThreadPoolExecutor(1) a
     state = stats()
     print("first pass", state["recent"][-1], "answer", answer[:30], flush=True)
     assert state["yields"] > 0 and state["recent"][-1]["slot"] == 1
+    capacity = state["memory"]["slots"][1]["capacity_tokens"]
+    assert size <= capacity < size + budget, capacity
+    print("Input, output budget, allocated KV capacity", size, budget, capacity)
     assert usage["prompt_tokens"] == size and "ORANGE" in answer
     again, replay = request(large)
     print("replay", replay, flush=True)

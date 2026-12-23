@@ -7,7 +7,7 @@
 using namespace q4t::kv;
 
 constexpr uint32_t main_limit = 524288;
-constexpr uint32_t secondary_limit = 327680;
+
 
 static void sweep(uint32_t limit, uint32_t initial) {
     uint32_t cap = initial;
@@ -37,12 +37,14 @@ int main() {
     static_assert(pages(465, 123027, main_limit) == 512);
     static_assert(pages(512, 131073, main_limit) == 768);
     static_assert(pages(768, 196609, main_limit) == 1024);
-    static_assert(pages(0, 321000, secondary_limit) == 1280);
+    static_assert(pages(0, 400000, main_limit) == 1792);
+    static_assert(oversized(128, 8192) && !oversized(128, 8193));
+    static_assert(oversized(2048, 1024) && !oversized(64, 32));
     static_assert(pages(32, main_limit, main_limit) == 2048);
     static_assert(score_blocks(32770, 131072, main_limit) == 32770);
     static_assert(score_blocks(32770, 131076, main_limit) == 49154);
     static_assert(score_blocks(49154, 196612, main_limit) == 65538);
-    for (auto limit : {16384u, 131081u, 262144u, secondary_limit, main_limit})
+    for (auto limit : {16384u, 131081u, 262144u, 327680u, main_limit})
         for (auto initial : {0u, 4u, 32u}) sweep(limit, initial);
 
     // Two independent SSD restores followed by interleaved turns.
@@ -50,7 +52,7 @@ int main() {
     for (auto n : {108466, 108911, 117103, 131129, 191811, 216265, 218733, 229391})
         main = pages(main, n, main_limit);
     for (auto n : {59333, 108946, 112173, 118298, 131597, 191811, 213904, 219233})
-        aux = pages(aux, n, secondary_limit);
+        aux = pages(aux, n, main_limit);
     assert(main == 1024 && aux == 1024);
     std::puts("KV growth, score guards, rewind, slot limits and restore traces passed");
 }

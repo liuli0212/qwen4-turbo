@@ -90,15 +90,19 @@ bool Qwen4Engine::Impl::save_ssd_checkpoint(Branch& branch, int spacing, int sta
     // Reuse an existing prefill snapshot and whole page groups only. Never
     // split a forward pass or advance the normal save stride for this copy.
     if (!branch.saved_pos && store.stride > 1 && point->turn_boundary &&
-        num_pages * bytes_per_page + 2 * reserve <= store.cap && store.room(2 * reserve)) {
+        num_pages * bytes_per_page + 2 * reserve <= store.cap) {
+        // Prefer a prefix that actually served this request. On a cold
+        // start fall back to the latest aligned point, as before.
+        const Snapshot* prefix = nullptr;
         for (auto it = branch.points.rbegin(); it != branch.points.rend(); ++it) {
             const int pos = it->pos;
-            if (pos < 16384 || !can_write_ssd(branch, pos)) break;
+            if (pos < slot::prefix_interval || !can_write_ssd(branch, pos)) break;
             if (pos >= n || it->turn_boundary || pos % max_rows || pos % PageStore::group ||
                 slot::in_any_span(branch.images, pos)) continue;
-            publish(*it, {}, branch.ticket);
-            break;
+            if (!prefix || pos == branch.reused_pos) prefix = &*it;
+            if (pos <= branch.reused_pos) break;
         }
+        if (prefix && store.room(2 * reserve)) publish(*prefix, {}, branch.ticket);
     }
     if (n % PageStore::group) disk_groups.pop_back();
     return true;

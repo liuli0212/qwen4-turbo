@@ -110,7 +110,6 @@
 const el = id => document.getElementById(id);
 const fmt = n => n.toLocaleString('zh-CN');
 const ms = t => t == null ? '—' : t >= 1000 ? (t / 1000).toFixed(2) + ' s' : t + ' ms';
-const SLOT_LABELS = ['主会话', '辅助会话', '短请求', '图像'];
 let refreshTimer = null;
 
 function bytes(n) {
@@ -128,8 +127,7 @@ function renderSlots(m, timeout) {
   if (!rows.length) return;
   el('slotTotals').textContent = 'KV ' + gib(m.kv_bytes) + '　·　快照 ' + gib(m.snapshot_bytes);
   el('slotRows').innerHTML = rows.map(r => {
-    const baseLabel = SLOT_LABELS[r.slot] || ('槽位 ' + r.slot);
-    const label = baseLabel + (r.packed_bytes ? '（压缩）' : '');
+    const label = '槽位 ' + r.slot + (r.packed_bytes ? '（压缩）' : '');
     const state = r.idle_seconds == null
       ? '空闲'
       : r.slot === m.active_slot ? '最近使用' : '闲置 ' + fmt(r.idle_seconds) + ' 秒';
@@ -180,7 +178,7 @@ async function refresh() {
     el('state').textContent = s.active ? '● 正在推理' : s.loaded ? '● 模型就绪' : '○ 已释放模型';
     renderWrites(s.writes);
     el('limits').textContent = s.slot_limits
-      ? '主会话 / 辅助会话 / 短请求上限　' + s.slot_limits.map(n => fmt(n)).join(' / ') + ' token（含输出预算）'
+      ? '槽位 0 / 1 / 2 上限　' + s.slot_limits.map(n => fmt(n)).join(' / ') + ' token（含输出预算）'
       : '';
     const p = s.policy;
     renderSlots(s.memory, p.slot_idle_seconds);

@@ -67,7 +67,7 @@ with TemporaryDirectory() as tmp, worker(tmp) as p:
         assert cached == len(base)
         assert again == expected
         # Unknown agent, no classification. More continuations than slot
-        # 1's budget of six points, then a sibling of the last request.
+        # 1's budget of seven points, then a sibling of the last request.
         for i in range(10):
             previous = follow
             follow = previous + [100 + i] * 32

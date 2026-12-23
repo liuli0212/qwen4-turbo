@@ -58,8 +58,7 @@ INVALID_INPUT_ERRORS = (
 
 
 def default_max_tokens(prompt_len, tools, task):
-    # Reserve the requested output first. Slot selection must follow the
-    # budget, even for short prompts that may trigger long reasoning.
+    # A short prompt can still need a long answer. Only titles use a smaller default.
     if task == "title":
         return min(DEFAULT_MAX_TOKENS, TITLE_MAX_TOKENS)
     return DEFAULT_MAX_TOKENS

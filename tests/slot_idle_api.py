@@ -18,7 +18,7 @@ def generate(tag, n):
 a, b = ("main", 33500), ("secondary", 18500)
 with tempfile.TemporaryDirectory() as tmp:
     os.environ.update(Q4_PERF_DIR=tmp, Q4_SLOT_IDLE_SECONDS="5", Q4_CACHE_MAX_GB="6",
-                      Q4_PERSIST="1", Q4_CACHE_MIN="16384", Q4_SECONDARY_LIMIT="327680")
+                      Q4_PERSIST="1", Q4_CACHE_MIN="16384")
     with service(tmp):
         size_a, hit = generate(*a)
         assert not hit

@@ -605,9 +605,8 @@ def test_json_control_frames_and_worker_config():
             assert cfg.cache_dir == Path(tmp)
             assert cfg.cold_int8 is True
             assert cfg.cache_min == 512 and cfg.cache_stride == 1024 and cfg.idle_stride == 256
-            env = cfg.subprocess_env(262144, cfg.state_dir)
+            env = cfg.subprocess_env(cfg.state_dir)
             assert env["Q4_PERF_STATS"] == "1" and env["Q4_SLOT_METRICS"] == "1"
-            assert env["Q4_SECONDARY_LIMIT"] == "262144"
 
             il._cleaned = None
             t = il.Trace("Qwen4-test")

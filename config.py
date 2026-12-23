@@ -21,13 +21,6 @@ KEY_FILE = Path(
 LIMIT = 524288
 TITLE_MAX_TOKENS = 256
 DEFAULT_MAX_TOKENS = max(1, int(os.getenv("Q4_DEFAULT_MAX_TOKENS", "32768")))
-SLOT_LABELS = ("主会话", "辅助会话", "短请求", "图像")
-
-
-def slot_label(slot_idx):
-    if isinstance(slot_idx, int) and 0 <= slot_idx < len(SLOT_LABELS):
-        return SLOT_LABELS[slot_idx]
-    return f"槽位 {slot_idx}"
 
 
 def format_bytes(n, *, include_tb=True):
@@ -97,9 +90,8 @@ class WorkerConfig:
         if not self.custom_cache_dir:
             self.cache_dir.chmod(0o700)
 
-    def subprocess_env(self, secondary_limit_tokens, ledger_dir):
+    def subprocess_env(self, ledger_dir):
         env = dict(os.environ, Q4_PERF_STATS="1", Q4_SLOT_METRICS="1")
-        env["Q4_SECONDARY_LIMIT"] = str(secondary_limit_tokens)
         if self.persist:
             env["Q4_CACHE_DIR"] = str(self.cache_dir)
             env["Q4_CACHE_MIN"] = str(self.cache_min)

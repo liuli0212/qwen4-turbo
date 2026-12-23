@@ -184,7 +184,7 @@ def test_direct_worker_protocol_and_vision_lru():
                     if line.startswith(("DONE ", "ERR ", "IDLE ")):
                         return lines
 
-            # Seed slot 0 with a long enough prompt (>1024 tokens -> primary)
+            # Seed the first free slot
             prompt = " ".join(["100"] * 1200)
             out1 = cmd(f"S 1 0 0 1 0 -1 {prompt}")
             assert any(l == "SLOT 0" for l in out1), out1
@@ -250,7 +250,7 @@ def main():
     blue = png_url((20, 20, 230))
     green = png_url((20, 200, 20))
 
-    # ~2,200-token text history so the session lands in slot 0 (primary)
+    # Seed the first slot with a text history before appending images.
     long_ctx = "context block alpha beta gamma delta " * 320
     msgs_t1 = [
         {"role": "system", "content": long_ctx},
@@ -332,7 +332,7 @@ def main():
             t3_prompt = u3["prompt_tokens"]
             print(f"[T3 +blue] slot={r3['slot']} prompt={t3_prompt} cached={r3['cached_tokens']} skipped={r3['images_skipped_by_kv']} ans={ans3!r}")
 
-            # Short vision request (like Hermes vision_analyze) -> must land in slot 2, not evict slot 0
+            # Short vision request (like Hermes vision_analyze) -> use the next free slot, preserving slot 0
             ans_short, _, r_short = srv.chat(
                 [{
                     "role": "user",
@@ -343,7 +343,7 @@ def main():
                 }],
                 max_tokens=8,
             )
-            assert r_short["slot"] == 2, f"Expected short vision in slot 2, got {r_short}"
+            assert r_short["slot"] == 1, f"Expected short vision in slot 1, got {r_short}"
             assert "green" in ans_short.lower(), f"Expected green, got {ans_short!r}"
             print(f"[Short vision] slot={r_short['slot']} ans={ans_short!r}")
 
@@ -380,7 +380,7 @@ def main():
 
             # Real INT8 PACK (>= 16,384 tokens, packed_bytes > 0) + direct SSD overwrite WITHOUT TRIM:
             # 1. Run a >17,500-token multimodal session and FLUSH to SSD.
-            # 2. Rewind slot 0 to a >=16,500-token prefix (still >= 16,384 so PACK actually compresses it).
+            # 2. Rewind the selected slot to a >=16,500-token prefix (still >= 16,384 so PACK actually compresses it).
             # 3. Call PACK and assert packed_bytes > 0.
             # 4. Replay the >17,500-token multimodal session directly over the packed slot (no TRIM!)
             #    and verify SSD restores >=17,000 tokens, skips the image, and matches greedy output.

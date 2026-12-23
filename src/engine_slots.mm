@@ -6,10 +6,9 @@ namespace q4t {
 // including when a parked branch has packed K/V and no writable buffers.
 void Qwen4Engine::Impl::ensure_kv_pages(int needed_tokens, PageUse use) {
     auto& branch = current();
-    const auto limit = policy.limit(active);
     const bool restore = use == PageUse::Restore;
     for (auto& lc : branch.kv) {
-        const uint32_t pages = kv::pages(lc.cap_pages, needed_tokens, limit);
+        const uint32_t pages = kv::pages(lc.cap_pages, needed_tokens, slot_limit);
         if (pages == lc.cap_pages) {
             if (!restore) continue;
             if (lc.k_cache && lc.v_cache && lc.ik_cache && lc.iblk_cache) {
@@ -36,7 +35,7 @@ void Qwen4Engine::Impl::ensure_kv_pages(int needed_tokens, PageUse use) {
         }
     }
     if (restore) branch.approximate = false;
-    const uint32_t blocks = kv::score_blocks(qsa_scores_cap_blocks, needed_tokens, limit);
+    const uint32_t blocks = kv::score_blocks(qsa_scores_cap_blocks, needed_tokens, slot_limit);
     if (blocks > qsa_scores_cap_blocks) {
         scratch.qsa_scores = alloc_buf(max_rows * size_t(blocks) * sizeof(uint16_t));
         qsa_scores_cap_blocks = blocks;
@@ -69,16 +68,6 @@ void Qwen4Engine::Impl::switch_to(int index) {
     cur_pos = 0; // the shared recurrent buffers still belong to the previous slot
     dflash_cap_end_pos = -1;
     pending.clear();
-}
-
-void Qwen4Engine::Impl::apply_plan(const slot::Policy::Selection& sel) {
-    switch_to(sel.source);
-    if (sel.source != sel.destination) {
-        // Only promotion moves ownership. The recurrent state stays valid.
-        discard(branches[sel.destination]);
-        std::swap(branches[sel.source], branches[sel.destination]);
-        active = sel.destination;
-    }
 }
 
 // Invalidate descendants before any writes to the shared prefix.
@@ -159,19 +148,19 @@ void Qwen4Engine::Impl::transfer(Snapshot& point, bool save) {
     else      std::copy_n(point.hist, 2, ple_tok_hist);
 }
 
-// Keep the newest completed turn boundaries in the existing budget.
-// Never evict this frame's anchor/input. When a short slot runs out of
-// space, sacrifice the oldest boundary first. A mismatch still invalidates
-// every descendant before any KV rows are overwritten.
+// Keep a common prefix through long prefills. Discard intermediate
+// checkpoints before completed turns, never the current anchor or input.
 std::deque<Qwen4Engine::Impl::Snapshot>::iterator Qwen4Engine::Impl::eviction_candidate() {
     auto& points = current().points;
     auto oldest = points.end();
+    auto prefix = points.end();
     for (auto it = points.begin(); it != points.end(); ++it) {
         if (it->pos == current().prompt_anchor || it->pos == input_end) continue;
-        if (!it->turn_boundary) return it;
-        if (oldest == points.end()) oldest = it;
+        if (it->pos == slot::prefix_interval) prefix = it;
+        else if (!it->turn_boundary) return it;
+        else if (oldest == points.end()) oldest = it;
     }
-    return oldest;
+    return oldest != points.end() ? oldest : prefix;
 }
 
 void Qwen4Engine::Impl::checkpoint_capture() {
@@ -187,7 +176,7 @@ void Qwen4Engine::Impl::checkpoint_from(const float* recent_data, size_t recent_
     const size_t wanted = size_t(std::min(2047, cur_pos)) * row;
     const size_t recent = std::min(wanted, recent_total_floats);
     // Recycle the victim immediately unless we still need its draft tail.
-    auto drop = points.size() >= slot::snapshot_limits[active] ? eviction_candidate() : points.end();
+    auto drop = points.size() >= slot::snapshot_limit ? eviction_candidate() : points.end();
     Snapshot s;
     if (drop != points.end() && drop + 1 != points.end() && snap_pool.empty()) {
         s = std::move(*drop);
@@ -247,7 +236,7 @@ bool Qwen4Engine::Impl::prepare_reclaim(int index) {
         return true;
     }
     if (points.empty()) return branch.prefix.empty();
-    if (index == slot::short_chat && points.back().pos < int(store.minimum)) return true;
+    if (points.back().pos < int(store.minimum)) return true;
 
     const int target = branch.save_position(store);
     if (!can_write_ssd(branch, target) || target > int(branch.prefix.size())) return false;
@@ -295,7 +284,7 @@ void Qwen4Engine::reset_cache() {
     x.store.abandon(branch.lease);
     for (auto& point : branch.points) x.release_snap(std::move(point));
     branch.points.clear();
-    branch.saved_pos = 0;
+    branch.reused_pos = branch.saved_pos = 0;
     branch.ticket.reset();
     branch.approximate = false;
     branch.uid = ++x.next_branch_uid;
@@ -360,7 +349,7 @@ bool Qwen4Engine::maintenance(bool trim, int spacing) {
     x.store.flush();
     if (trim) {
         for (auto& branch : x.branches) x.discard(branch);
-        x.switch_to(slot::primary);
+        x.switch_to(0);
         reset_cache();
         x.rebuild_positions({}, 0);
         x.snap_pool.clear();

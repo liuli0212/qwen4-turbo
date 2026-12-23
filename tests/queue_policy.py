@@ -1,24 +1,10 @@
 """Check admission and time slices without a long prefill."""
 from pathlib import Path
 import sys
-import os
-from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from runtime import Job, Queue, secondary_limit
+from runtime import LIMIT, Job, Queue
 
-with patch.dict(os.environ, clear=True):
-    for gib, expected in [(64, 32768), (96, 262144), (128, 327680)]:
-        with patch("runtime.os.sysconf", side_effect=[gib * 65536, 16384]):
-            assert secondary_limit() == expected
-    with patch("runtime.os.sysconf", side_effect=OSError):
-        assert secondary_limit() == 32768
-with patch.dict(os.environ, Q4_SECONDARY_LIMIT="65536"):
-    assert secondary_limit() == 65536
-with patch.dict(os.environ, Q4_SECONDARY_LIMIT="1234567"):
-    assert secondary_limit() == 524288
-with patch.dict(os.environ, Q4_SECONDARY_LIMIT="64"):
-    assert secondary_limit() == 32768
 
 def job(length, slot=None):
     request = Job(range(length), 16, False, 0)
@@ -29,7 +15,6 @@ q = Queue()
 primary = job(131072, 0)
 normal = job(5500)
 short = job(34)
-secondary = job(160000)
 q.active = primary
 q.waiting.append(normal)
 assert not q.yield_to_waiter(primary, 0, 0.3)
@@ -60,23 +45,11 @@ def can_start(candidate, held):
     return queue.choose() is candidate
 
 
-with patch("runtime.CAPACITY", (524288, 262144, 16384)):
-    assert can_start(secondary, {0})
-    assert not can_start(secondary, {0, 1})
-    assert can_start(short, {0, 1})
-    assert not can_start(short, {0, 1, 2})
-    assert not can_start(job(262144), {0})  # output budget also counts
-    # Visual jobs now follow unified 3-slot admission (not blocked by a suspended slot if another fits)
-    secondary.visual = True
-    assert can_start(secondary, {0})
-    assert not can_start(secondary, {0, 1})
-
-with patch("runtime.CAPACITY", (524288, 327680, 16384)):
-    for length in (237613, 294912):
-        assert can_start(Job(range(length), 32768, False, 0), {0})
-    assert not can_start(Job(range(294913), 32768, False, 0), {0})
-    assert not can_start(Job(range(500), 32768, False, 0), {0, 1})
-    assert can_start(Job(range(500), 256, False, 0), {0, 1})
+for held in (set(), {0}, {1}, {0, 1}, {1, 2}, {0, 2}):
+    assert can_start(job(LIMIT - 16), held)
+    assert not can_start(job(LIMIT - 15), held)  # output budget counts
+    assert can_start(Job(range(400000), 32768, True, 0), held)
+assert not can_start(short, {0, 1, 2})
 
 # A resumed request remains runnable with every slot reserved.
 reserved = [job(10, i) for i in range(3)]

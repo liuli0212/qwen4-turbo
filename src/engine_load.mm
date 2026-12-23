@@ -271,9 +271,7 @@ void Qwen4Engine::Impl::alloc_scratch(const Qwen4Config& cfg) {
 void Qwen4Engine::load(const std::string& model_dir, const std::string& shader_path,
                        int max_seq_len, const std::string& vision_shader_path) {
     @autoreleasepool {
-        cfg_.max_seq_len = impl_->policy.capacity = max_seq_len;
-        if (const char* value = std::getenv("Q4_SECONDARY_LIMIT"))
-            impl_->policy.secondary_limit = std::clamp(std::atoi(value), 32768, 524288);
+        cfg_.max_seq_len = impl_->slot_limit = max_seq_len;
         namespace fs = std::filesystem;
         impl_->model_dir = model_dir;
         impl_->vision_shader_path = vision_shader_path.empty()

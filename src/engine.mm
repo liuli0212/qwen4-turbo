@@ -146,9 +146,9 @@ StepResult Qwen4Engine::prefill_cached(const std::vector<int>& tokens, int& reus
 
     const int length = int(tokens.size());
     const auto req_spans = parse_image_spans(tokens, images, cfg_.max_seq_len);
-    const auto plan = x.policy.plan(x.branches, tokens, req_spans, budget, request);
+    const auto plan = slot::plan(x.branches, tokens, req_spans, request);
 
-    const auto& src_branch = x.branches[plan.source];
+    const auto& src_branch = x.branches[plan.index];
     const bool will_protect_parent = request.transient && std::any_of(
         src_branch.points.begin(), src_branch.points.end(),
         [&](const Impl::Snapshot& s) { return s.turn_boundary && s.pos <= plan.mem_pos; });
@@ -162,9 +162,9 @@ StepResult Qwen4Engine::prefill_cached(const std::vector<int>& tokens, int& reus
     StepResult result{};
     auto prepared = x.prepare_new_images(req_spans, images, planned_reused, length, result.vision);
 
-    // --- Phase 2: Commit slot switch/promotion, restore, and run span-safe chunked prefill ---
+    // --- Phase 2: Commit slot switch, restore, and run span-safe chunked prefill ---
     x.pending.clear();
-    x.apply_plan(plan);
+    x.switch_to(plan.index);
     auto& branch = x.current();
     branch.transient = request.transient;
     if (branch.transient) x.store.abandon(branch.lease);
@@ -179,6 +179,12 @@ StepResult Qwen4Engine::prefill_cached(const std::vector<int>& tokens, int& reus
         }
     }
     x.rewind_branch(plan.mem_pos);
+    // A full replacement no longer needs any old pages. Keep modest buffers
+    // for reuse, but release a large allocation before a much smaller prompt.
+    if (!plan.mem_pos && !branch.kv.empty() &&
+        kv::oversized(branch.kv.front().cap_pages, length)) {
+        for (auto& layer : branch.kv) layer = QsaCache{};
+    }
     const auto start = std::chrono::steady_clock::now();
     // SSD restore replaces all KV pages. A read-only fork must keep its parent.
     if (!will_protect_parent && x.load_ssd_checkpoint(tokens, req_spans, plan.mem_pos)) {
@@ -193,7 +199,8 @@ StepResult Qwen4Engine::prefill_cached(const std::vector<int>& tokens, int& reus
         x.cur_pos = point.pos;
         x.next_id = point.next;
     }
-    reused = x.cur_pos;
+    branch.last_used = ++x.use_counter;
+    reused = branch.reused_pos = x.cur_pos;
     result.next_token = x.next_id;
 
     // If SSD load failed after probe succeeded, encode any newly exposed images.
@@ -254,7 +261,7 @@ StepResult Qwen4Engine::prefill_cached(const std::vector<int>& tokens, int& reus
         // A short next chunk will need this tail. A pause also needs an exact
         // checkpoint, even when it arrives while staging pages on SSD.
         const bool save_tail = end < length && chunk_end(end) - end < 2047;
-        const bool checkpoint = save_tail || end == branch.prompt_anchor || end == length || end % 16384 == 0;
+        const bool checkpoint = save_tail || end == branch.prompt_anchor || end == length || end % slot::prefix_interval == 0;
         if (checkpoint) x.checkpoint_capture();
         if (!cancelled() && x.can_write_ssd(branch, length) && x.store.stride > 1 &&
             end < length && end % PageStore::group == 0)
@@ -277,7 +284,7 @@ StepResult Qwen4Engine::prefill_cached(const std::vector<int>& tokens, int& reus
 }
 
 void Qwen4Engine::validate_tokens(std::span<const int> tokens) const {
-    const int limit = impl_->policy.limit(impl_->active);
+    const int limit = cfg_.max_seq_len;
     if (tokens.empty() || tokens.size() > size_t(limit - current_pos()))
         throw std::invalid_argument("Empty input or sequence exceeds --max-seq");
     for (int tok : tokens)
