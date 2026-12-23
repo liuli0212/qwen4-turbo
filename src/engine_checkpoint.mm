@@ -72,15 +72,34 @@ bool Qwen4Engine::Impl::save_ssd_checkpoint(Branch& branch, int spacing, int sta
             disk_groups.push_back(digest);
     }
     if (!point) return true;
-    const auto& s = *point;
-    PageStore::Bytes buf;
-    buf.reserve(sizeof(s.hidden) + (s.states.size() + s.tail.size()) * 4);
-    PageStore::append(buf, s.hidden, sizeof(s.hidden));
-    PageStore::append(buf, s.states.data(), s.states.size() * 4);
-    PageStore::append(buf, s.tail.data(), s.tail.size() * 4);
-    auto spans = slot::spans_before(branch.images, n);
-    branch.ticket = store.publish(branch.prefix, n, s.next, disk_groups, std::move(buf),
-                                  std::move(branch.lease), std::move(spans));
+    auto publish = [&](const Snapshot& s, PageStore::Lease lease, PageStore::Ticket after = {}) {
+        const size_t count = (s.pos + PageStore::group - 1) / PageStore::group;
+        std::vector<PageStore::Digest> pages(disk_groups.begin(), disk_groups.begin() + count);
+        PageStore::Bytes buf;
+        buf.reserve(sizeof(s.hidden) + (s.states.size() + s.tail.size()) * sizeof(float));
+        PageStore::append(buf, s.hidden, sizeof(s.hidden));
+        PageStore::append(buf, s.states.data(), s.states.size() * sizeof(float));
+        PageStore::append(buf, s.tail.data(), s.tail.size() * sizeof(float));
+        return store.publish(branch.prefix, s.pos, s.next, std::move(pages), std::move(buf),
+                             std::move(lease), slot::spans_before(branch.images, s.pos), after);
+    };
+    branch.ticket = publish(*point, std::move(branch.lease));
+
+    // On the first durable turn, keep one shorter restart point for prompts
+    // that share a long header but diverge before the full input boundary.
+    // Reuse an existing prefill snapshot and whole page groups only. Never
+    // split a forward pass or advance the normal save stride for this copy.
+    if (!branch.saved_pos && store.stride > 1 && point->turn_boundary &&
+        num_pages * bytes_per_page + 2 * reserve <= store.cap && store.room(2 * reserve)) {
+        for (auto it = branch.points.rbegin(); it != branch.points.rend(); ++it) {
+            const int pos = it->pos;
+            if (pos < 16384 || !can_write_ssd(branch, pos)) break;
+            if (pos >= n || it->turn_boundary || pos % max_rows || pos % PageStore::group ||
+                slot::in_any_span(branch.images, pos)) continue;
+            publish(*it, {}, branch.ticket);
+            break;
+        }
+    }
     if (n % PageStore::group) disk_groups.pop_back();
     return true;
 }

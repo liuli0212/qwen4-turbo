@@ -310,7 +310,7 @@ struct PageStore {
     // only after atomically publishing its index on the writer thread.
     using Ticket=std::shared_ptr<std::atomic<int>>;
     Ticket publish(const std::vector<int>& ids, int pos, int next, std::vector<Digest> pages, Bytes&& data,
-                   Lease lease = {}, std::vector<ImageSpan> spans = {}) {
+                   Lease lease = {}, std::vector<ImageSpan> spans = {}, Ticket after = {}) {
         auto ticket=std::make_shared<std::atomic<int>>(0);
         if (pos < 256 || pos > 524288 || !validate_spans(spans, uint32_t(pos))) {
             ++faults;
@@ -318,8 +318,11 @@ struct PageStore {
         }
         auto dest=index(ids.data(), pos, spans);
         std::vector<int> prompt(ids.begin(),ids.begin()+pos);
-        schedule([this,ticket,pos,next,dest,lease=std::move(lease),pages=std::move(pages),
+        schedule([this,ticket,after,pos,next,dest,lease=std::move(lease),pages=std::move(pages),
                   prompt=std::move(prompt),spans=std::move(spans),buf=std::move(data)]() mutable {
+            // A supplementary prefix shares pages with its primary manifest.
+            // The single writer has already resolved that publication.
+            if (after && !after->load()) return;
             // Prior writer jobs have finished. This writer cannot run a
             // collection concurrently with publication.
             lease.reset();

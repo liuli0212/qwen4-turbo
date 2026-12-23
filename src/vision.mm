@@ -72,7 +72,6 @@ struct VisionEncoder::Impl {
     id<MTLBuffer> interp_idx_buf = nil; // [N_p] int4
     id<MTLBuffer> interp_w_buf = nil;   // [N_p] float4
     id<MTLBuffer> rc_buf = nil;         // [N_p] int2
-    id<MTLBuffer> seg_buf = nil;        // [N_p] int2
 
     struct FeatKey {
         uint64_t hash;
@@ -110,7 +109,6 @@ struct VisionEncoder::Impl {
         interp_idx_buf = alloc_buf(size_t(cap) * 4u * sizeof(int32_t));
         interp_w_buf   = alloc_buf(size_t(cap) * 4u * sizeof(float));
         rc_buf         = alloc_buf(size_t(cap) * 2u * sizeof(int32_t));
-        seg_buf        = alloc_buf(size_t(cap) * 2u * sizeof(int32_t));
         cap_patches = cap;
     }
 
@@ -172,8 +170,8 @@ struct VisionEncoder::Impl {
         }
     }
 
-    // Precompute bilinear 48x48 pos_embed indices/weights, 2D RoPE (row, col),
-    // and frame bounds in 2x2 merged block order.
+    // Precompute bilinear 48x48 pos_embed indices/weights, 2D RoPE (row, col)
+    // in 2x2 merged block order.
     void build_grid_metadata(uint32_t gt, uint32_t gh, uint32_t gw) {
         constexpr int G = int(arch::vis_pos_grid);
         std::vector<float> h_lin(gh), w_lin(gw);
@@ -183,13 +181,9 @@ struct VisionEncoder::Impl {
         int32_t* p_idx = reinterpret_cast<int32_t*>(interp_idx_buf.contents);
         float*   p_w   = reinterpret_cast<float*>(interp_w_buf.contents);
         int32_t* p_rc  = reinterpret_cast<int32_t*>(rc_buf.contents);
-        int32_t* p_seg = reinterpret_cast<int32_t*>(seg_buf.contents);
 
-        const uint32_t frame_len = gh * gw;
         uint32_t p = 0;
         for (uint32_t f = 0; f < gt; ++f) {
-            const int32_t seg_s = int32_t(f * frame_len);
-            const int32_t seg_e = seg_s + int32_t(frame_len);
             for (uint32_t bh = 0; bh < gh / 2u; ++bh) {
                 for (uint32_t bw = 0; bw < gw / 2u; ++bw) {
                     for (uint32_t ih = 0; ih < 2u; ++ih) {
@@ -210,8 +204,6 @@ struct VisionEncoder::Impl {
                             p_w[p * 4 + 3] = dh * dw;
                             p_rc[p * 2 + 0] = int32_t(row);
                             p_rc[p * 2 + 1] = int32_t(col);
-                            p_seg[p * 2 + 0] = seg_s;
-                            p_seg[p * 2 + 1] = seg_e;
                             ++p;
                         }
                     }
@@ -220,7 +212,8 @@ struct VisionEncoder::Impl {
         }
     }
 
-    void run_vit_gpu(uint32_t n_p, uint32_t n_merged) {
+    void run_vit_gpu(uint32_t n_p, uint32_t frame_len) {
+        const uint32_t n_merged = n_p / 4u;
         id<MTLCommandBuffer> cb = [queue commandBufferWithUnretainedReferences];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial];
 
@@ -249,10 +242,11 @@ struct VisionEncoder::Impl {
 
             [enc setComputePipelineState:pipe.attn];
             [enc setBuffer:qkv_buf offset:0 atIndex:0];
-            [enc setBuffer:seg_buf offset:0 atIndex:1];
+            mtl::set_const(enc, frame_len, 1);
             [enc setBuffer:attn_out_buf offset:0 atIndex:2];
             mtl::set_const(enc, n_p, 3);
-            [enc dispatchThreadgroups:MTLSizeMake(16, (n_p + 3u) / 4u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            // Four SIMD groups per threadgroup, four queries per SIMD group.
+            [enc dispatchThreadgroups:MTLSizeMake(16, (n_p + 15u) / 16u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
             encode_gemm(enc, attn_out_buf, b.proj, h_buf, n_p, VisionAct::None, true);
             encode_ln(enc, h_buf, b.norm2, ln_buf, n_p);
@@ -360,6 +354,9 @@ void VisionEncoder::ensure_loaded(void* mtl_device, void* mtl_queue,
 }
 
 const std::vector<float>& VisionEncoder::encode_image(const VisionImageInput& img, bool* cache_hit) {
+    if (!is_valid_vision_grid(img.grid_h, img.grid_w) || !img.grid_t ||
+        img.grid_t > kMaxVisionPatches / (img.grid_h * img.grid_w))
+        throw std::invalid_argument("Invalid vision grid");
     const uint32_t expected_merged = img.num_llm_tokens();
     const Impl::FeatKey key{img.hash, img.grid_t, img.grid_h, img.grid_w};
     if (img.hash != 0) {
@@ -372,7 +369,6 @@ const std::vector<float>& VisionEncoder::encode_image(const VisionImageInput& im
     @autoreleasepool {
         const uint32_t gt = img.grid_t, gh = img.grid_h, gw = img.grid_w;
         const uint32_t n_p = gt * gh * gw;
-        const uint32_t n_merged = gt * (gh / 2u) * (gw / 2u);
         if (img.patches_u8.empty())
             throw std::runtime_error("MISSING_IMAGE_DATA");
         if (img.patches_u8.size() != size_t(n_p) * kVisionPatchBytes)
@@ -381,8 +377,8 @@ const std::vector<float>& VisionEncoder::encode_image(const VisionImageInput& im
         impl_->ensure_scratch(n_p);
         impl_->prepare_patches(img, n_p);
         impl_->build_grid_metadata(gt, gh, gw);
-        impl_->run_vit_gpu(n_p, n_merged);
-        return impl_->round_bf16_and_store(key, n_merged, img.hash != 0);
+        impl_->run_vit_gpu(n_p, gh * gw);
+        return impl_->round_bf16_and_store(key, expected_merged, img.hash != 0);
     }
 }
 

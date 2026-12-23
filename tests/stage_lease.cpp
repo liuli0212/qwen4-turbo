@@ -18,6 +18,14 @@ int main() {
         s.abandon(a);
         s.flush();
         assert(!s.exists(first) && s.exists(second) && s.written==4096);
+        // A missing final group fails the main write. Even with its whole
+        // prefix still leased, the dependent index must not be published.
+        std::vector<int> ids(2048,1);
+        auto main=s.publish(ids,2048,0,{second,first},Store::Bytes(16));
+        auto prefix=s.publish(ids,1024,0,{second},Store::Bytes(16),{},{},main);
+        s.flush();
+        assert(!main->load() && !prefix->load() && s.faults==1);
+        assert(!std::filesystem::exists(s.index(ids.data(),1024)));
         s.abandon(b);
         s.flush();
         assert(!s.exists(second));

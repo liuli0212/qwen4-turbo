@@ -9,7 +9,7 @@ tokens = list(
 )
 
 
-def worker(d):
+def worker(d, *, minimum=256, stride=1024):
     proc = subprocess.Popen(
         [root / "qwen4_turbo", "--agent", "--max-seq", "65536"],
         text=True,
@@ -18,8 +18,8 @@ def worker(d):
         env=dict(
             os.environ,
             Q4_CACHE_DIR=d,
-            Q4_CACHE_MIN="256",
-            Q4_CACHE_STRIDE="1024",
+            Q4_CACHE_MIN=str(minimum),
+            Q4_CACHE_STRIDE=str(stride),
             Q4_CACHE_MAX_GB="1",
         ),
     )
@@ -49,7 +49,7 @@ def call(p, ids, *, transient=False):
             info = json.loads(payload)
             print(
                 tag,
-                str(ids) if isinstance(ids, str) else len(ids),
+                ids.partition(" ")[0] if isinstance(ids, str) else len(ids),
                 info,
                 "store",
                 stats,

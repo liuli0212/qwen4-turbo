@@ -223,95 +223,60 @@ kernel void vis_apply_2d_rope(
 }
 
 // ============================================================================
-// 5. Streaming Online-Softmax Full Vision Attention (Zero O(N^2) Memory!)
-//    16 heads, head_dim = 72, scale = 1/sqrt(72), per-frame segment [seg_s, seg_e)
-//    Grid: (16, (N_p + 3) / 4, 1), TG: (128, 1, 1) -> 4 simdgroups = 4 queries
+// 5. Full attention. One SIMD group processes a 2x2 patch group, sharing
+// each key and value across four queries. The grid is even in both axes,
+// so groups are complete and never cross a frame boundary.
 // ============================================================================
 kernel void vis_flash_attn(
     device const float* qkv [[buffer(0)]],       // [N_p, 3456]
-    device const int2* seg_bounds [[buffer(1)]], // [N_p] (seg_start, seg_end)
+    constant uint& frame_len [[buffer(1)]],
     device float* attn_out [[buffer(2)]],        // [N_p, 1152]
     constant uint& N_p [[buffer(3)]],
-    uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
-    uint2 tg [[threadgroup_position_in_grid]]    // x: head (0..15), y: q_blk
+    uint2 tg [[threadgroup_position_in_grid]]
 ) {
-    uint head = tg.x;
-    uint qi = tg.y * 4u + sg;
-    bool valid_q = (qi < N_p);
-    int2 bounds = valid_q ? seg_bounds[qi] : int2(0, 0);
-    // All 4 queries in a tile may straddle an image boundary; take union for shared load
-    threadgroup int tg_min_s[4], tg_max_e[4];
-    if (lane == 0u) {
-        tg_min_s[sg] = valid_q ? bounds.x : 0x7fffffff;
-        tg_max_e[sg] = valid_q ? bounds.y : 0;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint u_start = uint(min(min(tg_min_s[0], tg_min_s[1]), min(tg_min_s[2], tg_min_s[3])));
-    uint u_end   = uint(max(max(tg_max_e[0], tg_max_e[1]), max(tg_max_e[2], tg_max_e[3])));
+    constexpr uint queries = 4;
+    constexpr float scale = 0.11785113019775793f; // 1 / sqrt(72)
+    const uint first = (tg.y * 4u + sg) * queries;
+    if (first >= N_p) return;
 
-    constexpr float scale = 0.11785113019775793f; // 1.0 / sqrt(72.0)
-    float q0 = 0.0f, q1 = 0.0f, q2 = 0.0f;
-    uint d0 = lane * 3u; // lanes 0..23 cover 0..71!
-    if (valid_q && lane < 24u) {
-        device const float* qp = qkv + qi * 3456u + head * 72u + d0;
-        q0 = qp[0] * scale;
-        q1 = qp[1] * scale;
-        q2 = qp[2] * scale;
+    // 24 lanes cover the 72 channels. All 32 participate in simd_sum.
+    const uint offset = tg.x * 72u + lane * 3u;
+    float3 q[queries], out[queries];
+    float peak[queries], sum[queries];
+    for (uint i = 0; i < queries; ++i) {
+        device const float* p = qkv + (first + i) * 3456u + offset;
+        q[i] = lane < 24u ? float3(p[0], p[1], p[2]) * scale : float3(0);
+        out[i] = float3(0);
+        peak[i] = -3.4028234e38f;
+        sum[i] = 0.0f;
     }
 
-    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f;
-    float max_s = -3.4028234e38f;
-    float sum_e = 0.0f;
-
-    threadgroup float tk[16][72];
-    threadgroup float tv[16][72];
-
-    for (uint k_base = u_start; k_base < u_end; k_base += 16u) {
-        for (uint idx = tid; idx < 16u * 72u; idx += 128u) {
-            uint kr = idx / 72u, kd = idx % 72u;
-            uint kj = k_base + kr;
-            if (kj < u_end) {
-                tk[kr][kd] = qkv[kj * 3456u + 1152u + head * 72u + kd];
-                tv[kr][kd] = qkv[kj * 3456u + 2304u + head * 72u + kd];
-            } else {
-                tk[kr][kd] = 0.0f;
-                tv[kr][kd] = 0.0f;
-            }
+    const uint begin = (first / frame_len) * frame_len;
+    for (uint j = begin; j < begin + frame_len; ++j) {
+        device const float* p = qkv + j * 3456u + offset;
+        float3 k = lane < 24u ? float3(p[1152], p[1153], p[1154]) : float3(0);
+        float3 v = lane < 24u ? float3(p[2304], p[2305], p[2306]) : float3(0);
+        for (uint i = 0; i < queries; ++i) {
+            // Keep the original FP32 reduction and multiply-add order.
+            float score = simd_sum(fma(q[i].z, k.z, fma(q[i].y, k.y, q[i].x * k.x)));
+            float m = max(peak[i], score);
+            float rescale = exp(peak[i] - m);
+            float weight = exp(score - m);
+            peak[i] = m;
+            sum[i] = sum[i] * rescale + weight;
+            out[i] = fma(weight, v, out[i] * rescale);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        if (valid_q) {
-            uint blk_cnt = min(16u, u_end - k_base);
-            for (uint kr = 0u; kr < blk_cnt; ++kr) {
-                int kj = int(k_base + kr);
-                if (kj < bounds.x || kj >= bounds.y) continue;
-                float prod = 0.0f;
-                if (lane < 24u) {
-                    prod = q0 * tk[kr][d0] + q1 * tk[kr][d0 + 1u] + q2 * tk[kr][d0 + 2u];
-                }
-                float sc = simd_sum(prod);
-                float nmax = max(max_s, sc);
-                float fac = exp(max_s - nmax);
-                float es  = exp(sc - nmax);
-                max_s = nmax;
-                sum_e = sum_e * fac + es;
-                if (lane < 24u) {
-                    o0 = o0 * fac + es * tv[kr][d0];
-                    o1 = o1 * fac + es * tv[kr][d0 + 1u];
-                    o2 = o2 * fac + es * tv[kr][d0 + 2u];
-                }
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    if (valid_q && lane < 24u) {
-        float inv = (sum_e > 0.0f) ? (1.0f / sum_e) : 0.0f;
-        device float* dst = attn_out + qi * 1152u + head * 72u + d0;
-        dst[0] = o0 * inv;
-        dst[1] = o1 * inv;
-        dst[2] = o2 * inv;
+    if (lane < 24u) {
+        for (uint i = 0; i < queries; ++i) {
+            device float* dst = attn_out + (first + i) * 1152u + offset;
+            float3 y = out[i] * (1.0f / sum[i]);
+            dst[0] = y.x;
+            dst[1] = y.y;
+            dst[2] = y.z;
+        }
     }
 }
