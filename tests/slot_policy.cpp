@@ -122,7 +122,7 @@ int main() {
     std::array<Branch, slot::count> branches;
     const std::vector<int> input{1, 2, 3, 4};
     auto expect = [&](int needed, int from, int to, CacheRequest request = {}) {
-        auto result = policy.select(branches, input, needed - int(input.size()), request);
+        auto result = policy.plan(branches, input, {}, needed - int(input.size()), request);
         assert(result.source == from && result.destination == to);
     };
     expect(16384, 2, 2);
@@ -159,6 +159,16 @@ int main() {
     resumed[1199] = 248045;
     assert(request.prompt_anchor(resumed) == 1200);
     assert(CacheRequest{}.prompt_anchor(resumed) == 2060);
+
+    // A changed image can only reuse a checkpoint before its vision marker.
+    const std::vector<int> prompt{1, 2, tok::vision_start, tok::image_pad, tok::vision_end};
+    const ImageSpan image{1, 3, 2, 2, 0}, changed{2, 3, 2, 2, 0};
+    branches = {};
+    branches[2] = {prompt, {image}, {{2}, {5}}};
+    const auto promoted = policy.plan(branches, prompt, {changed}, 20000, {});
+    assert(promoted.source == 2 && promoted.destination == 0 && promoted.mem_pos == 2);
+    const auto resumed_hit = policy.plan(branches, prompt, {image}, 10, {.reserved_slot = 2});
+    assert(resumed_hit.mem_pos == 5);
 
     test_multimodal_prefix();
     test_pin_and_reserve_matrix();

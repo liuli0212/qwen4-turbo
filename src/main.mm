@@ -86,12 +86,12 @@ static void finish_request(Qwen4Engine& eng, const SpeculativeStats& st) {
         json_num_field(",\"draft_gpu_ms\":", st.total_draft_gpu_ms);
         json_num_field(",\"verify_gpu_ms\":", st.total_verify_gpu_ms);
         json_num_field(",\"rollback_gpu_ms\":", st.total_rollback_gpu_ms);
-        json_num_field(",\"vision_ms\":", st.vision_ms);
+        json_num_field(",\"vision_ms\":", st.vision.ms);
         json_num_field(",\"ssd_restore_ms\":", st.ssd_restore_ms);
         printf(",\"images_total\":%d,\"images_skipped_by_kv\":%d,"
                "\"vision_encoder_calls\":%d,\"vision_lru_hits\":%d,\"vision_gpu_encodes\":%d}\n",
-               st.images_total, st.images_skipped_by_kv, st.vision_encoder_calls,
-               st.vision_lru_hits, st.vision_gpu_encodes);
+               st.vision.images_total, st.vision.skipped_by_kv, st.vision.encoder_calls(),
+               st.vision.lru_hits, st.vision.gpu_encodes);
     }
     printf("DONE {\"cached_tokens\":%d", st.cached_tokens);
     json_num_field(",\"prefill_ms\":", st.prefill_wall_ms);

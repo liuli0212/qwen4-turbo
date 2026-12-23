@@ -367,7 +367,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self.auth():
             return
         target = self._worker()
-        if self.path == "/v1/cache/pack" and not target.cold_int8:
+        if self.path == "/v1/cache/pack" and not target.config.cold_int8:
             return self.error(409, "Cold INT8 is not enabled")
         if self.path in (
             "/v1/cache/pack",

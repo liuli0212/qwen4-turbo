@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -107,18 +108,23 @@ struct SamplingParams {
     bool has_seed = false;
 };
 
+struct VisionStats {
+    double ms = 0.0;
+    int images_total = 0;
+    int skipped_by_kv = 0;
+    int lru_hits = 0;
+    int gpu_encodes = 0;
+
+    int encoder_calls() const { return lru_hits + gpu_encodes; }
+};
+
 struct StepResult {
     int next_token = 0;
     float max_logit = 0.0f;
     double gpu_ms = 0.0;
     double wall_ms = 0.0;
     double ssd_restore_ms = 0.0;
-    double vision_ms = 0.0;
-    int images_total = 0;
-    int images_skipped_by_kv = 0;
-    int vision_encoder_calls = 0;
-    int vision_lru_hits = 0;
-    int vision_gpu_encodes = 0;
+    VisionStats vision;
 };
 
 // Callback invoked during verification to inspect GPU activations (name, float* data, count)
@@ -185,7 +191,10 @@ public:
     const Qwen4Config& config() const { return cfg_; }
 
 private:
-    void validate_tokens(const std::vector<int>& tokens) const;
+    struct PreparedVision;
+    StepResult forward_chunks(std::span<const int> tokens, const VerifyCallback& verify_cb,
+                              bool capture_dflash, bool want_logits, const PreparedVision* images);
+    void validate_tokens(std::span<const int> tokens) const;
     struct Impl;
     std::unique_ptr<Impl> impl_;
     Qwen4Config cfg_;

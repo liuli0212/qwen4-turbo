@@ -48,23 +48,41 @@ q.next = None
 short.slices = 1
 assert not q.yield_to_waiter(primary, 0, 0.3)
 assert q.yield_to_waiter(primary, 0, 1.0)
+
+
+def can_start(candidate, held):
+    # Rank the new job first so only capacity or reservations can block it.
+    queue = Queue()
+    queue.waiting = [candidate] + [job(1, slot) for slot in held]
+    candidate.queued = 0
+    for reserved in queue.waiting[1:]:
+        reserved.queued = 100
+    return queue.choose() is candidate
+
+
 with patch("runtime.CAPACITY", (524288, 262144, 16384)):
-    assert q.eligible(secondary, {0})
-    assert not q.eligible(secondary, {0, 1})
-    assert q.eligible(short, {0, 1})
-    assert not q.eligible(short, {0, 1, 2})
-    assert not q.eligible(job(262144), {0})  # output budget also counts
+    assert can_start(secondary, {0})
+    assert not can_start(secondary, {0, 1})
+    assert can_start(short, {0, 1})
+    assert not can_start(short, {0, 1, 2})
+    assert not can_start(job(262144), {0})  # output budget also counts
     # Visual jobs now follow unified 3-slot admission (not blocked by a suspended slot if another fits)
     secondary.visual = True
-    assert q.eligible(secondary, {0})
-    assert not q.eligible(secondary, {0, 1})
+    assert can_start(secondary, {0})
+    assert not can_start(secondary, {0, 1})
 
 with patch("runtime.CAPACITY", (524288, 327680, 16384)):
     for length in (237613, 294912):
-        assert q.eligible(Job(range(length), 32768, False, 0), {0})
-    assert not q.eligible(Job(range(294913), 32768, False, 0), {0})
-    assert not q.eligible(Job(range(500), 32768, False, 0), {0, 1})
-    assert q.eligible(Job(range(500), 256, False, 0), {0, 1})
+        assert can_start(Job(range(length), 32768, False, 0), {0})
+    assert not can_start(Job(range(294913), 32768, False, 0), {0})
+    assert not can_start(Job(range(500), 32768, False, 0), {0, 1})
+    assert can_start(Job(range(500), 256, False, 0), {0, 1})
+
+# A resumed request remains runnable with every slot reserved.
+reserved = [job(10, i) for i in range(3)]
+queue = Queue()
+queue.waiting = [job(1), *reserved]
+assert queue.choose() in reserved
 
 # Verify PIN <mask> vs R <slot> frame header serialization
 from array import array

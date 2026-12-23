@@ -275,6 +275,14 @@ struct ScratchBuffers {
     inline id<MTLBuffer> rollback_scratch_buf() const noexcept { return attn_y; }
 };
 
+// Only needed while the current prompt is being prefilled.
+struct Qwen4Engine::PreparedVision {
+    id<MTLBuffer> features = nil;
+    id<MTLBuffer> indices = nil;
+    int first_image = 0;
+    int last_image = 0;
+};
+
 struct Qwen4Engine::Impl {
     id<MTLDevice> dev = nil;
     id<MTLCommandQueue> queue = nil;
@@ -296,7 +304,6 @@ struct Qwen4Engine::Impl {
     id<MTLBuffer> ple_conv_state = nil;
     id<MTLBuffer> ple_conv_hist = nil; // [8, 9, 8192]
     int64_t ple_tok_hist[2] = {tok::eos, tok::eos};
-    int64_t saved_ple_tok_hist[2] = {tok::eos, tok::eos};
     int cur_pos = 0;
 
     // Each branch owns append-only QSA buffers. Checkpoints only copy
@@ -351,9 +358,10 @@ struct Qwen4Engine::Impl {
             return store.stride == 1 && !points.empty() ? points.back().pos : prompt_anchor;
         }
 
-        bool protects_parent() const {
-            return transient && std::any_of(points.begin(), points.end(),
-                                            [](const Snapshot& s) { return s.turn_boundary; });
+        void truncate_prefix(int pos) {
+            prefix.resize(pos);
+            while (!images.empty() && int(images.back().end()) > pos) images.pop_back();
+            dflash_valid_pos = std::min(dflash_valid_pos, pos);
         }
     };
 
@@ -406,22 +414,7 @@ struct Qwen4Engine::Impl {
     MRopePositionTracker pos_tracker;
     std::string model_dir, vision_shader_path;
     VisionEncoder vision;
-    id<MTLBuffer> vis_features = nil, vis_indices = nil;
     id<MTLComputePipelineState> scatter = nil;
-    int first_image = 0, last_image = 0;
-
-    struct PreparedVision {
-        id<MTLBuffer> features = nil;
-        id<MTLBuffer> indices = nil;
-        int first_image = 0;
-        int last_image = 0;
-        double vision_ms = 0.0;
-        int images_total = 0;
-        int images_skipped_by_kv = 0;
-        int vision_encoder_calls = 0;
-        int vision_lru_hits = 0;
-        int vision_gpu_encodes = 0;
-    };
 
     size_t max_rows = 4096;
     uint32_t qsa_scores_cap_blocks = 0;
@@ -490,18 +483,23 @@ struct Qwen4Engine::Impl {
     void load_weights(const std::string& model_dir, int num_layers);
     void alloc_scratch(const Qwen4Config& cfg, int max_seq_len);
 
-    void compute_ple_embeddings(const std::vector<int>& tokens);
+    void advance_ple_history(std::span<const int> tokens);
+    void compute_ple_embeddings(std::span<const int> tokens);
+    enum class Pass { Intermediate, Last, VerifyBatch };
+    double run_chunk(const Qwen4Config& cfg, std::span<const int> tokens, Pass pass,
+                     bool want_logits, const PreparedVision* images);
+    double inspect_chunk(const Qwen4Config& cfg, uint32_t T, bool last, const VerifyCallback& inspect);
     PreparedVision prepare_new_images(const std::vector<ImageSpan>& req_spans,
                                         const std::vector<VisionImageInput>& images,
-                                        int reused, int length);
+                                        int reused, int length, VisionStats& stats);
 
-    void ensure_kv_pages(int needed_tokens);
-    void ensure_writable_kv_pages(int needed_tokens);
+    enum class PageUse { Append, Restore };
+    void ensure_kv_pages(int needed_tokens, PageUse use = PageUse::Append);
     void invalidate_current_branch();
     void discard(Branch& branch);
     void switch_to(int index);
     void apply_plan(const slot::Policy::Selection& sel);
-    int  rewind_branch(const std::vector<int>& tokens, const std::vector<ImageSpan>& req_spans);
+    void rewind_branch(int checkpoint_pos);
     void pack_idle(Branch& branch);
     void unpack_kv();
     void transfer(Snapshot& point, bool save);
@@ -510,8 +508,6 @@ struct Qwen4Engine::Impl {
     void checkpoint_from(const float* recent_data, size_t recent_total_floats);
     bool recovery_available(const Branch& branch, int target);
     bool prepare_reclaim(int index);
-    static size_t snapshot_bytes(const std::deque<Snapshot>& snapshots);
-    static size_t snapshot_bytes(const std::vector<Snapshot>& snapshots);
     void report_memory() const;
 
     bool settle_save(Branch& branch);
@@ -541,11 +537,12 @@ struct Qwen4Engine::Impl {
         if (use_bar) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
     }
 
-    inline void inject_images(id<MTLComputeCommandEncoder> enc, uint32_t T, int start) {
-        if (!vis_features || !vis_indices || start >= last_image || start + int(T) <= first_image) return;
+    inline void inject_images(id<MTLComputeCommandEncoder> enc, uint32_t T, int start,
+                              const PreparedVision& images) {
+        if (start >= images.last_image || start + int(T) <= images.first_image) return;
         [enc setComputePipelineState:scatter];
-        [enc setBuffer:vis_features offset:0 atIndex:0];
-        [enc setBuffer:vis_indices offset:size_t(start) * sizeof(int) atIndex:1];
+        [enc setBuffer:images.features offset:0 atIndex:0];
+        [enc setBuffer:images.indices offset:size_t(start) * sizeof(int) atIndex:1];
         [enc setBuffer:scratch.H offset:0 atIndex:2];
         mtl::set_const(enc, T, 3);
         [enc dispatchThreads:MTLSizeMake(arch::hidden_size, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -553,24 +550,28 @@ struct Qwen4Engine::Impl {
     }
 
     inline void encode_q8_g64(id<MTLComputeCommandEncoder> enc, const QLinearBuf& ql,
-                              id<MTLBuffer> x, id<MTLBuffer> y, uint32_t T, bool x_is_f16 = false) {
+                              id<MTLBuffer> x, id<MTLBuffer> y, uint32_t T,
+                              bool x_is_f16 = false, size_t x_offset = 0) {
+        auto bind = [&](id<MTLComputePipelineState> kernel) {
+            [enc setComputePipelineState:kernel];
+            [enc setBuffer:ql.w offset:0 atIndex:0];
+            [enc setBuffer:ql.s offset:0 atIndex:1];
+            [enc setBuffer:ql.b offset:0 atIndex:2];
+            [enc setBuffer:x offset:x_offset atIndex:3];
+            [enc setBuffer:y offset:0 atIndex:4];
+            mtl::set_const(enc, ql.N, 5);
+            mtl::set_const(enc, ql.K, 6);
+        };
         if (T == 1u) {
-            [enc setComputePipelineState:pipe.q8_g64_gemv];
-            [enc setBuffer:ql.w offset:0 atIndex:0]; [enc setBuffer:ql.s offset:0 atIndex:1]; [enc setBuffer:ql.b offset:0 atIndex:2];
-            [enc setBuffer:x offset:0 atIndex:3]; [enc setBuffer:y offset:0 atIndex:4];
-            mtl::set_const(enc, ql.N, 5); mtl::set_const(enc, ql.K, 6);
+            bind(pipe.q8_g64_gemv);
             [enc dispatchThreadgroups:MTLSizeMake((ql.N + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         } else if (T <= 16u) {
-            [enc setComputePipelineState:pipe.q8_g64_m8];
-            [enc setBuffer:ql.w offset:0 atIndex:0]; [enc setBuffer:ql.s offset:0 atIndex:1]; [enc setBuffer:ql.b offset:0 atIndex:2];
-            [enc setBuffer:x offset:0 atIndex:3]; [enc setBuffer:y offset:0 atIndex:4];
-            mtl::set_const(enc, ql.N, 5); mtl::set_const(enc, ql.K, 6); mtl::set_const(enc, T, 7);
+            bind(pipe.q8_g64_m8);
+            mtl::set_const(enc, T, 7);
             [enc dispatchThreadgroups:MTLSizeMake((ql.N + 15u) / 16u, (T + 7u) / 8u, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
         } else {
-            [enc setComputePipelineState:x_is_f16 ? pipe.q8_g64_m32n32_f16 : pipe.q8_g64_m32n32];
-            [enc setBuffer:ql.w offset:0 atIndex:0]; [enc setBuffer:ql.s offset:0 atIndex:1]; [enc setBuffer:ql.b offset:0 atIndex:2];
-            [enc setBuffer:x offset:0 atIndex:3]; [enc setBuffer:y offset:0 atIndex:4];
-            mtl::set_const(enc, ql.N, 5); mtl::set_const(enc, ql.K, 6); mtl::set_const(enc, T, 7);
+            bind(x_is_f16 ? pipe.q8_g64_m32n32_f16 : pipe.q8_g64_m32n32);
+            mtl::set_const(enc, T, 7);
             [enc dispatchThreadgroups:MTLSizeMake((ql.N + 31u) / 32u, (T + 31u) / 32u, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
         }
     }
@@ -1061,56 +1062,46 @@ struct Qwen4Engine::Impl {
         bar(enc);
     }
 
-    inline void encode_lm_head_logits(id<MTLComputeCommandEncoder> enc, uint32_t token_offset_in_mixed, uint32_t T_out) {
+    inline id<MTLBuffer> logits_buffer() {
         if (!scratch.logits) scratch.logits = alloc_buf(size_t(8) * arch::vocab_size * sizeof(float));
-        const size_t x_off = size_t(token_offset_in_mixed) * arch::hidden_size * sizeof(float);
-        if (T_out == 1u) {
-            [enc setComputePipelineState:pipe.q8_g64_gemv];
-            [enc setBuffer:weights.lm_head.w offset:0 atIndex:0]; [enc setBuffer:weights.lm_head.s offset:0 atIndex:1];
-            [enc setBuffer:weights.lm_head.b offset:0 atIndex:2];
-            [enc setBuffer:scratch.mixed offset:x_off atIndex:3]; [enc setBuffer:scratch.logits offset:0 atIndex:4];
-            mtl::set_const(enc, weights.lm_head.N, 5); mtl::set_const(enc, weights.lm_head.K, 6);
-            [enc dispatchThreadgroups:MTLSizeMake((weights.lm_head.N + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        } else {
-            [enc setComputePipelineState:pipe.q8_g64_m8];
-            [enc setBuffer:weights.lm_head.w offset:0 atIndex:0]; [enc setBuffer:weights.lm_head.s offset:0 atIndex:1];
-            [enc setBuffer:weights.lm_head.b offset:0 atIndex:2];
-            [enc setBuffer:scratch.mixed offset:x_off atIndex:3]; [enc setBuffer:scratch.logits offset:0 atIndex:4];
-            mtl::set_const(enc, weights.lm_head.N, 5); mtl::set_const(enc, weights.lm_head.K, 6); mtl::set_const(enc, T_out, 7);
-            [enc dispatchThreadgroups:MTLSizeMake((weights.lm_head.N + 15u) / 16u, (T_out + 7u) / 8u, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-        }
+        return scratch.logits;
+    }
+
+    inline void encode_single_logits(id<MTLComputeCommandEncoder> enc, size_t offset) {
+        encode_q8_g64(enc, weights.lm_head, scratch.mixed, logits_buffer(), 1, false, offset);
     }
 
     inline void encode_lm_head_argmax(id<MTLComputeCommandEncoder> enc, uint32_t token_offset_in_mixed,
                                       uint32_t T_out, bool want_logits = false) {
         const uint32_t V = arch::vocab_size, num_tgs = (V + 63u) / 64u;
         const size_t x_off = size_t(token_offset_in_mixed) * arch::hidden_size * sizeof(float);
-        if (T_out == 1u) {
-            [enc setComputePipelineState:pipe.lm_stage1];
-            [enc setBuffer:weights.lm_head.w offset:0 atIndex:0]; [enc setBuffer:weights.lm_head.s offset:0 atIndex:1];
-            [enc setBuffer:weights.lm_head.b offset:0 atIndex:2];
-            [enc setBuffer:scratch.mixed offset:x_off atIndex:3];
-            [enc setBuffer:scratch.lm_part_val offset:0 atIndex:4]; [enc setBuffer:scratch.lm_part_idx offset:0 atIndex:5];
-            mtl::set_const(enc, V, 6); mtl::set_const(enc, num_tgs, 7);
-            [enc dispatchThreadgroups:MTLSizeMake(num_tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        } else {
-            [enc setComputePipelineState:pipe.lm_stage1_m8];
-            if (!scratch.logits) scratch.logits = alloc_buf(size_t(8) * V * sizeof(float));
-            const uint32_t write_logits = want_logits ? 1u : 0u;
-            [enc setBuffer:weights.lm_head.w offset:0 atIndex:0]; [enc setBuffer:weights.lm_head.s offset:0 atIndex:1];
-            [enc setBuffer:weights.lm_head.b offset:0 atIndex:2];
-            [enc setBuffer:scratch.mixed offset:x_off atIndex:3];
-            [enc setBuffer:scratch.lm_part_val offset:0 atIndex:4]; [enc setBuffer:scratch.lm_part_idx offset:0 atIndex:5];
-            mtl::set_const(enc, V, 6); mtl::set_const(enc, num_tgs, 7); mtl::set_const(enc, T_out, 8);
-            [enc setBuffer:scratch.logits offset:0 atIndex:9]; mtl::set_const(enc, write_logits, 10);
-            [enc dispatchThreadgroups:MTLSizeMake(num_tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [enc setComputePipelineState:(T_out == 1 ? pipe.lm_stage1 : pipe.lm_stage1_m8)];
+        [enc setBuffer:weights.lm_head.w offset:0 atIndex:0];
+        [enc setBuffer:weights.lm_head.s offset:0 atIndex:1];
+        [enc setBuffer:weights.lm_head.b offset:0 atIndex:2];
+        [enc setBuffer:scratch.mixed offset:x_off atIndex:3];
+        [enc setBuffer:scratch.lm_part_val offset:0 atIndex:4];
+        [enc setBuffer:scratch.lm_part_idx offset:0 atIndex:5];
+        mtl::set_const(enc, V, 6);
+        mtl::set_const(enc, num_tgs, 7);
+        if (T_out > 1) {
+            mtl::set_const(enc, T_out, 8);
+            [enc setBuffer:logits_buffer() offset:0 atIndex:9];
+            mtl::set_const(enc, uint32_t(want_logits), 10);
         }
+        const NSUInteger threads = T_out == 1 ? 128 : 64;
+        [enc dispatchThreadgroups:MTLSizeMake(num_tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
         bar(enc);
         [enc setComputePipelineState:pipe.lm_stage2];
         [enc setBuffer:scratch.lm_part_val offset:0 atIndex:0]; [enc setBuffer:scratch.lm_part_idx offset:0 atIndex:1];
         [enc setBuffer:scratch.out_tok offset:0 atIndex:2]; [enc setBuffer:scratch.out_val offset:0 atIndex:3];
         mtl::set_const(enc, num_tgs, 4);
         [enc dispatchThreadgroups:MTLSizeMake(T_out, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        // Only the multi-row kernel produces logits during argmax.
+        if (want_logits && T_out == 1) {
+            bar(enc);
+            encode_single_logits(enc, x_off);
+        }
     }
 
     inline void encode_embedding(id<MTLComputeCommandEncoder> enc, uint32_t T) {

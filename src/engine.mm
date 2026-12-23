@@ -2,36 +2,25 @@
 
 namespace q4t {
 
-void Qwen4Engine::Impl::compute_ple_embeddings(const std::vector<int>& tokens) {
+void Qwen4Engine::Impl::advance_ple_history(std::span<const int> tokens) {
+    ple_tok_hist[0] = tokens.size() == 1 ? ple_tok_hist[1] : tokens[tokens.size() - 2];
+    ple_tok_hist[1] = tokens.back();
+}
+
+void Qwen4Engine::Impl::compute_ple_embeddings(std::span<const int> tokens) {
     const int T = int(tokens.size());
-    constexpr int64_t eos = tok::eos;
-    std::vector<int64_t> hist(2 + T);
-    hist[0] = ple_tok_hist[0];
-    hist[1] = ple_tok_hist[1];
-    for (int i = 0; i < T; ++i) hist[2 + i] = tokens[i];
-    ple_tok_hist[0] = hist[T];
-    ple_tok_hist[1] = hist[T + 1];
-
-    const int L = 2 + T;
-    std::vector<int64_t> prev_eos(L, -1);
-    int64_t last_eos = -1;
-    for (int i = 0; i < L; ++i) {
-        prev_eos[i] = last_eos;
-        if (hist[i] == eos) last_eos = i;
-    }
-    auto shifted = [&](int i, int shift) -> int64_t {
-        if (shift == 0) return hist[i];
-        const int64_t pos_in_seg = i - (prev_eos[i] + 1);
-        return (pos_in_seg >= shift && i >= shift) ? hist[i - shift] : eos;
+    auto token_at = [&](int i) -> int64_t {
+        return i < 0 ? ple_tok_hist[i + 2] : tokens[i];
     };
-
     float* out = static_cast<float*>(scratch.ple_emb.contents);
     const auto& ple = weights.ple;
     const int64_t m0 = ple.multipliers[0], m1 = ple.multipliers[1], m2 = ple.multipliers[2];
     auto lookup = [&](int t, int start, int end) {
-        const int i = 2 + t;
-        const int64_t mix2 = (shifted(i, 0) * m0) ^ (shifted(i, 1) * m1);
-        const int64_t mix3 = mix2 ^ (shifted(i, 2) * m2);
+        // A trigram cannot cross EOS, even when it straddles two chunks.
+        const int64_t prev = token_at(t - 1);
+        const int64_t prev2 = prev == tok::eos ? tok::eos : token_at(t - 2);
+        const int64_t mix2 = (tokens[t] * m0) ^ (prev * m1);
+        const int64_t mix3 = mix2 ^ (prev2 * m2);
         float* dst = out + size_t(t) * arch::hidden_size;
         for (int h = start; h < end; ++h) {
             const int64_t global_row = (((h < 8) ? mix2 : mix3) % ple.head_sizes[h]) + ple.head_offsets[h];
@@ -82,17 +71,20 @@ void Qwen4Engine::Impl::compute_ple_embeddings(const std::vector<int>& tokens) {
             lookup(int(t), 0, 16);
         });
     }
+    // Speculative batches only advance history once their accepted prefix is known.
+    if (!save_rollback_active) advance_ple_history(tokens);
 }
 
-Qwen4Engine::Impl::PreparedVision Qwen4Engine::Impl::prepare_new_images(
+Qwen4Engine::PreparedVision Qwen4Engine::Impl::prepare_new_images(
     const std::vector<ImageSpan>& req_spans,
     const std::vector<VisionImageInput>& images,
-    int reused, int length) {
+    int reused, int length, VisionStats& stats) {
     PreparedVision out;
-    out.images_total = int(req_spans.size());
+    stats.images_total = int(req_spans.size());
+    stats.skipped_by_kv = 0;
     size_t new_vis_tokens = 0;
     for (const auto& s : req_spans) {
-        if (int(s.end()) <= reused) ++out.images_skipped_by_kv;
+        if (int(s.end()) <= reused) ++stats.skipped_by_kv;
         else new_vis_tokens += s.token_count();
     }
     if (new_vis_tokens == 0) return out;
@@ -113,9 +105,8 @@ Qwen4Engine::Impl::PreparedVision Qwen4Engine::Impl::prepare_new_images(
         if (int(s.end()) <= reused) continue;
         bool lru_hit = false;
         const auto& vals = vision.encode_image(images[k], &lru_hit);
-        ++out.vision_encoder_calls;
-        if (lru_hit) ++out.vision_lru_hits;
-        else         ++out.vision_gpu_encodes;
+        if (lru_hit) ++stats.lru_hits;
+        else         ++stats.gpu_encodes;
         const uint32_t tc = s.token_count();
         if (vals.size() != size_t(tc) * arch::hidden_size)
             throw std::runtime_error("Bad image features");
@@ -125,7 +116,7 @@ Qwen4Engine::Impl::PreparedVision Qwen4Engine::Impl::prepare_new_images(
         out.last_image = std::max(out.last_image, int(s.end()));
         for (uint32_t p = s.start; p < s.end(); ++p) idx[p] = row_idx++;
     }
-    out.vision_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    stats.ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     return out;
 }
 
@@ -168,19 +159,10 @@ StepResult Qwen4Engine::prefill_cached(const std::vector<int>& tokens, int& reus
         ? x.probe_ssd_checkpoint(tokens, req_spans, plan.mem_pos)
         : 0;
     const int planned_reused = std::max(plan.mem_pos, ssd_pos);
-    auto prepared = x.prepare_new_images(req_spans, images, planned_reused, length);
+    StepResult result{};
+    auto prepared = x.prepare_new_images(req_spans, images, planned_reused, length, result.vision);
 
     // --- Phase 2: Commit slot switch/promotion, restore, and run span-safe chunked prefill ---
-    struct VisionGuard {
-        Impl& impl;
-        ~VisionGuard() {
-            impl.vis_features = nil;
-            impl.vis_indices = nil;
-            impl.first_image = 0;
-            impl.last_image = 0;
-        }
-    } vis_guard{x};
-
     x.pending.clear();
     x.apply_plan(plan);
     auto& branch = x.current();
@@ -196,11 +178,10 @@ StepResult Qwen4Engine::prefill_cached(const std::vector<int>& tokens, int& reus
             break;
         }
     }
-    const int mem_pos = x.rewind_branch(tokens, req_spans);
-    StepResult result{};
+    x.rewind_branch(plan.mem_pos);
     const auto start = std::chrono::steady_clock::now();
     // SSD restore replaces all KV pages. A read-only fork must keep its parent.
-    if (!branch.protects_parent() && x.load_ssd_checkpoint(tokens, req_spans, mem_pos)) {
+    if (!will_protect_parent && x.load_ssd_checkpoint(tokens, req_spans, plan.mem_pos)) {
         result.ssd_restore_ms = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - start).count();
     } else if (branch.points.empty()) {
@@ -210,38 +191,14 @@ StepResult Qwen4Engine::prefill_cached(const std::vector<int>& tokens, int& reus
         auto& point = branch.points.back();
         if (x.cur_pos != point.pos) x.transfer(point, false);
         x.cur_pos = point.pos;
-        branch.prefix.resize(point.pos);
-        branch.images = slot::spans_before(branch.images, point.pos);
         x.next_id = point.next;
     }
     reused = x.cur_pos;
-    branch.dflash_valid_pos = std::min(branch.dflash_valid_pos, reused);
     result.next_token = x.next_id;
 
     // If SSD load failed after probe succeeded, encode any newly exposed images.
-    if (reused < planned_reused && !req_spans.empty()) {
-        auto extra = x.prepare_new_images(req_spans, images, reused, length);
-        prepared.features = extra.features;
-        prepared.indices = extra.indices;
-        prepared.first_image = extra.first_image;
-        prepared.last_image = extra.last_image;
-        prepared.vision_ms += extra.vision_ms;
-        prepared.images_skipped_by_kv = extra.images_skipped_by_kv;
-        prepared.vision_encoder_calls += extra.vision_encoder_calls;
-        prepared.vision_lru_hits += extra.vision_lru_hits;
-        prepared.vision_gpu_encodes += extra.vision_gpu_encodes;
-    }
-
-    x.vis_features = prepared.features;
-    x.vis_indices = prepared.indices;
-    x.first_image = prepared.first_image;
-    x.last_image = prepared.last_image;
-    result.vision_ms = prepared.vision_ms;
-    result.images_total = prepared.images_total;
-    result.images_skipped_by_kv = prepared.images_skipped_by_kv;
-    result.vision_encoder_calls = prepared.vision_encoder_calls;
-    result.vision_lru_hits = prepared.vision_lru_hits;
-    result.vision_gpu_encodes = prepared.vision_gpu_encodes;
+    if (reused < planned_reused && !req_spans.empty())
+        prepared = x.prepare_new_images(req_spans, images, reused, length, result.vision);
 
     x.rebuild_positions(req_spans, std::min(length + budget, cfg_.max_seq_len));
 
@@ -268,19 +225,18 @@ StepResult Qwen4Engine::prefill_cached(const std::vector<int>& tokens, int& reus
     while (x.cur_pos < length) {
         const int prev_pos = x.cur_pos;
         const int end = chunk_end(prev_pos);
-        std::vector<int> chunk(tokens.begin() + prev_pos, tokens.begin() + end);
+        const auto chunk = std::span(tokens).subspan(prev_pos, end - prev_pos);
         StepResult r;
         try {
-            r = forward_greedy(chunk, nullptr, true, want_logits && end == length);
+            r = forward_chunks(chunk, nullptr, true, want_logits && end == length,
+                               prepared.features ? &prepared : nullptr);
         } catch (...) {
             if (!branch.points.empty()) {
                 auto& pt = branch.points.back();
                 x.transfer(pt, false);
                 x.cur_pos = pt.pos;
-                branch.prefix.resize(pt.pos);
-                branch.images = slot::spans_before(branch.images, pt.pos);
+                branch.truncate_prefix(pt.pos);
                 x.next_id = pt.next;
-                branch.dflash_valid_pos = std::min(branch.dflash_valid_pos, pt.pos);
             } else {
                 reset_cache();
             }
@@ -313,14 +269,14 @@ StepResult Qwen4Engine::prefill_cached(const std::vector<int>& tokens, int& reus
         std::memcpy(x.scratch.mixed.contents, snap.hidden, sizeof(snap.hidden));
         auto cb = [x.queue commandBuffer];
         auto enc = [cb computeCommandEncoder];
-        x.encode_lm_head_logits(enc, 0, 1);
+        x.encode_single_logits(enc, 0);
         [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
         if (cb.error) throw std::runtime_error("Metal cached LM head failed");
     }
     return result;
 }
 
-void Qwen4Engine::validate_tokens(const std::vector<int>& tokens) const {
+void Qwen4Engine::validate_tokens(std::span<const int> tokens) const {
     const int limit = impl_->policy.limit(impl_->active);
     if (tokens.empty() || tokens.size() > size_t(limit - current_pos()))
         throw std::invalid_argument("Empty input or sequence exceeds --max-seq");
@@ -328,8 +284,82 @@ void Qwen4Engine::validate_tokens(const std::vector<int>& tokens) const {
         if (tok < 0 || tok >= cfg_.vocab_size) throw std::invalid_argument("Token outside vocabulary");
 }
 
+// Single-buffer: all layers. Pipelined: 0 | 1..39. DFlash: 0 | 1..4 | 5..39.
+// Keep the same layer and output encoding across all three schedules.
+double Qwen4Engine::Impl::run_chunk(const Qwen4Config& cfg, std::span<const int> tokens,
+                                   Pass pass, bool want_logits, const PreparedVision* images) {
+    static const int mode = [] {
+        const char* value = std::getenv("Q4_CB_MODE");
+        return value ? std::atoi(value) : 2;
+    }();
+    const bool batch = pass == Pass::VerifyBatch;
+    const bool pipelined = batch || mode == 2 || mode == 3;
+    use_bar = batch || mode == 1 || mode == 2;
+    const auto dispatch = use_bar ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial;
+    const uint32_t T = uint32_t(tokens.size());
+    const float eps = cfg.rms_norm_eps;
+    if (!pipelined) compute_ple_embeddings(tokens);
+
+    auto first = [queue commandBufferWithUnretainedReferences];
+    if (pending_rb_cb) [first encodeWaitForEvent:rb_ev value:rb_ev_val];
+    auto cb = first;
+    auto enc = [cb computeCommandEncoderWithDispatchType:dispatch];
+    encode_embedding(enc, T);
+    bar(enc);
+    if (images) inject_images(enc, T, cur_pos, *images);
+
+    // Buffers have untracked hazards. Signal each prefix before opening
+    // the next encoder, so GPU work can overlap CPU preparation.
+    auto submit_prefix = [&] {
+        [enc endEncoding];
+        [cb encodeSignalEvent:pipe_ev value:++ev_val];
+        [cb commit];
+    };
+    auto resume = [&] {
+        cb = [queue commandBufferWithUnretainedReferences];
+        [cb encodeWaitForEvent:pipe_ev value:ev_val];
+        enc = [cb computeCommandEncoderWithDispatchType:dispatch];
+    };
+    int layer = 0;
+    auto encode_until = [&](int end) {
+        for (; layer < end; ++layer) encode_layer(enc, layer, T, cur_pos, eps);
+    };
+    if (pipelined) {
+        encode_until(1);
+        submit_prefix();
+        // Layer 1 is the first PLE consumer.
+        compute_ple_embeddings(tokens);
+        resume();
+    }
+    id<MTLCommandBuffer> middle = nil;
+    if (batch) {
+        encode_until(5);
+        middle = cb;
+        submit_prefix();
+        resume();
+    }
+    encode_until(cfg.num_layers);
+    if (pass != Pass::Intermediate) {
+        encode_hc(enc, weights.final_hc, T, eps, false);
+        bar(enc);
+        const uint32_t rows = batch ? T : 1;
+        encode_lm_head_argmax(enc, T - rows, rows, want_logits);
+    }
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (cb.error || middle.error || first.error)
+        throw std::runtime_error(batch ? "Metal verification failed" : "Metal inference failed");
+    return (cb.GPUEndTime - first.GPUStartTime) * 1e3;
+}
+
 StepResult Qwen4Engine::forward_greedy(const std::vector<int>& tokens, VerifyCallback verify_cb,
                                        bool capture_dflash, bool want_logits) {
+    return forward_chunks(tokens, verify_cb, capture_dflash, want_logits, nullptr);
+}
+
+StepResult Qwen4Engine::forward_chunks(std::span<const int> tokens, const VerifyCallback& verify_cb,
+                                       bool capture_dflash, bool want_logits, const PreparedVision* images) {
     @autoreleasepool {
         impl_->wait_pending_rollback();
         const auto wall0 = std::chrono::steady_clock::now();
@@ -353,118 +383,20 @@ StepResult Qwen4Engine::forward_greedy(const std::vector<int>& tokens, VerifyCal
             if (!small && capture_dflash && remaining > max_chunk && remaining - max_chunk < 2048)
                 chunk = remaining - 2048;
             const bool is_last_chunk = (chunk == remaining);
-            std::vector<int> sub(tokens.begin() + processed, tokens.begin() + processed + chunk);
+            const auto sub = tokens.subspan(processed, chunk);
             impl_->capture_dflash_active = capture_dflash && (small || is_last_chunk);
             impl_->capture_offset = small ? size_t(processed) * Impl::row * sizeof(float) : 0;
             if (impl_->capture_dflash_active) impl_->last_dflash_cap_len += chunk;
 
             const uint32_t T = uint32_t(chunk);
-            const uint32_t past_len = uint32_t(impl_->cur_pos);
-            impl_->ensure_kv_pages(impl_->cur_pos + int(T));
-            const float eps = cfg_.rms_norm_eps;
-
-            std::memcpy(impl_->scratch.tok_ids.contents, sub.data(), T * sizeof(int));
-            if (verify_cb) impl_->compute_ple_embeddings(sub);
-
-            if (!verify_cb) {
-                static const int cb_mode = []() {
-                    const char* e = std::getenv("Q4_CB_MODE");
-                    return e ? std::atoi(e) : 2;
-                }();
-                const bool is_conc = (cb_mode == 1 || cb_mode == 2);
-                const bool is_2cb  = (cb_mode == 2 || cb_mode == 3);
-                impl_->use_bar = is_conc;
-                const MTLDispatchType dt = is_conc ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial;
-
-                if (!is_2cb) {
-                    impl_->compute_ple_embeddings(sub);
-                    id<MTLCommandBuffer> cb = [impl_->queue commandBufferWithUnretainedReferences];
-                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:dt];
-                    impl_->encode_embedding(enc, T);
-                    impl_->bar(enc);
-                    impl_->inject_images(enc, T, past_len);
-
-                    for (int i = 0; i < cfg_.num_layers; ++i) impl_->encode_layer(enc, i, T, past_len, eps);
-                    if (is_last_chunk) {
-                        impl_->encode_hc(enc, impl_->weights.final_hc, T, eps, false);
-                        impl_->bar(enc);
-                        impl_->encode_lm_head_argmax(enc, T - 1u, 1u);
-                        if (want_logits) {
-                            impl_->bar(enc);
-                            impl_->encode_lm_head_logits(enc, T - 1u, 1u);
-                        }
-                    }
-                    [enc endEncoding];
-                    [cb commit];
-                    [cb waitUntilCompleted];
-                    if (cb.error) throw std::runtime_error("Metal inference failed");
-                    total_gpu_ms += (cb.GPUEndTime - cb.GPUStartTime) * 1e3;
-                } else {
-                    id<MTLCommandBuffer> cb0 = [impl_->queue commandBufferWithUnretainedReferences];
-                    id<MTLComputeCommandEncoder> enc0 = [cb0 computeCommandEncoderWithDispatchType:dt];
-                    impl_->encode_embedding(enc0, T);
-                    impl_->bar(enc0);
-                    impl_->inject_images(enc0, T, past_len);
-
-                    impl_->encode_layer(enc0, 0, T, past_len, eps);
-                    [enc0 endEncoding];
-                    const uint64_t ev_next = ++impl_->ev_val;
-                    [cb0 encodeSignalEvent:impl_->pipe_ev value:ev_next];
-                    [cb0 commit];
-                    impl_->compute_ple_embeddings(sub);
-
-                    id<MTLCommandBuffer> cb1 = [impl_->queue commandBufferWithUnretainedReferences];
-                    [cb1 encodeWaitForEvent:impl_->pipe_ev value:ev_next];
-                    id<MTLComputeCommandEncoder> enc1 = [cb1 computeCommandEncoderWithDispatchType:dt];
-                    for (int i = 1; i < cfg_.num_layers; ++i) impl_->encode_layer(enc1, i, T, past_len, eps);
-
-                    if (is_last_chunk) {
-                        impl_->encode_hc(enc1, impl_->weights.final_hc, T, eps, false);
-                        impl_->bar(enc1);
-                        impl_->encode_lm_head_argmax(enc1, T - 1u, 1u);
-                        if (want_logits) {
-                            impl_->bar(enc1);
-                            impl_->encode_lm_head_logits(enc1, T - 1u, 1u);
-                        }
-                    }
-                    [enc1 endEncoding];
-                    [cb1 commit];
-                    [cb1 waitUntilCompleted];
-                    if (cb1.error || cb0.error) throw std::runtime_error("Metal inference failed");
-                    total_gpu_ms += (cb1.GPUEndTime - cb0.GPUStartTime) * 1e3;
-                }
+            impl_->ensure_kv_pages(impl_->cur_pos + chunk);
+            std::memcpy(impl_->scratch.tok_ids.contents, sub.data(), sub.size_bytes());
+            if (verify_cb) {
+                impl_->compute_ple_embeddings(sub);
+                total_gpu_ms += impl_->inspect_chunk(cfg_, T, is_last_chunk, verify_cb);
             } else {
-                impl_->use_bar = true;
-                id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
-                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
-                auto flush_and_cb = [&](const std::string& tag, id<MTLBuffer> buf, size_t count) {
-                    [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
-                    total_gpu_ms += (cb.GPUEndTime - cb.GPUStartTime) * 1e3;
-                    verify_cb(tag, static_cast<const float*>(buf.contents), count);
-                    cb = [impl_->queue commandBuffer];
-                    enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
-                };
-                impl_->encode_embedding(enc, T);
-                flush_and_cb("embed_H", impl_->scratch.H, size_t(T) * arch::hc_hidden);
-
-                for (int i = 0; i < cfg_.num_layers; ++i) {
-                    const auto& lw = impl_->weights.layers[i];
-                    if (lw.has_ple) {
-                        impl_->encode_ple(enc, T, eps);
-                        flush_and_cb("layer1_after_ple", impl_->scratch.H, size_t(T) * arch::hc_hidden);
-                    }
-                    impl_->encode_layer_body(enc, i, T, past_len, eps, false);
-                    if (i < 4 || (i >= 19 && i % 4 == 3)) {
-                        flush_and_cb("layer" + std::to_string(i), impl_->scratch.H, size_t(T) * arch::hc_hidden);
-                    }
-                }
-                if (is_last_chunk) {
-                    impl_->encode_hc(enc, impl_->weights.final_hc, T, eps, false);
-                    flush_and_cb("final_h", impl_->scratch.mixed, size_t(T) * arch::hidden_size);
-                    impl_->encode_lm_head_argmax(enc, T - 1u, 1u);
-                }
-                [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
-                total_gpu_ms += (cb.GPUEndTime - cb.GPUStartTime) * 1e3;
+                const auto pass = is_last_chunk ? Impl::Pass::Last : Impl::Pass::Intermediate;
+                total_gpu_ms += impl_->run_chunk(cfg_, sub, pass, want_logits, images);
             }
             impl_->hidden_index = T - 1u;
             impl_->cur_pos += chunk;
@@ -487,14 +419,10 @@ double Qwen4Engine::forward_batch_greedy(const std::vector<int>& tokens, std::ve
         if (tokens.empty() || tokens.size() > 8) throw std::invalid_argument("Expected 1..8 verification tokens");
         validate_tokens(tokens);
         const uint32_t T = uint32_t(tokens.size());
-        const uint32_t past_len = uint32_t(impl_->cur_pos);
         impl_->ensure_kv_pages(impl_->cur_pos + int(T));
-        const float eps = cfg_.rms_norm_eps;
 
         impl_->verify_start_pos = impl_->cur_pos;
         impl_->verify_T = int(T);
-        impl_->saved_ple_tok_hist[0] = impl_->ple_tok_hist[0];
-        impl_->saved_ple_tok_hist[1] = impl_->ple_tok_hist[1];
         impl_->save_rollback_active = save_rollback;
         impl_->capture_offset = 0;
         impl_->capture_dflash_active = capture_dflash;
@@ -502,53 +430,7 @@ double Qwen4Engine::forward_batch_greedy(const std::vector<int>& tokens, std::ve
         impl_->dflash_cap_end_pos = -1;
 
         std::memcpy(impl_->scratch.tok_ids.contents, tokens.data(), T * sizeof(int));
-        impl_->use_bar = true;
-
-        id<MTLCommandBuffer> cb0 = [impl_->queue commandBufferWithUnretainedReferences];
-        if (impl_->pending_rb_cb) {
-            [cb0 encodeWaitForEvent:impl_->rb_ev value:impl_->rb_ev_val];
-        }
-        id<MTLComputeCommandEncoder> enc0 = [cb0 computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
-        impl_->encode_embedding(enc0, T);
-        impl_->bar(enc0);
-        impl_->encode_layer(enc0, 0, T, past_len, eps);
-        [enc0 endEncoding];
-        uint64_t ev_next = ++impl_->ev_val;
-        [cb0 encodeSignalEvent:impl_->pipe_ev value:ev_next];
-        [cb0 commit];
-        // Layer 1 is the first PLE consumer. Start layer 0 on the GPU
-        // before touching the memory-mapped n-gram pages on the CPU.
-        impl_->compute_ple_embeddings(tokens);
-
-        id<MTLCommandBuffer> cb1 = [impl_->queue commandBufferWithUnretainedReferences];
-        [cb1 encodeWaitForEvent:impl_->pipe_ev value:ev_next];
-        id<MTLComputeCommandEncoder> enc1 = [cb1 computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
-        // Submit a short prefix while the CPU encodes the remaining layers.
-        // These buffers use untracked hazards, so explicitly order the passes.
-        constexpr int split = 5;
-        for (int i = 1; i < split; ++i) impl_->encode_layer(enc1, i, T, past_len, eps);
-        [enc1 endEncoding];
-        ev_next = ++impl_->ev_val;
-        [cb1 encodeSignalEvent:impl_->pipe_ev value:ev_next];
-        [cb1 commit];
-
-        id<MTLCommandBuffer> tail = [impl_->queue commandBufferWithUnretainedReferences];
-        [tail encodeWaitForEvent:impl_->pipe_ev value:ev_next];
-        enc1 = [tail computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
-        for (int i = split; i < cfg_.num_layers; ++i) impl_->encode_layer(enc1, i, T, past_len, eps);
-
-        impl_->encode_hc(enc1, impl_->weights.final_hc, T, eps, false);
-        impl_->bar(enc1);
-        // Multi-token verification already computes the full logits in stage 1.
-        impl_->encode_lm_head_argmax(enc1, 0u, T, want_logits);
-        if (want_logits && T == 1u) {
-            impl_->bar(enc1);
-            impl_->encode_lm_head_logits(enc1, 0u, T);
-        }
-        [enc1 endEncoding];
-        [tail commit];
-        [tail waitUntilCompleted];
-        if (tail.error || cb1.error || cb0.error) throw std::runtime_error("Metal verification failed");
+        const double gpu_ms = impl_->run_chunk(cfg_, tokens, Impl::Pass::VerifyBatch, want_logits, nullptr);
         impl_->wait_pending_rollback();
         impl_->capture_dflash_active = false;
         impl_->save_rollback_active = false;
@@ -556,7 +438,7 @@ double Qwen4Engine::forward_batch_greedy(const std::vector<int>& tokens, std::ve
         out_next_tokens.resize(T);
         const int* out_p = static_cast<const int*>(impl_->scratch.out_tok.contents);
         for (uint32_t i = 0; i < T; ++i) out_next_tokens[i] = out_p[i];
-        return (tail.GPUEndTime - cb0.GPUStartTime) * 1e3;
+        return gpu_ms;
     }
 }
 
@@ -573,26 +455,19 @@ double Qwen4Engine::commit_verify(int accepted_tokens, const std::vector<int>& v
         const int k = accepted_tokens; // 1 <= k <= verify_T
         impl_->cur_pos = impl_->verify_start_pos + k;
 
-        // 1. Update PLE token history to exact last 2 accepted tokens.
-        if (k == 1) {
-            impl_->ple_tok_hist[0] = impl_->saved_ple_tok_hist[1];
-            impl_->ple_tok_hist[1] = verify_tokens[0];
-        } else {
-            impl_->ple_tok_hist[0] = verify_tokens[k - 2];
-            impl_->ple_tok_hist[1] = verify_tokens[k - 1];
-        }
+        impl_->advance_ple_history(std::span(verify_tokens).first(k));
 
-        // 2. Roll back QSA built_blocks (KV entries [0..k-1] are already written in place).
+        // Roll back QSA built_blocks (KV entries [0..k-1] are already written in place).
         const uint32_t max_blk = uint32_t(impl_->cur_pos / 4);
         for (auto& lc : impl_->current().kv) lc.built_blocks = std::min(lc.built_blocks, max_blk);
 
-        // 3. Fast path: ALL tokens accepted -> just flip ssm_ping (0.000 ms).
+        // If all tokens matched, the alternate state is already correct.
         if (k == impl_->verify_T) {
             for (auto& lc : impl_->linear) lc.ssm_ping ^= 1;
             return 0.0;
         }
 
-        // 4. Exact async GPU rollback for 1 <= k < verify_T (~0.25 ms overlapped with next draft_step):
+        // Roll back a partial match asynchronously during the next draft step.
         //    - Copy ple_conv_hist[k-1] -> ple_conv_state
         //    - Copy verify_conv_hist[k-1] -> conv_state[conv_ping] for all 30 DeltaNet layers
         //    - Replay ONLY deltanet_recurrence for T=k from untouched ssm_state[ssm_ping] -> ssm_state[ssm_ping^1]

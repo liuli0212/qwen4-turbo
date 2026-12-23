@@ -183,7 +183,8 @@ bool Qwen4Engine::Impl::load_ssd_checkpoint(const std::vector<int>& tokens,
         // allocation, I/O, copy or state-transfer failure leaves the slot
         // cleanly invalidated instead of exposing half-overwritten KV.
         guard.dirty = true;
-        ensure_writable_kv_pages(!branch.transient && tokens.size() >= kv::threshold ? int(tokens.size()) : n);
+        const bool reserve_prompt = !branch.transient && tokens.size() >= kv::threshold;
+        ensure_kv_pages(reserve_prompt ? int(tokens.size()) : n, PageUse::Restore);
         bool valid = true;
         for (size_t g = 0; g < m.pages.size(); ++g) {
             const size_t first = g * (PageStore::group / 256);
@@ -214,7 +215,6 @@ bool Qwen4Engine::Impl::load_ssd_checkpoint(const std::vector<int>& tokens,
         branch.prefix.assign(tokens.begin(), tokens.begin() + n);
         branch.images = std::move(spans);
         transfer(s, false);
-        branch.approximate = false;
         cur_pos = branch.saved_pos = n;
         next_id = s.next;
         branch.uid = ++next_branch_uid;

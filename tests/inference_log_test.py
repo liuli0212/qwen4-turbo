@@ -15,7 +15,8 @@ from config import WorkerConfig
 import inference_log as il
 from native_client import NativeClient, parse_done_frame, parse_idle_frame, parse_store_frame
 import perf_report as pr
-from runtime import Job, SlotMemory, Worker
+from maintenance import SlotMemory
+from runtime import Job, Worker
 
 
 def read_rows(root):
@@ -613,7 +614,7 @@ def test_json_control_frames_and_worker_config():
             w.client.proc = Mock(stdin=BytesIO(), poll=lambda: None)
             w.start = Mock()
             w.store = {}
-            w.slot_memory = SlotMemory()
+            w.slot_memory = SlotMemory(timeout=1800, slot_count=3)
             w.queue = Mock(cv=Condition())
             w.completed = w.stops = w.cancels = w.errors = 0
             w.recent = []

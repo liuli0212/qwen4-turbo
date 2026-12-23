@@ -117,12 +117,7 @@ SpeculativeStats DFlash2Engine::generate(Qwen4Engine& target,
     st.prefill_wall_ms = ms(Clock::now() - start);
     st.prefill_gpu_ms = pre.gpu_ms;
     st.ssd_restore_ms = pre.ssd_restore_ms;
-    st.vision_ms = pre.vision_ms;
-    st.images_total = pre.images_total;
-    st.images_skipped_by_kv = pre.images_skipped_by_kv;
-    st.vision_encoder_calls = pre.vision_encoder_calls;
-    st.vision_lru_hits = pre.vision_lru_hits;
-    st.vision_gpu_encodes = pre.vision_gpu_encodes;
+    st.vision = pre.vision;
     if (cancelled()) return st;
     int bonus = sampler.next(pre.next_token, logits());
     emit(bonus);

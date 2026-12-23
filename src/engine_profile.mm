@@ -2,6 +2,48 @@
 
 namespace q4t {
 
+// Diagnostics inspect intermediate activations. Flush each inspected
+// tensor before its scratch buffer is reused by the next layer.
+double Qwen4Engine::Impl::inspect_chunk(const Qwen4Config& cfg, uint32_t T, bool last,
+                                       const VerifyCallback& inspect) {
+    use_bar = true;
+    double gpu_ms = 0;
+    const size_t hidden_count = size_t(T) * arch::hc_hidden;
+    auto cb = [queue commandBuffer];
+    auto enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+    auto flush = [&] {
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.error) throw std::runtime_error("Metal activation inspection failed");
+        gpu_ms += (cb.GPUEndTime - cb.GPUStartTime) * 1e3;
+    };
+    auto sample = [&](const std::string& tag, id<MTLBuffer> buf, size_t count) {
+        flush();
+        inspect(tag, static_cast<const float*>(buf.contents), count);
+        cb = [queue commandBuffer];
+        enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+    };
+    encode_embedding(enc, T);
+    sample("embed_H", scratch.H, hidden_count);
+    for (int i = 0; i < cfg.num_layers; ++i) {
+        if (weights.layers[i].has_ple) {
+            encode_ple(enc, T, cfg.rms_norm_eps);
+            sample("layer1_after_ple", scratch.H, hidden_count);
+        }
+        encode_layer_body(enc, i, T, cur_pos, cfg.rms_norm_eps, false);
+        if (i < 4 || (i >= 19 && i % 4 == 3))
+            sample("layer" + std::to_string(i), scratch.H, hidden_count);
+    }
+    if (last) {
+        encode_hc(enc, weights.final_hc, T, cfg.rms_norm_eps, false);
+        sample("final_h", scratch.mixed, size_t(T) * arch::hidden_size);
+        encode_lm_head_argmax(enc, T - 1, 1);
+    }
+    flush();
+    return gpu_ms;
+}
+
 ProfileBreakdown Qwen4Engine::profile_decode_step(int token) {
     return profile_batch({token}, true);
 }

@@ -93,28 +93,12 @@ inline int common_multimodal_prefix(
 
 inline int reusable_checkpoint(const auto& branch, const std::vector<int>& tokens,
                                const std::vector<ImageSpan>& images = {}) {
+    if (branch.points.empty()) return 0;
     const int common = common_multimodal_prefix(branch.prefix, branch.images, tokens, images);
     for (auto it = branch.points.rbegin(); it != branch.points.rend(); ++it) {
         if (it->pos <= common) return it->pos;
     }
     return 0;
-}
-
-// Only a checkpoint with matching tokens and images can restore the recurrent state.
-// Ties go to the lower slot number, independently of which slot is active.
-inline int best_match(const auto& branches, const std::vector<int>& tokens,
-                      const std::vector<ImageSpan>& images = {},
-                      uint32_t pinned_mask = 0) {
-    int selected = -1, longest = 0;
-    for (int i = 0; i < count; ++i) {
-        if (pinned_mask & (1u << i)) continue;
-        const int pos = reusable_checkpoint(branches[i], tokens, images);
-        if (pos > longest) {
-            selected = i;
-            longest = pos;
-        }
-    }
-    return selected;
 }
 
 struct Policy {
@@ -133,30 +117,23 @@ struct Policy {
     // Keep titles and background work out of long conversations where possible.
     int new_chat(int needed, int length, bool transient, int main_size, int second_size,
                  uint32_t pinned_mask = 0) const {
-        const int small = limit(short_chat);
+        const bool fits_short = eligible(short_chat, needed, pinned_mask);
+        const bool fits_secondary = eligible(secondary, needed, pinned_mask);
         if (transient) {
-            if (needed <= small && eligible(short_chat, needed, pinned_mask))
-                return short_chat;
-            if (needed <= limit(secondary) && eligible(secondary, needed, pinned_mask))
-                return secondary;
+            if (fits_short) return short_chat;
+            if (fits_secondary) return secondary;
         }
-        if (eligible(short_chat, needed, pinned_mask) &&
-            (length <= 1024 || (main_size > small && second_size > small)))
+        const int small = limit(short_chat);
+        if (fits_short && (length <= 1024 || (main_size > small && second_size > small)))
             return short_chat;
-        if (eligible(secondary, needed, pinned_mask) &&
-            main_size && (!second_size || main_size >= length))
+        if (fits_secondary && main_size && (!second_size || main_size >= length))
             return secondary;
-        if (eligible(primary, needed, pinned_mask))
-            return primary;
-        // Fallback when preferred slot is pinned: pick the best fitting unpinned slot.
-        if (eligible(short_chat, needed, pinned_mask) &&
-            (second_size > 0 || !eligible(secondary, needed, pinned_mask)))
-            return short_chat;
-        if (eligible(secondary, needed, pinned_mask))
-            return secondary;
-        if (eligible(short_chat, needed, pinned_mask))
-            return short_chat;
-        return -1;
+        if (eligible(primary, needed, pinned_mask)) return primary;
+
+        // With primary pinned, prefer an empty secondary before falling back to short chat.
+        if (fits_secondary && !second_size) return secondary;
+        if (fits_short) return short_chat;
+        return fits_secondary ? secondary : -1;
     }
 
     struct Selection {
@@ -182,16 +159,22 @@ struct Policy {
         }
 
         const uint32_t pinned = request.pinned_mask;
+        // Keep the checkpoint with the slot. A strict comparison breaks ties
+        // in slot order and avoids rescanning the winning prompt on promotion.
+        int source = -1, mem_pos = 0;
+        for (int i = 0; i < count; ++i) {
+            if (pinned & (1u << i)) continue;
+            const int pos = reusable_checkpoint(branches[i], tokens, images);
+            if (pos > mem_pos) {
+                source = i;
+                mem_pos = pos;
+            }
+        }
         const int main_size = int(branches[primary].prefix.size());
-        const int second_size = int(branches[secondary].prefix.size());
-        int source = best_match(branches, tokens, images, pinned);
-        int mem_pos = 0;
-        if (source >= 0) {
-            mem_pos = reusable_checkpoint(branches[source], tokens, images);
-        } else {
-            source = new_chat(needed, length, request.transient, main_size, second_size, pinned);
-            if (source < 0)
-                throw std::invalid_argument("No eligible unpinned slot");
+        if (source < 0) {
+            source = new_chat(needed, length, request.transient, main_size,
+                              int(branches[secondary].prefix.size()), pinned);
+            if (source < 0) throw std::invalid_argument("No eligible unpinned slot");
         }
         if (eligible(source, needed, pinned)) return {source, source, mem_pos};
 
@@ -201,18 +184,6 @@ struct Policy {
         if (eligible(primary, needed, pinned))
             return {source, primary, mem_pos};
         throw std::invalid_argument("No eligible unpinned slot for promotion");
-    }
-
-    Selection select(const auto& branches, const std::vector<int>& tokens,
-                     const std::vector<ImageSpan>& images, int budget,
-                     const CacheRequest& request) const {
-        return plan(branches, tokens, images, budget, request);
-    }
-
-    Selection select(const auto& branches, const std::vector<int>& tokens, int budget,
-                     const CacheRequest& request) const {
-        static const std::vector<ImageSpan> empty_images;
-        return plan(branches, tokens, empty_images, budget, request);
     }
 };
 } // namespace slot

@@ -110,14 +110,13 @@ class WorkerConfig:
             env.pop("Q4_CACHE_DIR", None)
         return env
 
-    def policy_dict(self, *, slot_idle_seconds=None):
-        idle = self.slot_idle_seconds if slot_idle_seconds is None else slot_idle_seconds
+    def policy_dict(self):
         return dict(
             persist=self.persist,
             minimum=self.cache_min,
             stride=self.cache_stride,
             idle_stride=self.idle_stride,
-            slot_idle_seconds=idle,
+            slot_idle_seconds=self.slot_idle_seconds,
             save_seconds=self.save_seconds,
             trim_seconds=self.trim_seconds,
             trim_gib=self.trim_gib,

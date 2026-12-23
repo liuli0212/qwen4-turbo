@@ -1,30 +1,28 @@
 """Test one watchdog cycle at a time without waiting or using Metal."""
 
 from pathlib import Path
+import os
 import sys
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import runtime
 from native_client import NativeClient
+from config import WorkerConfig
+from maintenance import IdlePolicy, SlotMemory
 
 
 def run(elapsed, gib, level=1, cold=False, trimmed=False, busy=False, saved=False, slots=None, waiting=False):
     worker = runtime.Worker.__new__(runtime.Worker)
     worker.client = NativeClient()
     worker.client.proc = object()
-    worker.slot_memory = slots or runtime.SlotMemory()
+    worker.slot_memory = slots or SlotMemory(timeout=1800, slot_count=3)
     worker.mem = gib
     worker.used = 1000
-    worker.trim_after = 1800
-    worker.unload_after = 7200
-    worker.save_after = 300
-    worker.trim_gib = 64
-    worker.retry_save = 0
+    with patch.dict(os.environ, {"Q4_IDLE_INT8": str(int(cold))}, clear=True):
+        cfg = WorkerConfig.from_env()
+    worker.idle = IdlePolicy(cfg, last_trim=1010 if trimmed else 0, last_save=1010 if saved else 0)
     worker.store = {"enabled": True}
-    worker.last_save = 1010 if saved else 0
-    worker.cold_int8 = cold
-    worker.last_trim = 1010 if trimmed else 0
     worker.queue = runtime.Queue()
     if waiting:
         worker.queue.waiting.append(object())
@@ -64,16 +62,13 @@ def test_policy():
 
 
 def test_slot_policy():
-    slots = runtime.SlotMemory()
-    slots.timeout = 1800
+    slots = SlotMemory(timeout=1800, slot_count=3)
     report = dict(active_slot=0, slots=[
         dict(slot=i, kv_bytes=128, snapshot_bytes=16, tokens=10, snapshots=1)
         for i in range(3)])
-    with patch.object(runtime, "CLOCK", return_value=0):
-        slots.update(report, True)
-    with patch.object(runtime, "CLOCK", return_value=1000):
-        slots.update(dict(report, active_slot=1), True)
-        slots.update(dict(report, active_slot=1), False)
+    slots.update(report, used_at=0)
+    slots.update(dict(report, active_slot=1), used_at=1000)
+    slots.update(dict(report, active_slot=1))
     assert slots.candidate(1799) is None and slots.candidate(1800) == 0
     assert run(801, 45, saved=True, slots=slots) == ["RECLAIM 0"]
     slots.timeout = 1000
@@ -87,9 +82,9 @@ def test_slot_policy():
     slots.timeout = 0
     assert slots.candidate(10000) is None
     slots.timeout = 1800
-    slots.update(dict(report, active_slot=3), False)
+    slots.update(dict(report, active_slot=3))
     assert slots.candidate(10000) is None
-    slots.update(dict(report, active_slot=1), False)
+    slots.update(dict(report, active_slot=1))
     worker = runtime.Worker.__new__(runtime.Worker)
     worker.queue, worker.slot_memory = runtime.Queue(), slots
     worker.client = NativeClient()
@@ -114,10 +109,36 @@ def test_slot_policy():
         assert slots.reclaimed == 1 and slots.released_bytes == 144
         assert worker.mem == 31
     slots.reset()
-    assert slots.candidate(10000) is None and not slots.snapshot()["slots"]
+    assert slots.candidate(10000) is None and not slots.snapshot(2101)["slots"]
     print("Independent slot ages, stale selection, queue protection, retry and release passed")
+
+
+def test_maintenance_failure():
+    with patch.dict(os.environ, clear=True):
+        idle = IdlePolicy(WorkerConfig.from_env())
+    idle.record("IDLESAVE", False, 1500)
+    assert idle.choose(1559, 1000, 1, 10, True) != "IDLESAVE"
+    assert idle.choose(1560, 1000, 1, 10, True) == "IDLESAVE"
+
+    worker = runtime.Worker.__new__(runtime.Worker)
+    worker.queue = runtime.Queue()
+    worker.client = NativeClient()
+    worker.client.proc = Mock(poll=lambda: None)
+    worker.idle = idle
+    worker.stop = Mock()
+    worker.lines = Mock(side_effect=[
+        ["ERR rejected"], ['IDLE {"footprint_gib":10,"ok":true}'], [],
+    ])
+    worker.errors = 0
+    assert not worker.maintenance("FLUSH")
+    assert worker.queue.active is None and not worker.stop.called
+    assert worker.maintenance("FLUSH") and worker.mem == 10
+    assert not worker.maintenance("FLUSH")
+    assert worker.errors == 1 and worker.queue.active is None
+    worker.stop.assert_called_once()
 
 
 if __name__ == "__main__":
     test_policy()
     test_slot_policy()
+    test_maintenance_failure()

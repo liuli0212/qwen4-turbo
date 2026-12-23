@@ -2,32 +2,44 @@
 
 namespace q4t {
 
-void Qwen4Engine::Impl::ensure_kv_pages(int needed_tokens) {
-    for (auto& lc : current().kv) {
-        const uint32_t new_pages = kv::pages(lc.cap_pages, needed_tokens, policy.limit(active));
-        if (new_pages == lc.cap_pages) continue;
-        // Drain temporary Metal references before growing the next layer.
-        @autoreleasepool {
-            id<MTLBuffer> nk    = alloc_buf(size_t(new_pages) * K_PAGE_BYTES);
-            id<MTLBuffer> nv    = alloc_buf(size_t(new_pages) * K_PAGE_BYTES);
-            id<MTLBuffer> nik   = alloc_buf(size_t(new_pages) * IK_PAGE_BYTES);
-            id<MTLBuffer> niblk = alloc_buf(size_t(new_pages) * IBLK_PAGE_BYTES);
-            const size_t copy_pages = std::min(
-                uint32_t((cur_pos + int(QSA_PAGE_TOKENS) - 1) / int(QSA_PAGE_TOKENS) + 1), lc.cap_pages);
-            if (copy_pages > 0 && lc.k_cache) {
-                parallel_copy(nk.contents,    lc.k_cache.contents,    copy_pages * K_PAGE_BYTES);
-                parallel_copy(nv.contents,    lc.v_cache.contents,    copy_pages * K_PAGE_BYTES);
-                parallel_copy(nik.contents,   lc.ik_cache.contents,   copy_pages * IK_PAGE_BYTES);
-                parallel_copy(niblk.contents, lc.iblk_cache.contents, copy_pages * IBLK_PAGE_BYTES);
+// Append preserves the live prefix. Restore overwrites it under RestoreGuard,
+// including when a parked branch has packed K/V and no writable buffers.
+void Qwen4Engine::Impl::ensure_kv_pages(int needed_tokens, PageUse use) {
+    auto& branch = current();
+    const auto limit = policy.limit(active);
+    const bool restore = use == PageUse::Restore;
+    for (auto& lc : branch.kv) {
+        const uint32_t pages = kv::pages(lc.cap_pages, needed_tokens, limit);
+        if (pages == lc.cap_pages) {
+            if (!restore) continue;
+            if (lc.k_cache && lc.v_cache && lc.ik_cache && lc.iblk_cache) {
+                lc.cold_k = {};
+                lc.cold_v = {};
+                continue;
             }
-            lc.k_cache = nk; lc.v_cache = nv; lc.ik_cache = nik; lc.iblk_cache = niblk;
-            lc.cap_pages = new_pages;
+        }
+
+        // Replace one complete layer at a time to bound peak memory.
+        @autoreleasepool {
+            QsaCache next;
+            init_qsa_layer_pages(next, pages);
+            if (!restore && lc.k_cache) {
+                const uint32_t live = (cur_pos + QSA_PAGE_TOKENS - 1) / QSA_PAGE_TOKENS;
+                const size_t keep = std::min(lc.cap_pages, live + 1);
+                parallel_copy(next.k_cache.contents, lc.k_cache.contents, keep * K_PAGE_BYTES);
+                parallel_copy(next.v_cache.contents, lc.v_cache.contents, keep * K_PAGE_BYTES);
+                parallel_copy(next.ik_cache.contents, lc.ik_cache.contents, keep * IK_PAGE_BYTES);
+                parallel_copy(next.iblk_cache.contents, lc.iblk_cache.contents, keep * IBLK_PAGE_BYTES);
+                next.built_blocks = lc.built_blocks;
+            }
+            lc = std::move(next);
         }
     }
-    const uint32_t new_blocks = kv::score_blocks(qsa_scores_cap_blocks, needed_tokens, policy.limit(active));
-    if (new_blocks > qsa_scores_cap_blocks) {
-        scratch.qsa_scores = alloc_buf(max_rows * size_t(new_blocks) * sizeof(uint16_t));
-        qsa_scores_cap_blocks = new_blocks;
+    if (restore) branch.approximate = false;
+    const uint32_t blocks = kv::score_blocks(qsa_scores_cap_blocks, needed_tokens, limit);
+    if (blocks > qsa_scores_cap_blocks) {
+        scratch.qsa_scores = alloc_buf(max_rows * size_t(blocks) * sizeof(uint16_t));
+        qsa_scores_cap_blocks = blocks;
     }
 }
 
@@ -43,40 +55,6 @@ void Qwen4Engine::Impl::invalidate_current_branch() {
     pending.clear();
     cur_pos = 0;
     dflash_cap_end_pos = -1;
-}
-
-// Ensure K/V buffers are allocated and writable before SSD overwrite,
-// clearing any INT8 cold-packed state left by pack_idle().
-// Callers performing a destructive restore must hold a rollback/invalidation guard.
-void Qwen4Engine::Impl::ensure_writable_kv_pages(int needed_tokens) {
-    const uint32_t new_blocks = kv::score_blocks(qsa_scores_cap_blocks, needed_tokens, policy.limit(active));
-    if (new_blocks > qsa_scores_cap_blocks) {
-        scratch.qsa_scores = alloc_buf(max_rows * size_t(new_blocks) * sizeof(uint16_t));
-        qsa_scores_cap_blocks = new_blocks;
-    }
-    for (auto& lc : current().kv) {
-        const uint32_t new_pages = kv::pages(lc.cap_pages, needed_tokens, policy.limit(active));
-        if (new_pages == lc.cap_pages && lc.k_cache && lc.v_cache && lc.ik_cache && lc.iblk_cache) {
-            lc.cold_k = ColdKV{};
-            lc.cold_v = ColdKV{};
-            continue;
-        }
-        @autoreleasepool {
-            id<MTLBuffer> nk    = alloc_buf(size_t(new_pages) * K_PAGE_BYTES);
-            id<MTLBuffer> nv    = alloc_buf(size_t(new_pages) * K_PAGE_BYTES);
-            id<MTLBuffer> nik   = alloc_buf(size_t(new_pages) * IK_PAGE_BYTES);
-            id<MTLBuffer> niblk = alloc_buf(size_t(new_pages) * IBLK_PAGE_BYTES);
-            lc.cold_k = ColdKV{};
-            lc.cold_v = ColdKV{};
-            lc.k_cache    = nk;
-            lc.v_cache    = nv;
-            lc.ik_cache   = nik;
-            lc.iblk_cache = niblk;
-            lc.cap_pages  = new_pages;
-            lc.built_blocks = 0;
-        }
-    }
-    current().approximate = false;
 }
 
 void Qwen4Engine::Impl::discard(Branch& branch) {
@@ -104,21 +82,17 @@ void Qwen4Engine::Impl::apply_plan(const slot::Policy::Selection& sel) {
 }
 
 // Invalidate descendants before any writes to the shared prefix.
-int Qwen4Engine::Impl::rewind_branch(const std::vector<int>& tokens, const std::vector<ImageSpan>& req_spans) {
+void Qwen4Engine::Impl::rewind_branch(int pos) {
     auto& branch = current();
-    const int common = slot::common_multimodal_prefix(branch.prefix, branch.images, tokens, req_spans);
     auto& points = branch.points;
-    while (!points.empty() && points.back().pos > common) {
+    while (!points.empty() && points.back().pos > pos) {
         release_snap(std::move(points.back()));
         points.pop_back();
     }
-    const int pos = points.empty() ? 0 : points.back().pos;
-    branch.prefix.resize(pos);
-    branch.images = slot::spans_before(branch.images, pos);
+    branch.truncate_prefix(pos);
     auto& groups = branch.disk_groups;
     groups.resize(std::min(groups.size(), size_t(pos / PageStore::group)));
     if (pos < branch.saved_pos) branch.saved_pos = 0;
-    return pos;
 }
 
 void Qwen4Engine::Impl::pack_idle(Branch& branch) {
@@ -285,14 +259,7 @@ bool Qwen4Engine::Impl::prepare_reclaim(int index) {
     return recovery_available(branch, target);
 }
 
-size_t Qwen4Engine::Impl::snapshot_bytes(const std::deque<Snapshot>& snapshots) {
-    size_t bytes = 0;
-    for (const auto& s : snapshots)
-        bytes += sizeof(s) + (s.states.capacity() + s.tail.capacity()) * sizeof(float);
-    return bytes;
-}
-
-size_t Qwen4Engine::Impl::snapshot_bytes(const std::vector<Snapshot>& snapshots) {
+static size_t snapshot_bytes(const auto& snapshots) {
     size_t bytes = 0;
     for (const auto& s : snapshots)
         bytes += sizeof(s) + (s.states.capacity() + s.tail.capacity()) * sizeof(float);

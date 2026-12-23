@@ -21,12 +21,7 @@ struct SpeculativeStats {
     double prefill_wall_ms = 0.0;
     double prefill_gpu_ms = 0.0;
     double ssd_restore_ms = 0.0;
-    double vision_ms = 0.0;
-    int images_total = 0;
-    int images_skipped_by_kv = 0;
-    int vision_encoder_calls = 0;
-    int vision_lru_hits = 0;
-    int vision_gpu_encodes = 0;
+    VisionStats vision;
     double total_wall_ms = 0.0;
     double total_draft_gpu_ms = 0.0;
     double total_verify_gpu_ms = 0.0;

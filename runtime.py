@@ -2,7 +2,6 @@
 
 from array import array
 from collections import deque
-import ctypes
 import json
 import os
 import signal
@@ -11,6 +10,7 @@ import threading
 import time
 
 from config import LIMIT, WorkerConfig
+from maintenance import IdlePolicy, SlotMemory, TRIMMING, pressure
 from native_client import (
     NativeClient,
     parse_done_frame,
@@ -167,6 +167,7 @@ class Queue:
     """A suspended continuation reserves its slot. Pin held slots for new requests."""
 
     MAINTENANCE = "maintenance"
+    PRIORITY_DELAY = {"foreground": 0, "normal": 2, "background": 7}
 
     def __init__(self):
         self.cv = threading.Condition()
@@ -175,34 +176,25 @@ class Queue:
         self.next = None
         self.yields = 0
 
-    def is_job_active(self):
-        return isinstance(self.active, Job)
+    def held_slots(self):
+        return {job.slot for job in self.waiting if job.slot is not None}
 
-    def release_maintenance(self):
-        with self.cv:
-            if self.active == self.MAINTENANCE:
-                self.active = None
-                self.cv.notify_all()
-
-    def eligible(self, candidate, held):
-        if candidate.slot is not None:
-            return True
-        return any(s not in held and candidate.need <= CAPACITY[s] for s in range(len(CAPACITY)))
+    def rank(self, job):
+        # The fixed delays let older jobs outlive both priority and size boosts.
+        cost = 0 if job.generated else min(4, job.length / 2048)
+        return job.queued + cost + self.PRIORITY_DELAY[job.priority]
 
     def choose(self, extra=None):
-        held = {j.slot for j in self.waiting if j.slot is not None}
+        held = self.held_slots()
         if extra is not None:
             held.add(extra)
-
-        def rank(job):
-            # Age out both boosts. Time already spent waiting still counts
-            # while newer short requests arrive. Resume uses its own clock.
-            cost = 0 if job.generated else min(4, job.length / 2048)
-            bias = {"foreground": 0, "normal": 2, "background": 7}[job.priority]
-            return job.queued + cost + bias
-
-        ready = [j for j in self.waiting if self.eligible(j, held)]
-        return min(ready, key=rank, default=None)
+        # All new requests share the same capacity ceiling. Suspended jobs
+        # already own a slot, so they remain eligible even if all are held.
+        limit = max(CAPACITY)
+        if held:
+            limit = max((cap for i, cap in enumerate(CAPACITY) if i not in held), default=0)
+        ready = [j for j in self.waiting if j.slot is not None or j.need <= limit]
+        return min(ready, key=self.rank, default=None)
 
     def acquire(self, job, pulse, resume=False):
         with self.cv:
@@ -214,9 +206,7 @@ class Queue:
             job.queued = CLOCK()
             self.waiting.append(job)
             try:
-                while (
-                    self.active is not None or (self.next or self.choose()) is not job
-                ):
+                while self.active is not None or (self.next or self.choose()) is not job:
                     if self.cv.wait(2):
                         continue
                     self.cv.release()
@@ -226,8 +216,7 @@ class Queue:
                         self.cv.acquire()
                 self.next = None
                 self.waiting.remove(job)
-                held = {j.slot for j in self.waiting if j.slot is not None}
-                job.pin_mask = 0 if job.slot is not None else sum(1 << s for s in held)
+                job.pin_mask = 0 if job.slot is not None else sum(1 << s for s in self.held_slots())
                 self.active = job
                 job.wait += CLOCK() - job.queued
                 job.slices += 1
@@ -264,105 +253,15 @@ class Queue:
             self.next = other
             return True
 
-    def release(self, job):
+    def release(self, owner):
         with self.cv:
-            if self.active is job:
+            if self.active is owner:
                 self.active = None
                 self.cv.notify_all()
 
 
-_SYSCTLBYNAME = ctypes.CDLL(None).sysctlbyname
-_SYSCTLBYNAME.argtypes = [
-    ctypes.c_char_p,
-    ctypes.c_void_p,
-    ctypes.POINTER(ctypes.c_size_t),
-    ctypes.c_void_p,
-    ctypes.c_size_t,
-]
-_SYSCTLBYNAME.restype = ctypes.c_int
-
-
-def pressure():
-    level = ctypes.c_int()
-    size = ctypes.c_size_t(ctypes.sizeof(level))
-    if _SYSCTLBYNAME(
-        b"kern.memorystatus_vm_pressure_level",
-        ctypes.byref(level),
-        ctypes.byref(size),
-        None,
-        0,
-    ):
-        return 1
-    return level.value
-
-
 class AgentRequestError(ValueError):
     """Per-request error returned cleanly by the native engine without corrupting the stream."""
-
-
-class SlotMemory:
-    """Monotonic ages for residency, independent of global model idle time.
-
-    Updates and snapshots are serialized by the worker queue condition.
-    """
-
-    def __init__(self, timeout=None):
-        self.timeout = (
-            max(0, int(os.getenv("Q4_SLOT_IDLE_SECONDS", "1800")))
-            if timeout is None
-            else timeout
-        )
-        self.reclaimed = self.deferred = self.released_bytes = 0
-        self.reset()
-
-    def reset(self):
-        self.report = {}
-        self.used = {}
-        self.retry = {}
-
-    def update(self, report, generated):
-        self.report = report
-        occupied = {s["slot"] for s in report["slots"] if s["tokens"] or s["snapshots"]}
-        self.used = {i: t for i, t in self.used.items() if i in occupied}
-        selected = report["active_slot"]
-        if generated and selected in occupied:
-            self.used[selected] = CLOCK()
-            self.retry.pop(selected, None)
-
-    def candidate(self, now):
-        selected = self.report.get("active_slot")
-        if not self.timeout or selected not in range(len(CAPACITY)):
-            return None
-        eligible = (
-            i
-            for i, last in self.used.items()
-            if i < len(CAPACITY)
-            and i != selected
-            and now - last >= self.timeout
-            and now >= self.retry.get(i, 0)
-        )
-        return min(eligible, key=self.used.get, default=None)
-
-    def snapshot(self):
-        now = CLOCK()
-        slots = [
-            dict(
-                s,
-                idle_seconds=int(now - self.used[s["slot"]])
-                if s["slot"] in self.used
-                else None,
-            )
-            for s in self.report.get("slots", [])
-        ]
-        return dict(
-            self.report,
-            slots=slots,
-            kv_bytes=sum(s["kv_bytes"] for s in slots),
-            snapshot_bytes=sum(s["snapshot_bytes"] for s in slots),
-            reclaimed=self.reclaimed,
-            deferred=self.deferred,
-            released_bytes=self.released_bytes,
-        )
 
 
 class Worker:
@@ -376,20 +275,14 @@ class Worker:
         self.admit = threading.BoundedSemaphore(16)
         self.background = threading.BoundedSemaphore(14)
         self.used = CLOCK()
-        self.slot_memory = SlotMemory(self.config.slot_idle_seconds)
-        self.last_trim = 0
+        self.slot_memory = SlotMemory(self.config.slot_idle_seconds, len(CAPACITY))
+        self.idle = IdlePolicy(self.config)
         self.mem = 0
         self.store = {}
         self.recent = deque(maxlen=40)
         self.errors = self.stops = self.completed = 0
-        self.cancels = self.trims = self.invalid_calls = 0
+        self.cancels = self.invalid_calls = 0
         self.monitor = WriteMonitor(self.config.state_dir)
-        self.cold_int8 = self.config.cold_int8
-        self.last_save = self.retry_save = 0
-        self.save_after = self.config.save_seconds
-        self.trim_gib = self.config.trim_gib
-        self.trim_after = self.config.trim_seconds
-        self.unload_after = self.config.unload_seconds
 
     def record_invalid_call(self):
         with self.queue.cv:
@@ -411,15 +304,15 @@ class Worker:
                 except OSError:
                     continue
         with self.queue.cv:
-            running = self.queue.active
+            running = self.queue.active if isinstance(self.queue.active, Job) else None
             return dict(
                 loaded=self.client.is_running(),
-                active=self.queue.is_job_active(),
+                active=running is not None,
                 queued=len(self.queue.waiting),
-                active_priority=running.priority if self.queue.is_job_active() else None,
+                active_priority=running.priority if running else None,
                 queued_by_priority={
                     k: sum(job.priority == k for job in self.queue.waiting)
-                    for k in ("foreground", "normal", "background")
+                    for k in Queue.PRIORITY_DELAY
                 },
                 slot_limits=list(CAPACITY),
                 yields=self.queue.yields,
@@ -429,12 +322,12 @@ class Worker:
                 cancelled=self.cancels,
                 errors=self.errors,
                 invalid_calls=self.invalid_calls,
-                trims=self.trims,
+                trims=self.idle.trims,
                 footprint_gib=self.mem,
-                memory=self.slot_memory.snapshot(),
+                memory=self.slot_memory.snapshot(CLOCK()),
                 store=dict(self.store),
                 writes=writes,
-                policy=self.config.policy_dict(slot_idle_seconds=self.slot_memory.timeout),
+                policy=self.config.policy_dict(),
                 recent=list(self.recent),
             )
 
@@ -521,7 +414,7 @@ class Worker:
                 with self.queue.cv:
                     cur_store = dict(self.store)
                     if memory is not None:
-                        self.slot_memory.update(memory, True)
+                        self.slot_memory.update(memory, used_at=CLOCK())
                         if job.trace:
                             job.trace.row["slot_memory"] = memory
                 mem = job.record_slice(
@@ -623,51 +516,33 @@ class Worker:
         for _ in gen:
             pass
 
-    def _idle_command(self):
-        """Choose one action in priority order while the queue is locked."""
-        if not self.client.proc:
-            return None
-        now = CLOCK()
-        elapsed = now - self.used
-        level = pressure()
-        can_trim = self.last_trim < self.used
-        if level >= 4 and elapsed > 15:
-            return "EVICT"
-        if level >= 2 and elapsed > 10 and can_trim:
-            return "DROP"
-        if elapsed >= self.unload_after:
-            return "UNLOAD"
-        if can_trim and elapsed >= self.trim_after and self.mem > self.trim_gib:
-            return "PACK" if self.cold_int8 else "TRIM"
-        if (
-            elapsed >= self.save_after
-            and self.last_save < self.used
-            and now >= self.retry_save
-            and self.store.get("enabled")
-        ):
-            return "IDLESAVE"
-        if elapsed >= 5:
-            slot = self.slot_memory.candidate(now)
-            if slot is not None:
-                return f"RECLAIM {slot}"
-        return None
-
     def maintenance(self, cmd=None):
         # Decide and reserve under the same lock. An incoming job can neither
         # invalidate the idle decision nor take the stream before we claim it.
         with self.queue.cv:
             if self.queue.active or self.queue.waiting:
                 return False
+            now = CLOCK()
             if cmd is None:
-                cmd = self._idle_command()
+                if not self.client.proc:
+                    return False
+                cmd = self.idle.choose(now, self.used, pressure(), self.mem, self.store.get("enabled"))
                 if cmd is None:
                     return False
-            slot = int(cmd.split()[1]) if cmd.startswith("RECLAIM ") else None
-            if slot is not None and self.slot_memory.candidate(CLOCK()) != slot:
-                return False
+            slot = None
+            if cmd == "RECLAIM" or cmd.startswith("RECLAIM "):
+                slot = self.slot_memory.candidate(now)
+                if slot is None:
+                    return False
+                # Explicit requests may name a slot that became active meanwhile.
+                if cmd != "RECLAIM" and cmd != f"RECLAIM {slot}":
+                    return False
+                cmd = f"RECLAIM {slot}"
             self.queue.active = Queue.MAINTENANCE
         try:
             return self._perform_maintenance(cmd, slot)
+        except AgentRequestError:
+            return False
         except Exception as exc:
             print(f"maintenance error ({cmd}): {type(exc).__name__}", file=sys.stderr)
             with self.queue.cv:
@@ -675,7 +550,7 @@ class Worker:
             self.stop()
             return False
         finally:
-            self.queue.release_maintenance()
+            self.queue.release(Queue.MAINTENANCE)
 
     def _perform_maintenance(self, cmd, slot):
         if not self.client.proc:
@@ -690,53 +565,45 @@ class Worker:
             prior = self.slot_memory.report["slots"][slot]
             released = prior["kv_bytes"] + prior["snapshot_bytes"]
         first = {"UNLOAD": "IDLESAVE", "EVICT": "FLUSH"}.get(cmd, cmd)
-        trimming = cmd in ("PACK", "TRIM", "DROP")
-        # Read the footprint again after Metal drains its autorelease pool.
-        commands = [first, "FLUSH"] if trimming or slot is not None else [first]
-        ok = True
-        memory = None
-        for instruction in commands:
-            self.client.send_command(instruction)
-            for line in self.lines(lambda: None):
-                if line.startswith("ERR "):
-                    return False
-                if line.startswith("MEMORY "):
-                    memory = json.loads(line[7:])
-                elif line.startswith("STORE "):
-                    self._update_store(line[6:])
-                elif line.startswith("IDLE "):
-                    footprint, success = parse_idle_frame(line[5:])
-                    with self.queue.cv:
-                        self.mem = footprint
-                        if memory is not None:
-                            self.slot_memory.update(memory, False)
-                    ok = ok and success
-                    break
-
+        trimming = cmd in TRIMMING
+        ok = self._maintenance_step(first)
+        if trimming or slot is not None:
+            # Measure after Metal drains the first command's autorelease pool,
+            # even if the native worker declined a slot reclamation.
+            flushed = self._maintenance_step("FLUSH")
+            ok = ok and flushed
         if slot is not None:
             with self.queue.cv:
-                if ok:
-                    self.slot_memory.reclaimed += 1
-                    self.slot_memory.released_bytes += released
-                else:
-                    self.slot_memory.deferred += 1
-                    self.slot_memory.retry[slot] = CLOCK() + 300
+                self.slot_memory.record_reclaim(slot, released, ok, CLOCK())
             print(f"slot={slot} reclaim={ok} released_bytes={released if ok else 0}", flush=True)
             return ok
         with self.queue.cv:
-            if ok and first in ("SAVE", "IDLESAVE", "TRIM", "PACK"):
-                self.last_save = CLOCK()
-            if not ok:
-                self.retry_save = CLOCK() + 60
-            if trimming:
-                self.last_trim = CLOCK()
-                self.trims += 1
+            self.idle.record(first, ok, CLOCK())
         if trimming:
             with self.encoding:
                 self.encoder.clear()
         if cmd in ("UNLOAD", "EVICT"):
             self.stop()
         return ok
+
+    def _maintenance_step(self, instruction):
+        self.client.send_command(instruction)
+        memory = None
+        for line in self.lines(lambda: None):
+            if line.startswith("ERR "):
+                raise AgentRequestError(line[4:])
+            if line.startswith("MEMORY "):
+                memory = json.loads(line[7:])
+            elif line.startswith("STORE "):
+                self._update_store(line[6:])
+            elif line.startswith("IDLE "):
+                footprint, ok = parse_idle_frame(line[5:])
+                with self.queue.cv:
+                    self.mem = footprint
+                    if memory is not None:
+                        self.slot_memory.update(memory)
+                return ok
+        raise RuntimeError("Missing IDLE response")
 
     def unload_idle(self):
         while True:
