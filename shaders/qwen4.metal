@@ -1430,9 +1430,12 @@ inline uint qsa_kv_u4(device const uint* pt, uint kvh, uint pos, uint u4) {
     uint pg = pt[pos >> 8];
     return ((pg * 2u + kvh) * 256u + (pos & 255u)) * 32u + u4;
 }
-inline uint qsa_ik_bf(device const uint* pt, uint pos, uint d) {
-    uint pg = pt[pos >> 8];
-    return (pg * 256u + (pos & 255u)) * 128u + d;
+// Only the unfinished block and the current batch need raw indexer keys.
+#ifndef QSA_IK_ROWS
+#define QSA_IK_ROWS 8196u
+#endif
+inline uint qsa_ik_bf(uint pos) {
+    return (pos % uint(QSA_IK_ROWS)) * 128u;
 }
 inline uint qsa_blk_bf(device const uint* pt, uint b, uint d) {
     uint pg = pt[b >> 6];
@@ -1442,7 +1445,7 @@ inline uint qsa_blk_u4(device const uint* pt, uint b, uint u4) {
     uint pg = pt[b >> 6];
     return (pg * 64u + (b & 63u)) * 16u + u4;
 }
-kernel void qsa_prep_qkv_rope(
+kernel void qsa_prep_qkv_rope_ring(
     device const float* qkvi [[buffer(0)]],
     device const bfloat* q_norm_w [[buffer(1)]],
     device const bfloat* k_norm_w [[buffer(2)]],
@@ -1540,13 +1543,13 @@ kernel void qsa_prep_qkv_rope(
         }
     } else {
         device const float* src = qkvi + base + 9728u;
-        device bfloat* dst = IK_cache + qsa_ik_bf(page_table, pos, 0u);
+        device bfloat* dst = IK_cache + qsa_ik_bf(pos);
         for (uint i = tid; i < 128u; i += 64u) dst[i] = bfloat(src[i]);
 
     }
 }
 
-kernel void qsa_build_index_blocks(
+kernel void qsa_build_index_blocks_ring(
     device const bfloat* IK_cache [[buffer(0)]],
     device const bfloat* ik_norm_w [[buffer(1)]],
     device bfloat* block_keys [[buffer(2)]],
@@ -1559,7 +1562,7 @@ kernel void qsa_build_index_blocks(
 ) {
     uint b = first_block + tg_id;
     uint pos0 = b * 4u;
-    uint ik_base = qsa_ik_bf(page_table, pos0, 0u);
+    uint ik_base = qsa_ik_bf(pos0);
     int4 p3 = pos3_cache[pos0]; // logical positions, independent of KV pages
     threadgroup float buf[128];
     float sq = 0.0f;

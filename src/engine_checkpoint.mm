@@ -76,10 +76,11 @@ bool Qwen4Engine::Impl::save_ssd_checkpoint(Branch& branch, int spacing, int sta
         const size_t count = (s.pos + PageStore::group - 1) / PageStore::group;
         std::vector<PageStore::Digest> pages(disk_groups.begin(), disk_groups.begin() + count);
         PageStore::Bytes buf;
-        buf.reserve(sizeof(s.hidden) + (s.states.size() + s.tail.size()) * sizeof(float));
+        buf.reserve(sizeof(s.hidden) + (s.states.size() + s.tail.size()) * sizeof(float) + ik_tail_bytes(s.pos));
         PageStore::append(buf, s.hidden, sizeof(s.hidden));
         PageStore::append(buf, s.states.data(), s.states.size() * sizeof(float));
         PageStore::append(buf, s.tail.data(), s.tail.size() * sizeof(float));
+        PageStore::append(buf, s.ik_tail.data(), ik_tail_bytes(s.pos));
         return store.publish(branch.prefix, s.pos, s.next, std::move(pages), std::move(buf),
                              std::move(lease), slot::spans_before(branch.images, s.pos), after);
     };
@@ -125,7 +126,7 @@ bool Qwen4Engine::Impl::verify_ssd_checkpoint_files(PageStore::ReadSession& sess
                                                     const PageStore::Manifest& m, int pos) const {
     std::error_code ec;
     const size_t state_bytes =
-        sizeof(Snapshot::hidden) + (state_floats + size_t(std::min(2047, pos)) * row) * sizeof(float);
+        sizeof(Snapshot::hidden) + ik_tail_bytes(pos) + (state_floats + size_t(std::min(2047, pos)) * row) * sizeof(float);
     if (std::filesystem::file_size(session.state(m.h.state), ec) != state_bytes || ec) return false;
     size_t pages = (size_t(pos) + QSA_PAGE_TOKENS - 1u) / QSA_PAGE_TOKENS;
     for (const auto& d : m.pages) {
@@ -190,7 +191,7 @@ bool Qwen4Engine::Impl::load_ssd_checkpoint(const std::vector<int>& tokens,
         const size_t tail = size_t(std::min(2047, n)) * row;
         PageStore::Bytes buf;
         const auto state = session.state(m.h.state);
-        if (!session.read_checked(state, sizeof(s.hidden) + (state_floats + tail) * 4, buf, &m.h.state)) {
+        if (!session.read_checked(state, sizeof(s.hidden) + (state_floats + tail) * 4 + ik_tail_bytes(n), buf, &m.h.state)) {
             ++store.faults;
             continue;
         }
@@ -199,6 +200,7 @@ bool Qwen4Engine::Impl::load_ssd_checkpoint(const std::vector<int>& tokens,
         s.tail.resize_uninit(tail);
         std::memcpy(s.states.data(), buf.data() + sizeof(s.hidden), state_floats * 4);
         std::memcpy(s.tail.data(), buf.data() + sizeof(s.hidden) + state_floats * 4, tail * 4);
+        std::memcpy(s.ik_tail.data(), buf.data() + buf.size() - ik_tail_bytes(n), ik_tail_bytes(n));
         PageStore::Bytes().swap(buf);
         // Ensure K/V buffers are writable (even after INT8 pack_idle) and
         // avoid moving the just-restored prefix again on the first chunk.

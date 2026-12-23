@@ -220,6 +220,8 @@ void Qwen4Engine::Impl::alloc_scratch(const Qwen4Config& cfg) {
             layer.cache_index = qsa_layers++;
         }
     }
+    if (qsa_layers != scratch.ik_ring.size()) throw std::logic_error("Unexpected QSA layer count");
+    for (auto& ring : scratch.ik_ring) ring = alloc_buf(ik_rows * ik_row_bytes);
     current().kv.resize(qsa_layers);
     for (auto& lc : current().kv) init_qsa_layer_pages(lc, init_pages);
     ple_conv_state = alloc_buf(arch::ple_conv_hist_rows * arch::ple_conv_channels * sizeof(float));
@@ -289,7 +291,7 @@ void Qwen4Engine::load(const std::string& model_dir, const std::string& shader_p
         // preprocessing or KV layouts change. Hash both target and vision shaders.
         std::ifstream shader_file(shader_path, std::ios::binary);
         if (!shader_file) throw std::runtime_error("Missing target shader");
-        signature += "|qsa-bf16-state-f32-v8|";
+        signature += "|qsa-bf16-state-f32-v8-ik-tail1|";
         signature.append(std::istreambuf_iterator<char>(shader_file), std::istreambuf_iterator<char>());
         std::ifstream vision_file(impl_->vision_shader_path, std::ios::binary);
         if (!vision_file) throw std::runtime_error("Missing vision shader");
@@ -307,7 +309,9 @@ void Qwen4Engine::load(const std::string& model_dir, const std::string& shader_p
         impl_->pipe_ev = [impl_->dev newEvent];
         impl_->rb_ev = [impl_->dev newEvent];
 
-        impl_->pipe = MetalPipelines(impl_->dev, shader_path);
+        // Include up to three preceding rows, then round to whole four-row blocks.
+        impl_->ik_rows = (uint32_t(cfg_.max_batch_tokens) + 3u + 3u) & ~3u;
+        impl_->pipe = MetalPipelines(impl_->dev, shader_path, impl_->ik_rows);
         impl_->load_weights(model_dir);
         impl_->alloc_scratch(cfg_);
 

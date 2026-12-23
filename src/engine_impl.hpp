@@ -147,7 +147,7 @@ struct LinearCache {
 };
 
 struct QsaCache {
-    id<MTLBuffer> k_cache = nil, v_cache = nil, ik_cache = nil, iblk_cache = nil;
+    id<MTLBuffer> k_cache = nil, v_cache = nil, iblk_cache = nil;
     uint32_t built_blocks = 0;
     uint32_t cap_pages = 0;
     ColdKV cold_k, cold_v;
@@ -155,8 +155,8 @@ struct QsaCache {
 
 struct MetalPipelines {
     MetalPipelines() = default;
-    MetalPipelines(id<MTLDevice> dev, const std::string& path)
-        : shader(mtl::compile_metal_library(dev, path, "Target")) {}
+    MetalPipelines(id<MTLDevice> dev, const std::string& path, uint32_t ik_rows)
+        : shader(mtl::compile_metal_library(dev, path, "Target", @{@"QSA_IK_ROWS": @(ik_rows)})) {}
 
     mtl::ShaderLibrary shader;
 
@@ -196,8 +196,8 @@ struct MetalPipelines {
     mtl::Pipeline deltanet_norm_f2h = shader.make("deltanet_rms_norm_gated_sigmoid_f16");
 
     // QSA Sparse Attention
-    mtl::Pipeline qsa_prep = shader.make("qsa_prep_qkv_rope");
-    mtl::Pipeline qsa_blocks = shader.make("qsa_build_index_blocks");
+    mtl::Pipeline qsa_prep = shader.make("qsa_prep_qkv_rope_ring");
+    mtl::Pipeline qsa_blocks = shader.make("qsa_build_index_blocks_ring");
     mtl::Pipeline qsa_score = shader.make("qsa_indexer_score");
     mtl::Pipeline qsa_score_mma = shader.make("qsa_indexer_score_mma");
     mtl::Pipeline qsa_topk = shader.make("qsa_indexer_topk512");
@@ -265,6 +265,8 @@ struct ScratchBuffers {
     //   - rollback_scratch_buf(): concurrent 30-layer replay slices (30 * k * 4096 * 4 <= Tmax * 4096 * 4).
     id<MTLBuffer> attn_y = nil;
     id<MTLBuffer> partial = nil;
+    // Only the active slot runs on the GPU. Each QSA layer needs its own tail.
+    std::array<id<MTLBuffer>, arch::num_qsa_layers> ik_ring{};
     id<MTLBuffer> qsa_Q = nil, qsa_IQ = nil, qsa_scores = nil, qsa_sel = nil, qsa_flash = nil;
     id<MTLBuffer> ple_emb = nil, ple_val = nil, ple_q = nil, ple_gated = nil;
     id<MTLBuffer> router = nil, topk_idx = nil, topk_w = nil, sh_scale = nil;
@@ -317,9 +319,13 @@ struct Qwen4Engine::Impl {
     static constexpr size_t row = arch::df_tap_dim; // 5 * 2048
     static constexpr uint32_t QSA_PAGE_TOKENS = kv::page_tokens;
     static constexpr size_t K_PAGE_BYTES    = 2u * QSA_PAGE_TOKENS * 256u * sizeof(uint16_t);   // 256 KB
-    static constexpr size_t IK_PAGE_BYTES   = QSA_PAGE_TOKENS * 128u * sizeof(uint16_t);        // 64 KB
+    static constexpr size_t ik_row_bytes = arch::qsa_idx_head_dim * sizeof(uint16_t);
+    uint32_t ik_rows = 0;
+    static constexpr size_t ik_tail_bytes(int pos) {
+        return size_t(pos % 4) * ik_row_bytes * arch::num_qsa_layers;
+    }
     static constexpr size_t IBLK_PAGE_BYTES = (QSA_PAGE_TOKENS / 4u) * 128u * sizeof(uint16_t); // 16 KB
-    static constexpr size_t bytes_per_page  = arch::num_qsa_layers * (2 * K_PAGE_BYTES + IK_PAGE_BYTES + IBLK_PAGE_BYTES);
+    static constexpr size_t bytes_per_page  = arch::num_qsa_layers * (2 * K_PAGE_BYTES + IBLK_PAGE_BYTES);
     static constexpr size_t state_floats    =
         arch::num_linear_layers * (arch::lin_conv_hist * arch::lin_conv_channels + arch::lin_v_heads * arch::lin_head_dim * arch::lin_head_dim) +
         arch::ple_conv_hist_rows * arch::ple_conv_channels;
@@ -331,6 +337,8 @@ struct Qwen4Engine::Impl {
         bool turn_boundary = false;
         int64_t hist[2] = {0, 0};
         RawFloatBuf states, tail;
+        // Packed by layer. Only ik_tail_bytes(pos) bytes are live.
+        std::array<uint8_t, 3 * ik_row_bytes * arch::num_qsa_layers> ik_tail{};
         // Last committed normalized hidden state: 8 KiB instead of a full
         // vocabulary distribution. Allows a fresh sample even on an exact hit.
         float hidden[arch::hidden_size];
@@ -464,7 +472,6 @@ struct Qwen4Engine::Impl {
         lc.cap_pages  = pages;
         lc.k_cache    = alloc_buf(size_t(pages) * K_PAGE_BYTES);
         lc.v_cache    = alloc_buf(size_t(pages) * K_PAGE_BYTES);
-        lc.ik_cache   = alloc_buf(size_t(pages) * IK_PAGE_BYTES);
         lc.iblk_cache = alloc_buf(size_t(pages) * IBLK_PAGE_BYTES);
     }
 
@@ -514,13 +521,12 @@ struct Qwen4Engine::Impl {
     void report_memory() const;
 
     bool settle_save(Branch& branch);
-    enum class KvBufferKind { Key, Value, IndexerKey, IndexerBlock };
+    enum class KvBufferKind { Key, Value, IndexerBlock };
     template <typename Fn>
     static void visit_kv_buffers(Branch& branch, const Fn& copy) {
         for (auto& lc : branch.kv) {
             copy(lc.k_cache,    K_PAGE_BYTES,    KvBufferKind::Key);
             copy(lc.v_cache,    K_PAGE_BYTES,    KvBufferKind::Value);
-            copy(lc.ik_cache,   IK_PAGE_BYTES,   KvBufferKind::IndexerKey);
             copy(lc.iblk_cache, IBLK_PAGE_BYTES, KvBufferKind::IndexerBlock);
         }
     }
@@ -814,7 +820,7 @@ struct Qwen4Engine::Impl {
         [enc setBuffer:lw.attn_k_norm offset:0 atIndex:2]; [enc setBuffer:lw.idx_q_norm offset:0 atIndex:3];
         [enc setBuffer:scratch.qsa_Q offset:0 atIndex:4]; [enc setBuffer:lc.k_cache offset:0 atIndex:5];
         [enc setBuffer:lc.v_cache offset:0 atIndex:6]; [enc setBuffer:scratch.qsa_IQ offset:0 atIndex:7];
-        [enc setBuffer:lc.ik_cache offset:0 atIndex:8]; mtl::set_const(enc, past_len, 9);
+        [enc setBuffer:scratch.ik_ring[lw.cache_index] offset:0 atIndex:8]; mtl::set_const(enc, past_len, 9);
         [enc setBuffer:page_table offset:0 atIndex:10]; mtl::set_const(enc, arch::rms_norm_eps, 11);
         [enc setBuffer:positions offset:0 atIndex:12]; mtl::set_const(enc, T, 13);
         [enc dispatchThreadgroups:MTLSizeMake(23, T, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
@@ -824,7 +830,7 @@ struct Qwen4Engine::Impl {
         if (total_blocks > lc.built_blocks) {
             const uint32_t num_new = total_blocks - lc.built_blocks, first_blk = lc.built_blocks;
             [enc setComputePipelineState:pipe.qsa_blocks];
-            [enc setBuffer:lc.ik_cache offset:0 atIndex:0]; [enc setBuffer:lw.idx_k_norm offset:0 atIndex:1];
+            [enc setBuffer:scratch.ik_ring[lw.cache_index] offset:0 atIndex:0]; [enc setBuffer:lw.idx_k_norm offset:0 atIndex:1];
             [enc setBuffer:lc.iblk_cache offset:0 atIndex:2]; mtl::set_const(enc, first_blk, 3);
             mtl::set_const(enc, arch::rms_norm_eps, 4); [enc setBuffer:page_table offset:0 atIndex:5]; [enc setBuffer:positions offset:0 atIndex:6];
             [enc dispatchThreadgroups:MTLSizeMake(num_new, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];

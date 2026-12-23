@@ -11,7 +11,7 @@ void Qwen4Engine::Impl::ensure_kv_pages(int needed_tokens, PageUse use) {
         const uint32_t pages = kv::pages(lc.cap_pages, needed_tokens, slot_limit);
         if (pages == lc.cap_pages) {
             if (!restore) continue;
-            if (lc.k_cache && lc.v_cache && lc.ik_cache && lc.iblk_cache) {
+            if (lc.k_cache && lc.v_cache && lc.iblk_cache) {
                 lc.cold_k = {};
                 lc.cold_v = {};
                 continue;
@@ -27,7 +27,6 @@ void Qwen4Engine::Impl::ensure_kv_pages(int needed_tokens, PageUse use) {
                 const size_t keep = std::min(lc.cap_pages, live + 1);
                 parallel_copy(next.k_cache.contents, lc.k_cache.contents, keep * K_PAGE_BYTES);
                 parallel_copy(next.v_cache.contents, lc.v_cache.contents, keep * K_PAGE_BYTES);
-                parallel_copy(next.ik_cache.contents, lc.ik_cache.contents, keep * IK_PAGE_BYTES);
                 parallel_copy(next.iblk_cache.contents, lc.iblk_cache.contents, keep * IBLK_PAGE_BYTES);
                 next.built_blocks = lc.built_blocks;
             }
@@ -122,6 +121,17 @@ void Qwen4Engine::Impl::transfer(Snapshot& point, bool save) {
     constexpr size_t lin_stride  = conv_floats + ssm_floats;
     const size_t nlin = linear.size();
     const size_t total_floats = ple_floats + nlin * lin_stride;
+    // Four-row alignment keeps even a wrapped tail contiguous.
+    const size_t bytes = ik_tail_bytes(point.pos) / arch::num_qsa_layers;
+    if (bytes) {
+        const size_t offset = (uint32_t(point.pos & ~3) % ik_rows) * ik_row_bytes;
+        for (size_t i = 0; i < scratch.ik_ring.size(); ++i) {
+            auto* live = static_cast<uint8_t*>(scratch.ik_ring[i].contents) + offset;
+            auto* saved = point.ik_tail.data() + i * bytes;
+            if (save) std::memcpy(saved, live, bytes);
+            else std::memcpy(live, saved, bytes);
+        }
+    }
     if (save) point.states.resize_uninit(total_floats);
     float* base = point.states.data();
     if (save) std::memcpy(base, ple_conv_state.contents, ple_floats * sizeof(float));
@@ -256,14 +266,14 @@ static size_t snapshot_bytes(const auto& snapshots) {
 }
 
 void Qwen4Engine::Impl::report_memory() const {
-    printf("MEMORY {\"active_slot\":%d,\"score_bytes\":%zu,\"pool_bytes\":%zu,\"slots\":[", active,
-           size_t(scratch.qsa_scores.length), snapshot_bytes(snap_pool));
+    printf("MEMORY {\"active_slot\":%d,\"score_bytes\":%zu,\"ik_ring_bytes\":%zu,\"pool_bytes\":%zu,\"slots\":[", active,
+           size_t(scratch.qsa_scores.length), ik_rows * ik_row_bytes * scratch.ik_ring.size(), snapshot_bytes(snap_pool));
     for (int i = 0; i < slot::count; ++i) {
         const auto& branch = branches[i];
         size_t bytes = 0, packed = 0, capacity = 0;
         for (const auto& lc : branch.kv) {
             capacity = size_t(lc.cap_pages) * QSA_PAGE_TOKENS;
-            bytes += lc.k_cache.length + lc.v_cache.length + lc.ik_cache.length + lc.iblk_cache.length;
+            bytes += lc.k_cache.length + lc.v_cache.length + lc.iblk_cache.length;
             for (const auto* cold : {&lc.cold_k, &lc.cold_v})
                 packed += cold->codes.capacity() + cold->scales.capacity() * sizeof(float) +
                           cold->tail.capacity() * sizeof(uint16_t);

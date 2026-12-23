@@ -28,7 +28,7 @@ A native **Apple Silicon Metal** inference engine and local OpenAI-compatible HT
 
 ## Requirements / 运行环境与依赖
 
-- **Hardware / OS**: Apple Silicon Mac (macOS; long simultaneous conversations benefit from 96–128 GiB of unified memory. Three fully allocated 512K slots use about 34.7 GiB for KV alone, in addition to weights, snapshots and scratch buffers)
+- **Hardware / OS**: Apple Silicon Mac (macOS; long simultaneous conversations benefit from 96–128 GiB of unified memory. Three fully allocated 512K slots use about 30.94 GiB for KV pages plus one shared set of IK rings (10.01 MiB with the default chunk size), in addition to weights, snapshots and scratch buffers)
 - **Toolchain**: Xcode Command Line Tools (`clang++`, `clang`, `make`, `Foundation`, `Metal`, `IOKit`, `CoreFoundation`)
 - **Python**: Python 3.11 recommended (tested with `tokenizers==0.22.2`, see `requirements.txt`)
 

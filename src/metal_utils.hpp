@@ -41,7 +41,8 @@ struct ShaderLibrary {
 };
 
 inline ShaderLibrary compile_metal_library(id<MTLDevice> dev, const std::string& shader_path,
-                                            const std::string& label) {
+                                            const std::string& label,
+                                           NSDictionary* macros = nil) {
     NSError* err = nil;
     NSString* src = [NSString stringWithContentsOfFile:[NSString stringWithUTF8String:shader_path.c_str()]
                                               encoding:NSUTF8StringEncoding
@@ -49,6 +50,7 @@ inline ShaderLibrary compile_metal_library(id<MTLDevice> dev, const std::string&
     if (!src) throw std::runtime_error(std::string("Failed to read ") + label + " shader: " + shader_path);
     MTLCompileOptions* opts = [MTLCompileOptions new];
     opts.mathMode = MTLMathModeFast;
+    if (macros) opts.preprocessorMacros = macros;
     id<MTLLibrary> lib = [dev newLibraryWithSource:src options:opts error:&err];
     if (!lib) {
         throw std::runtime_error(label + " shader compile failed:\n" +

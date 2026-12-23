@@ -51,7 +51,9 @@ with tempfile.TemporaryDirectory() as tmp, subprocess.Popen(
         assert 6144 <= hit <= 6147
         slot = memory["slots"][0]
         assert slot["tokens"] >= len(a) and slot["capacity_tokens"] >= slot["tokens"]
-        assert slot["kv_bytes"] == slot["capacity_tokens"] * 23680
+        assert slot["kv_bytes"] == slot["capacity_tokens"] * 21120
+        chunk = min(8192, max(2048, int(os.getenv("Q4_CHUNK", "4096"))))
+        assert memory["ik_ring_bytes"] == ((chunk + 6) & ~3) * 256 * 10
         assert slot["snapshot_bytes"] > 0 and slot["snapshots"] > 0
         _, answer, state, _ = request(1, b)
         assert send("RECLAIM 1")[0] == 0  # selected slot
