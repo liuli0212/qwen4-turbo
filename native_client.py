@@ -70,6 +70,14 @@ def parse_store_frame(raw):
     )
 
 
+def parse_perf_frame(raw):
+    # PERF is optional. A damaged frame must not prevent reading DONE.
+    try:
+        return json.loads(raw)
+    except (ValueError, RecursionError):
+        return None
+
+
 def parse_done_frame(raw):
     return json.loads(raw)
 

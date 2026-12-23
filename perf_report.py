@@ -1,6 +1,7 @@
 """Offline log querying, quantile aggregation and Chinese console reports."""
 from collections import Counter
 from datetime import datetime
+from itertools import islice
 import json
 import math
 import os
@@ -23,14 +24,15 @@ def _parse_line(line, cutoff):
         return None
 
 
-def recent(hours):
+def recent(hours, *, reverse=False):
     cutoff = time.time() - hours * 3600
-    for path in sorted(directory().glob("inference-????-??-??.jsonl")):
+    for path in sorted(directory().glob("inference-????-??-??.jsonl"), reverse=reverse):
         try:
             if path.stat().st_mtime < cutoff:
                 continue
             with path.open("rb") as f:
-                for line in f:
+                lines = _reverse_lines(f) if reverse else f
+                for line in lines:
                     r = _parse_line(line, cutoff)
                     if r is not None:
                         yield r
@@ -54,22 +56,7 @@ def _reverse_lines(f):
 
 
 def recent_tail(hours, count):
-    cutoff = time.time() - hours * 3600
-    items = []
-    for path in sorted(directory().glob("inference-????-??-??.jsonl"), reverse=True):
-        try:
-            if path.stat().st_mtime < cutoff:
-                continue
-            with path.open("rb") as f:
-                for line in _reverse_lines(f):
-                    r = _parse_line(line, cutoff)
-                    if r is not None:
-                        items.append(r)
-                        if len(items) >= count:
-                            items.reverse()
-                            return items
-        except FileNotFoundError:
-            continue
+    items = list(islice(recent(hours, reverse=True), max(0, count)))
     items.reverse()
     return items
 

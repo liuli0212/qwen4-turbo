@@ -18,19 +18,25 @@ _warned = False
 _build = Path(__file__).resolve().parent.name
 BUILD = _build if re.fullmatch(r"[0-9]{8}-[0-9]{6}", _build) else None
 
-_INT_STAT_KEYS = (
+_PERF_INT_KEYS = (
     "prefill_tokens",
-    "resume_tokens",
-    "decode_tokens",
-    "engine_tokens",
     "steps",
     "draft_proposed",
     "draft_accepted",
     "lookup_proposed",
     "lookup_accepted",
-    "ssd_written_bytes",
-    "ssd_restored_tokens",
-    "ssd_errors",
+)
+
+_GPU_TIMINGS = (
+    "prefill_gpu_ms",
+    "draft_gpu_ms",
+    "verify_gpu_ms",
+    "rollback_gpu_ms",
+)
+_OPTIONAL_TIMINGS = ("vision_ms", "ssd_restore_ms")
+_PERF_FLOAT_KEYS = _GPU_TIMINGS + _OPTIONAL_TIMINGS
+
+_PERF_VISION_KEYS = (
     "images_total",
     "images_skipped_by_kv",
     "vision_encoder_calls",
@@ -38,19 +44,15 @@ _INT_STAT_KEYS = (
     "vision_gpu_encodes",
 )
 
-_FLOAT_STAT_KEYS = (
-    "load_ms",
-    "vision_ms",
-    "ssd_restore_ms",
-    "prefill_ms",
-    "prefill_active_ms",
-    "resume_ms",
-    "decode_ms",
-    "prefill_gpu_ms",
-    "resume_gpu_ms",
-    "draft_gpu_ms",
-    "verify_gpu_ms",
-    "rollback_gpu_ms",
+# Legacy positional frames ended after GPU timings, vision time, SSD
+# restore time or the full group of image counters, in that order.
+_LEGACY_KEYS = _PERF_INT_KEYS + _PERF_FLOAT_KEYS + _PERF_VISION_KEYS
+_INT_STAT_KEYS = _PERF_INT_KEYS + _PERF_VISION_KEYS + (
+    "resume_tokens", "decode_tokens", "engine_tokens",
+    "ssd_written_bytes", "ssd_restored_tokens", "ssd_errors",
+)
+_FLOAT_STAT_KEYS = _PERF_FLOAT_KEYS + (
+    "load_ms", "prefill_ms", "prefill_active_ms", "resume_ms", "decode_ms", "resume_gpu_ms",
 )
 
 
@@ -62,54 +64,36 @@ def directory():
     return Path.home() / ".local/state/qwen4-turbo/performance"
 
 
-_PERF_INT_KEYS = (
-    "prefill_tokens",
-    "steps",
-    "draft_proposed",
-    "draft_accepted",
-    "lookup_proposed",
-    "lookup_accepted",
-)
-
-_PERF_FLOAT_KEYS = (
-    "prefill_gpu_ms",
-    "draft_gpu_ms",
-    "verify_gpu_ms",
-    "rollback_gpu_ms",
-    "vision_ms",
-    "ssd_restore_ms",
-)
-
-_PERF_VISION_KEYS = (
-    "images_total",
-    "images_skipped_by_kv",
-    "vision_encoder_calls",
-    "vision_lru_hits",
-    "vision_gpu_encodes",
-)
+def _counter(value):
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        raise ValueError("invalid PERF counter")
+    n = int(value)
+    if not 0 <= n < 2**63:
+        raise ValueError("PERF counter out of range")
+    return n
 
 
-def _coerce_perf_dict(fields):
-    if isinstance(fields, dict):
-        return fields, all(k in fields for k in _PERF_VISION_KEYS)
-    if not fields or len(fields) not in (10, 11, 12, 17):
+def _parse_perf(fields):
+    """Validate counters as a group before adding any of them to a request."""
+    if isinstance(fields, (list, tuple)) and len(fields) in (10, 11, 12, 17):
+        fields = dict(zip(_LEGACY_KEYS, fields))
+    if not isinstance(fields, dict):
         raise ValueError("missing or incompatible PERF frame")
-    data = dict(zip(_PERF_INT_KEYS, fields[:6]))
-    for idx, key in enumerate(_PERF_FLOAT_KEYS, start=6):
-        if idx < len(fields):
-            data[key] = fields[idx]
-    if len(fields) == 17:
-        data.update(zip(_PERF_VISION_KEYS, fields[12:17]))
-    return data, len(fields) == 17
 
+    counts = {key: _counter(fields[key]) for key in _PERF_INT_KEYS}
+    if (counts["draft_accepted"] > counts["draft_proposed"]
+            or counts["lookup_accepted"] > counts["lookup_proposed"]):
+        raise ValueError("invalid acceptance counters")
+    if any(key in fields for key in _PERF_VISION_KEYS):
+        counts.update((key, _counter(fields[key])) for key in _PERF_VISION_KEYS)
+        if (counts["images_skipped_by_kv"] > counts["images_total"]
+                or counts["vision_lru_hits"] + counts["vision_gpu_encodes"] != counts["vision_encoder_calls"]):
+            raise ValueError("invalid vision counters")
 
-def _is_finite(value):
-    if value is None or isinstance(value, bool):
-        return False
-    try:
-        return math.isfinite(float(value))
-    except (TypeError, ValueError):
-        return False
+    timings = {key: fields[key] for key in _GPU_TIMINGS}
+    for key in _OPTIONAL_TIMINGS:
+        timings[key] = fields.get(key, 0.0)
+    return counts, timings
 
 
 def _finite(value, default=0.0):
@@ -117,7 +101,7 @@ def _finite(value, default=0.0):
         return default
     try:
         num = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     return num if math.isfinite(num) else default
 
@@ -216,6 +200,13 @@ class Trace:
         if self.row["visible_ttft_ms"] is None:
             self.row["visible_ttft_ms"] = self.elapsed()
 
+    def _duration(self, value):
+        ms = _finite(value, default=None)
+        if ms is None:
+            self.row["perf_complete"] = False
+            return 0.0
+        return max(0.0, ms)
+
     def segment(
         self,
         fields,
@@ -229,82 +220,47 @@ class Trace:
         ssd_restored=0,
         ssd_errors=0,
     ):
-        # A missing, truncated or incompatible optional telemetry frame must
-        # never abort a generation. DONE still supplies the decode duration.
-        has_vis_counters = False
-        try:
-            data, has_vis_counters = _coerce_perf_dict(fields)
-            new, steps, proposed, accepted, lookups, hits = (
-                int(data[k]) for k in _PERF_INT_KEYS
-            )
-            if (min(new, steps, proposed, accepted, lookups, hits) < 0
-                    or accepted > proposed or hits > lookups):
-                raise ValueError("invalid counters")
-            present_floats = [
-                data[k] for k in _PERF_FLOAT_KEYS[:4]
-            ] + [
-                data[k] for k in _PERF_FLOAT_KEYS[4:] if k in data
-            ]
-            if not all(_is_finite(v) for v in (*present_floats, prefill, decode)):
-                self.row["perf_complete"] = False
-            pg, dg, vg, rg, vis, ssd = (_finite(data.get(k)) for k in _PERF_FLOAT_KEYS)
-            if has_vis_counters:
-                img_total, img_skipped, vis_calls, vis_lru, vis_gpu = (
-                    int(data[k]) for k in _PERF_VISION_KEYS
-                )
-                if (min(img_total, img_skipped, vis_calls, vis_lru, vis_gpu) < 0
-                        or img_skipped > img_total or vis_lru + vis_gpu != vis_calls):
-                    raise ValueError("invalid vision counters")
-            else:
-                img_total = img_skipped = vis_calls = vis_lru = vis_gpu = 0
-        except (KeyError, TypeError, ValueError, OverflowError):
-            self.row["perf_complete"] = False
-            new = steps = proposed = accepted = lookups = hits = 0
-            pg = dg = vg = rg = vis = ssd = 0.0
-            img_total = img_skipped = vis_calls = vis_lru = vis_gpu = 0
-        prefill_val = max(0.0, _finite(prefill))
-        decode_val = max(0.0, _finite(decode))
-        ssd_val = max(0.0, ssd)
-        vis_val = max(0.0, vis)
-        if is_resume:
-            self._ints["resume_tokens"] += max(0, new)
-            self._floats["resume_ms"] += prefill_val
-            self._floats["resume_gpu_ms"] += max(0.0, pg)
-        else:
-            self._ints["prefill_tokens"] += max(0, new)
-            self._floats["prefill_ms"] += prefill_val
-            if new:
-                overhead = ssd_val + (vis_val if has_vis_counters else 0.0)
-                compute_ms = max(0.0, prefill_val - overhead)
-                self._floats["prefill_active_ms"] += compute_ms if compute_ms > 0.0 else prefill_val
-            self._floats["prefill_gpu_ms"] += max(0.0, pg)
-            self._ints["images_total"] += max(0, img_total)
-            self._ints["images_skipped_by_kv"] += max(0, img_skipped)
-        self._ints["vision_encoder_calls"] += max(0, vis_calls)
-        self._ints["vision_lru_hits"] += max(0, vis_lru)
-        self._ints["vision_gpu_encodes"] += max(0, vis_gpu)
+        # DONE and STORE are independent of the optional PERF frame.
+        prefill_ms = self._duration(prefill)
+        self._floats["resume_ms" if is_resume else "prefill_ms"] += prefill_ms
+        self._floats["decode_ms"] += self._duration(decode)
         self._ints["engine_tokens"] += emitted
-        self._ints["decode_tokens"] += max(0, int(emitted) - 1)
-        self._ints["steps"] += max(0, steps)
-        self._ints["draft_proposed"] += max(0, proposed)
-        self._ints["draft_accepted"] += max(0, accepted)
-        self._ints["lookup_proposed"] += max(0, lookups)
-        self._ints["lookup_accepted"] += max(0, hits)
+        self._ints["decode_tokens"] += max(0, emitted - 1)
         self._ints["ssd_written_bytes"] += max(0, int(ssd_written))
         self._ints["ssd_restored_tokens"] += max(0, int(ssd_restored))
         self._ints["ssd_errors"] += max(0, int(ssd_errors))
-        self._floats["vision_ms"] += vis_val
-        self._floats["ssd_restore_ms"] += ssd_val
-        self._floats["decode_ms"] += decode_val
-        self._floats["draft_gpu_ms"] += max(0.0, dg)
-        self._floats["verify_gpu_ms"] += max(0.0, vg)
-        self._floats["rollback_gpu_ms"] += max(0.0, rg)
         mem = _finite(memory, default=-1.0)
         if mem >= 0.0:
             mem = round(mem, 3)
             self.row["memory_gib"] = mem
             prev_peak = self.row["peak_memory_gib"]
             self.row["peak_memory_gib"] = mem if prev_peak is None else max(prev_peak, mem)
+
+        try:
+            counts, raw_times = _parse_perf(fields)
+        except (KeyError, ValueError):
+            self.row["perf_complete"] = False
+            return
+
+        times = {key: self._duration(value) for key, value in raw_times.items()}
+        if is_resume:
+            # Replayed images were counted on the first slice. Actual encoder
+            # calls and their costs still count on every slice.
+            counts.pop("images_total", None)
+            counts.pop("images_skipped_by_kv", None)
+            counts["resume_tokens"] = counts.pop("prefill_tokens")
+            times["resume_gpu_ms"] = times.pop("prefill_gpu_ms")
+        elif counts["prefill_tokens"]:
+            overhead = times["ssd_restore_ms"]
+            if "images_total" in counts:
+                overhead += times["vision_ms"]
+            active_ms = prefill_ms - overhead
+            self._floats["prefill_active_ms"] += active_ms if active_ms > 0 else prefill_ms
+
+        for key, value in counts.items():
+            self._ints[key] += value
+        for key, value in times.items():
+            self._floats[key] += value
 
     def finish(self):
         global _warned

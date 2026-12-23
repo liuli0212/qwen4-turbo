@@ -13,38 +13,10 @@
 namespace q4t {
 
 struct Qwen4Config {
-    int num_layers = 40;
-    int hidden_size = 2048;
-    int hc_count = 4;
-    int hc_lowrank = 256;
     int vocab_size = tok::vocab_size;
     int eos_token_id = tok::eos;
-    int num_experts = 256;
-    int top_k = 8;
-    int moe_inter = 512;
-    int shared_inter = 512;
-    // DeltaNet
-    int lin_k_heads = 16;
-    int lin_v_heads = 32;
-    int lin_head_dim = 128;
-    int lin_conv_k = 4;
-    // QSA
-    int attn_q_heads = 16;
-    int attn_kv_heads = 2;
-    int attn_head_dim = 256;
-    int idx_n_heads = 4;
-    int idx_head_dim = 128;
-    int idx_budget = 2048;
-    int idx_compress = 4;
-    // PLE
-    int ple_layer_idx = 1; // 0-indexed (ple_layer_ids=[2])
-    int ple_conv_k = 4;
-    int ple_ngram_size = 3;
-    int ple_heads_per_ngram = 8;
-    int ple_num_shards = 128;
-    float rms_norm_eps = 1e-6f;
     int max_seq_len = 20480;
-    int max_batch_tokens = 2048; // chunk size for prefill (amortizes 26 GB of 256 MoE experts!)
+    int max_batch_tokens = 2048; // prefill chunk size
 };
 
 struct ProfileBreakdown {

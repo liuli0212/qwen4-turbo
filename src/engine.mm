@@ -91,7 +91,7 @@ Qwen4Engine::PreparedVision Qwen4Engine::Impl::prepare_new_images(
 
     const auto t0 = std::chrono::steady_clock::now();
     vision.ensure_loaded((__bridge void*)dev, (__bridge void*)queue, model_dir, vision_shader_path);
-    if (!scatter) scatter = make_pipe("scatter_vision_embed_tile4");
+    if (!pipe.scatter) pipe.scatter = pipe.shader.make("scatter_vision_embed_tile4");
     out.features = alloc_buf(new_vis_tokens * arch::hidden_size * sizeof(float));
     out.indices  = alloc_buf(size_t(length) * sizeof(int));
     int* idx = static_cast<int*>(out.indices.contents);
@@ -286,7 +286,7 @@ void Qwen4Engine::validate_tokens(std::span<const int> tokens) const {
 
 // Single-buffer: all layers. Pipelined: 0 | 1..39. DFlash: 0 | 1..4 | 5..39.
 // Keep the same layer and output encoding across all three schedules.
-double Qwen4Engine::Impl::run_chunk(const Qwen4Config& cfg, std::span<const int> tokens,
+double Qwen4Engine::Impl::run_chunk(std::span<const int> tokens,
                                    Pass pass, bool want_logits, const PreparedVision* images) {
     static const int mode = [] {
         const char* value = std::getenv("Q4_CB_MODE");
@@ -297,7 +297,6 @@ double Qwen4Engine::Impl::run_chunk(const Qwen4Config& cfg, std::span<const int>
     use_bar = batch || mode == 1 || mode == 2;
     const auto dispatch = use_bar ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial;
     const uint32_t T = uint32_t(tokens.size());
-    const float eps = cfg.rms_norm_eps;
     if (!pipelined) compute_ple_embeddings(tokens);
 
     auto first = [queue commandBufferWithUnretainedReferences];
@@ -322,10 +321,10 @@ double Qwen4Engine::Impl::run_chunk(const Qwen4Config& cfg, std::span<const int>
     };
     int layer = 0;
     auto encode_until = [&](int end) {
-        for (; layer < end; ++layer) encode_layer(enc, layer, T, cur_pos, eps);
+        for (; layer < end; ++layer) encode_layer(enc, layer, T, cur_pos);
     };
     if (pipelined) {
-        encode_until(1);
+        encode_until(arch::ple_layer_idx);
         submit_prefix();
         // Layer 1 is the first PLE consumer.
         compute_ple_embeddings(tokens);
@@ -338,9 +337,9 @@ double Qwen4Engine::Impl::run_chunk(const Qwen4Config& cfg, std::span<const int>
         submit_prefix();
         resume();
     }
-    encode_until(cfg.num_layers);
+    encode_until(arch::num_layers);
     if (pass != Pass::Intermediate) {
-        encode_hc(enc, weights.final_hc, T, eps, false);
+        encode_hc(enc, weights.final_hc, T, false);
         bar(enc);
         const uint32_t rows = batch ? T : 1;
         encode_lm_head_argmax(enc, T - rows, rows, want_logits);
@@ -393,10 +392,10 @@ StepResult Qwen4Engine::forward_chunks(std::span<const int> tokens, const Verify
             std::memcpy(impl_->scratch.tok_ids.contents, sub.data(), sub.size_bytes());
             if (verify_cb) {
                 impl_->compute_ple_embeddings(sub);
-                total_gpu_ms += impl_->inspect_chunk(cfg_, T, is_last_chunk, verify_cb);
+                total_gpu_ms += impl_->inspect_chunk(T, is_last_chunk, verify_cb);
             } else {
                 const auto pass = is_last_chunk ? Impl::Pass::Last : Impl::Pass::Intermediate;
-                total_gpu_ms += impl_->run_chunk(cfg_, sub, pass, want_logits, images);
+                total_gpu_ms += impl_->run_chunk(sub, pass, want_logits, images);
             }
             impl_->hidden_index = T - 1u;
             impl_->cur_pos += chunk;
@@ -430,7 +429,7 @@ double Qwen4Engine::forward_batch_greedy(const std::vector<int>& tokens, std::ve
         impl_->dflash_cap_end_pos = -1;
 
         std::memcpy(impl_->scratch.tok_ids.contents, tokens.data(), T * sizeof(int));
-        const double gpu_ms = impl_->run_chunk(cfg_, tokens, Impl::Pass::VerifyBatch, want_logits, nullptr);
+        const double gpu_ms = impl_->run_chunk(tokens, Impl::Pass::VerifyBatch, want_logits, nullptr);
         impl_->wait_pending_rollback();
         impl_->capture_dflash_active = false;
         impl_->save_rollback_active = false;

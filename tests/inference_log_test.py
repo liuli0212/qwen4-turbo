@@ -19,6 +19,22 @@ from maintenance import SlotMemory
 from runtime import Job, Worker
 
 
+def stub_worker():
+    worker = Worker.__new__(Worker)
+    worker.client = NativeClient()
+    worker.client.proc = Mock(stdin=BytesIO())
+    worker.client.proc.poll.return_value = None
+    worker.start = Mock()
+    worker.stop = Mock()
+    worker.interrupt = Mock()
+    worker.slot_memory = SlotMemory(timeout=1800, slot_count=3)
+    worker.store = {}
+    worker.queue = Mock(cv=Condition())
+    worker.completed = worker.stops = worker.cancels = worker.errors = 0
+    worker.recent = []
+    return worker
+
+
 def read_rows(root):
     rows = []
     for p in sorted(Path(root).glob("inference-*.jsonl")):
@@ -81,17 +97,9 @@ def test_multislice_resume_store_deltas_and_vision():
             job.trace = trace
             trace.jobs.append(job)
 
-            pipe = BytesIO()
-            worker = object.__new__(Worker)
-            worker.client = NativeClient()
-            worker.client.proc = Mock(stdin=pipe)
+            worker = stub_worker()
             worker.client.proc.poll.side_effect = [1, None]  # Cold on slice 1, warm on slice 2
-            worker.start = Mock()
-            worker.interrupt = Mock()
-            worker.queue = Mock(cv=Condition())
             worker.queue.yield_to_waiter.side_effect = [True, False]
-            worker.completed = worker.stops = worker.cancels = worker.errors = 0
-            worker.recent = []
             worker.store = dict(enabled=True, written_bytes=1000, restored_tokens=200, errors=0)
 
             slice_idx = 0
@@ -99,8 +107,6 @@ def test_multislice_resume_store_deltas_and_vision():
             def lines(heartbeat, check):
                 nonlocal slice_idx
                 slice_idx += 1
-                pipe.seek(0)
-                pipe.truncate()
                 if slice_idx == 1:
                     yield 'STORE {"enabled":true,"written_bytes":5000,"restored_tokens":202,"errors":0}'
                     yield "SLOT 0"
@@ -312,6 +318,7 @@ def test_reverse_tail_retention_and_offline_status_cli():
 
             assert not (root / f"inference-{old_day}.jsonl").exists()
             assert (root / f"inference-{today}.jsonl").exists()
+            assert pr.recent_tail(720, 0) == []
             tail = pr.recent_tail(720, 2)
             assert [r["context_tokens"] for r in tail] == [101, 102]
             tail4 = pr.recent_tail(720, 4)
@@ -408,6 +415,54 @@ def test_request_clocks_and_speculation():
         assert r["lookup_acceptance"] == round(2/7, 4)
         assert r["prefill_tps"] == 500 and pr.summary([r])["prefill"] == 500
         assert pr.summary([r])["ttft_p95"] == 1500
+
+
+def test_corrupt_perf_does_not_interrupt_generation():
+    worker = stub_worker()
+    job = Job([1], 2, False, 0.0)
+    worker.queue.active = job
+    job.trace = il.Trace("test")
+    job.trace.jobs.append(job)
+    worker.lines = lambda heartbeat, check: iter([
+        "TOK 7", "TOK 8",
+        'PERF {"steps":',
+        'DONE {"cached_tokens":0,"prefill_ms":5,"decode_ms":25,"avg_accept_len":1,"footprint_gib":31.5}',
+    ])
+    assert list(worker.generate(job, [1], 2, lambda: None)) == [7, 8]
+    worker.stop.assert_not_called()
+    assert worker.errors == 0 and worker.completed == 1 and worker.mem == 31.5
+    with patch.object(il, "append") as append:
+        job.trace.finish()
+        row, = append.call_args.args
+        assert row["perf_complete"] is False and row["decode_tps"] == 40
+
+
+def test_perf_validation_and_replayed_images():
+    fields = dict(
+        prefill_tokens=10, steps=1, draft_proposed=4, draft_accepted=2,
+        lookup_proposed=0, lookup_accepted=0, prefill_gpu_ms=5, draft_gpu_ms=1,
+        verify_gpu_ms=2, rollback_gpu_ms=0, vision_ms=1,
+    )
+    for invalid in (dict(images_total=1), dict(steps=True), dict(steps=0.5), dict(steps=10**400)):
+        trace = il.Trace("test")
+        trace.segment(fields | invalid, 10, 25, 2, 30, ssd_written=32)
+        with patch.object(il, "append"):
+            trace.finish()
+        row = trace.row
+        assert row["perf_complete"] is False and row["steps"] == row["prefill_tokens"] == 0
+        assert row["ssd_written_bytes"] == 32 and row["decode_tps"] == 40
+
+    fields.update(images_total=2, images_skipped_by_kv=1, vision_encoder_calls=1,
+                  vision_lru_hits=1, vision_gpu_encodes=0)
+    trace = il.Trace("test")
+    trace.segment(fields, 10, 25, 2, 30)
+    trace.segment(fields, 10, 25, 2, 30, is_resume=True)
+    with patch.object(il, "append"):
+        trace.finish()
+    row = trace.row
+    assert row["perf_complete"] and row["images_total"] == 2 and row["images_skipped_by_kv"] == 1
+    assert row["vision_encoder_calls"] == row["vision_lru_hits"] == 2
+    assert row["prefill_gpu_ms"] == row["resume_gpu_ms"] == 5
 
 
 def test_missing_counters_and_tail_boundaries():
@@ -609,15 +664,7 @@ def test_json_control_frames_and_worker_config():
             assert rows[1]["perf_complete"] is False and rows[1]["prefill_gpu_ms"] == 0.0
 
             # Explicit MEMORY/STORE handling in _run_slice updates slot_memory and trace without lines() side effects.
-            w = Worker.__new__(Worker)
-            w.client = NativeClient()
-            w.client.proc = Mock(stdin=BytesIO(), poll=lambda: None)
-            w.start = Mock()
-            w.store = {}
-            w.slot_memory = SlotMemory(timeout=1800, slot_count=3)
-            w.queue = Mock(cv=Condition())
-            w.completed = w.stops = w.cancels = w.errors = 0
-            w.recent = []
+            w = stub_worker()
             tr = il.Trace("Qwen4-test")
             job = Job([1, 2, 3], 4, False, 0.0)
             job.trace = tr
@@ -640,6 +687,8 @@ def test_json_control_frames_and_worker_config():
 
 if __name__ == "__main__":
     test_request_clocks_and_speculation()
+    test_corrupt_perf_does_not_interrupt_generation()
+    test_perf_validation_and_replayed_images()
     test_missing_counters_and_tail_boundaries()
     test_fixed_schema_and_nan_safety()
     test_multislice_resume_store_deltas_and_vision()

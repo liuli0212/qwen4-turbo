@@ -21,7 +21,6 @@
 #include <cstring>
 #include <deque>
 #include <filesystem>
-#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -125,7 +124,6 @@ struct PLEWeights {
 struct LayerWeights {
     size_t cache_index = 0; // index within linear or QSA layers, in model order
     bool is_linear = true;
-    bool has_ple = false;
     HyperConnWeights attn_hc, mlp_hc;
     QLinearBuf lin_qkvzab, lin_out_proj;
     id<MTLBuffer> lin_conv_w = nil, lin_A_log = nil, lin_dt_bias = nil, lin_norm_w = nil;
@@ -156,80 +154,89 @@ struct QsaCache {
 };
 
 struct MetalPipelines {
-    id<MTLComputePipelineState> embed = nil;
-    id<MTLComputePipelineState> rms_g2048 = nil;
-    id<MTLComputePipelineState> rms_g2048_f16 = nil;
-    id<MTLComputePipelineState> q8_g64_gemv = nil;
-    id<MTLComputePipelineState> q8_g64_m8 = nil;
-    id<MTLComputePipelineState> q8_g64_m32n32 = nil;
-    id<MTLComputePipelineState> q8_g64_m32n32_f16 = nil;
+    MetalPipelines() = default;
+    MetalPipelines(id<MTLDevice> dev, const std::string& path)
+        : shader(mtl::compile_metal_library(dev, path, "Target")) {}
+
+    mtl::ShaderLibrary shader;
+
+    mtl::Pipeline embed = shader.make("embed_q8_g64_tile4");
+    mtl::Pipeline rms_g2048 = shader.make("rms_norm_qwen4_g2048");
+    mtl::Pipeline rms_g2048_f16 = shader.make("rms_norm_qwen4_g2048_f16");
+    mtl::Pipeline q8_g64_gemv = shader.make("q8_g64_gemv");
+    mtl::Pipeline q8_g64_m8 = shader.make("q8_g64_gemm_m8_n16");
+    mtl::Pipeline q8_g64_m32n32 = shader.make("q8_g64_gemm_m32_n32");
+    mtl::Pipeline q8_g64_m32n32_f16 = shader.make("q8_g64_gemm_m32_n32_f16");
 
     // Hyper-Connections
-    id<MTLComputePipelineState> hc_down_split8 = nil;
-    id<MTLComputePipelineState> hc_up_mix = nil;
-    id<MTLComputePipelineState> out_hc_256 = nil;
-    id<MTLComputePipelineState> out_hc_m8_s4 = nil;
-    id<MTLComputePipelineState> out_hc_m32_f16 = nil;
-    id<MTLComputePipelineState> hcd_m8_n8_s16 = nil;
-    id<MTLComputePipelineState> hcd_red_m8_s16 = nil;
-    id<MTLComputePipelineState> hcu_m8_flat = nil;
-    id<MTLComputePipelineState> hcd_m32_n32_f16_fused = nil;
-    id<MTLComputePipelineState> hcu_m32_n32_f16_presilu = nil;
-    id<MTLComputePipelineState> reduce_rows = nil;
-    id<MTLComputePipelineState> hc_inj_flat = nil;
+    mtl::Pipeline hc_down_split8 = shader.make("hc_down_inj_split8_na");
+    mtl::Pipeline hc_up_mix = shader.make("hc_up_mix_s8");
+    mtl::Pipeline out_hc_256 = shader.make("q8_g64_out_hc_inject_b3");
+    mtl::Pipeline out_hc_m8_s4 = shader.make("q8_g64_out_hc_inject_m8_s4");
+    mtl::Pipeline out_hc_m32_f16 = shader.make("q8_g64_out_hc_inject_m32_f16");
+    mtl::Pipeline hcd_m8_n8_s16 = shader.make("hc_down_inj_m8_n8_s16");
+    mtl::Pipeline hcd_red_m8_s16 = shader.make("hc_down_reduce_m8_s16");
+    mtl::Pipeline hcu_m8_flat = shader.make("hc_up_mix_m8_flat");
+    mtl::Pipeline hcd_m32_n32_f16_fused = shader.make("hc_down_inj_m32_n32_f16_fused");
+    mtl::Pipeline hcu_m32_n32_f16_presilu = shader.make("hc_up_mix_m32_n32_f16_presilu");
+    mtl::Pipeline reduce_rows = shader.make("q4_reduce_rows");
+    mtl::Pipeline hc_inj_flat = shader.make("hc_inject_flat_to_H");
 
     // PLE & DeltaNet
-    id<MTLComputePipelineState> ple_gate = nil;
-    id<MTLComputePipelineState> ple_conv_add = nil;
-    id<MTLComputePipelineState> deltanet_conv = nil;
-    id<MTLComputePipelineState> deltanet_recur = nil;
-    id<MTLComputePipelineState> deltanet_norm = nil;
-    id<MTLComputePipelineState> deltanet_conv_f16 = nil;
-    id<MTLComputePipelineState> deltanet_wy_prep = nil;
-    id<MTLComputePipelineState> deltanet_wy_sweep = nil;
-    id<MTLComputePipelineState> deltanet_wy_out = nil;
-    id<MTLComputePipelineState> deltanet_norm_h2h = nil;
-    id<MTLComputePipelineState> deltanet_norm_f2h = nil;
+    mtl::Pipeline ple_gate = shader.make("ple_gate_apply");
+    mtl::Pipeline ple_conv_add = shader.make("ple_dilated_conv_add_H");
+    mtl::Pipeline deltanet_conv = shader.make("deltanet_conv_norm_gbeta_fused");
+    mtl::Pipeline deltanet_recur = shader.make("deltanet_recurrence");
+    mtl::Pipeline deltanet_norm = shader.make("deltanet_rms_norm_gated_sigmoid");
+    mtl::Pipeline deltanet_conv_f16 = shader.make("deltanet_conv_norm_gbeta_f16_tiled");
+    mtl::Pipeline deltanet_wy_prep = shader.make("deltanet_wy_prep_c64");
+    mtl::Pipeline deltanet_wy_sweep = shader.make("deltanet_wy_sweep_c64");
+    mtl::Pipeline deltanet_wy_out = shader.make("deltanet_wy_output_c64");
+    mtl::Pipeline deltanet_norm_h2h = shader.make("deltanet_rms_norm_gated_sigmoid_h2h");
+    mtl::Pipeline deltanet_norm_f2h = shader.make("deltanet_rms_norm_gated_sigmoid_f16");
 
     // QSA Sparse Attention
-    id<MTLComputePipelineState> qsa_prep = nil;
-    id<MTLComputePipelineState> qsa_blocks = nil;
-    id<MTLComputePipelineState> qsa_score = nil;
-    id<MTLComputePipelineState> qsa_score_mma = nil;
-    id<MTLComputePipelineState> qsa_topk = nil;
-    id<MTLComputePipelineState> qsa_flash = nil;
-    id<MTLComputePipelineState> qsa_merge = nil;
-    id<MTLComputePipelineState> qsa_mma = nil;
+    mtl::Pipeline qsa_prep = shader.make("qsa_prep_qkv_rope");
+    mtl::Pipeline qsa_blocks = shader.make("qsa_build_index_blocks");
+    mtl::Pipeline qsa_score = shader.make("qsa_indexer_score");
+    mtl::Pipeline qsa_score_mma = shader.make("qsa_indexer_score_mma");
+    mtl::Pipeline qsa_topk = shader.make("qsa_indexer_topk512");
+    mtl::Pipeline qsa_flash = shader.make("qsa_attn_gqa8_flash");
+    mtl::Pipeline qsa_merge = shader.make("qsa_attn_flash_merge");
+    mtl::Pipeline qsa_mma = shader.make("qsa_attn_gqa8_mma");
 
     // MoE & Shared Expert
-    id<MTLComputePipelineState> moe_router_s4 = nil;
-    id<MTLComputePipelineState> moe_router_m8_s4 = nil;
-    id<MTLComputePipelineState> moe_router_m64 = nil;
-    id<MTLComputePipelineState> moe_topk = nil;
-    id<MTLComputePipelineState> moe_topk_flat = nil;
-    id<MTLComputePipelineState> moe_tkg_sh_m8 = nil;
-    id<MTLComputePipelineState> moe_group = nil;
-    id<MTLComputePipelineState> sh_gate_up_2r = nil;
-    id<MTLComputePipelineState> sh_gu_m8_s4 = nil;
-    id<MTLComputePipelineState> sh_gu_m64 = nil;
-    id<MTLComputePipelineState> sh_down_inj = nil;
-    id<MTLComputePipelineState> sh_down_m8 = nil;
-    id<MTLComputePipelineState> sh_down_flat_m64 = nil;
-    id<MTLComputePipelineState> moe_gu_inter = nil;
-    id<MTLComputePipelineState> moe_down_epar8 = nil;
-    id<MTLComputePipelineState> moe_gu_grp = nil;
-    id<MTLComputePipelineState> moe_down_grp = nil;
-    id<MTLComputePipelineState> moe_gu_grp_m16 = nil;
-    id<MTLComputePipelineState> moe_down_grp_m16 = nil;
-    id<MTLComputePipelineState> moe_gu_grp_m32 = nil;
-    id<MTLComputePipelineState> moe_down_grp_m32 = nil;
+    mtl::Pipeline moe_router_s4 = shader.make("moe_router_split4_and_shgate");
+    mtl::Pipeline moe_router_m8_s4 = shader.make("moe_router_m8_s4");
+    mtl::Pipeline moe_router_m64 = shader.make("moe_router_m64_n64");
+    mtl::Pipeline moe_topk = shader.make("moe_softmax_topk8_fast");
+    mtl::Pipeline moe_topk_flat = shader.make("moe_softmax_topk8_flat");
+    mtl::Pipeline moe_tkg_sh_m8 = shader.make("moe_topk8_group_sh_swiglu_m8");
+    mtl::Pipeline moe_group = shader.make("moe_group_experts");
+    mtl::Pipeline sh_gate_up_2r = shader.make("shared_gate_up_2r");
+    mtl::Pipeline sh_gu_m8_s4 = shader.make("shared_gate_up_m8_s4");
+    mtl::Pipeline sh_gu_m64 = shader.make("shared_gate_up_m64");
+    mtl::Pipeline sh_down_inj = shader.make("shared_down_hc_inject");
+    mtl::Pipeline sh_down_m8 = shader.make("shared_down_hc_inject_m8");
+    mtl::Pipeline sh_down_flat_m64 = shader.make("shared_down_flat_m64");
+    mtl::Pipeline moe_gu_inter = shader.make("moe_interleaved_gate_up_2r");
+    mtl::Pipeline moe_down_epar8 = shader.make("moe_down_epar8_hc_inject");
+    mtl::Pipeline moe_gu_grp = shader.make("moe_gu_grouped_q6");
+    mtl::Pipeline moe_down_grp = shader.make("moe_down_grouped_q6");
+    mtl::Pipeline moe_gu_grp_m16 = shader.make("moe_gu_grouped_q6_m16");
+    mtl::Pipeline moe_down_grp_m16 = shader.make("moe_down_grouped_q6_m16");
+    mtl::Pipeline moe_gu_grp_m32 = shader.make("moe_gu_grouped_q6_m32");
+    mtl::Pipeline moe_down_grp_m32 = shader.make("moe_down_grouped_q6_m32");
 
     // LM Head & DFlash capture
-    id<MTLComputePipelineState> lm_stage1 = nil;
-    id<MTLComputePipelineState> lm_stage1_m8 = nil;
-    id<MTLComputePipelineState> lm_stage2 = nil;
-    id<MTLComputePipelineState> copy_mixed_dflash = nil;
-    id<MTLComputePipelineState> copy_mixed_f16_dflash = nil;
+    mtl::Pipeline lm_stage1 = shader.make("lm_head_q8_g64_argmax_stage1");
+    mtl::Pipeline lm_stage1_m8 = shader.make("lm_head_q8_g64_m8_argmax_stage1");
+    mtl::Pipeline lm_stage2 = shader.make("lm_head_argmax_stage2");
+    mtl::Pipeline copy_mixed_dflash = shader.make("copy_mixed_to_dflash_cap");
+    mtl::Pipeline copy_mixed_f16_dflash = shader.make("copy_mixed_f16_to_dflash_cap");
+
+    // Text-only requests never need the vision scatter pipeline.
+    mtl::Pipeline scatter = nil;
 };
 
 struct ModelWeights {
@@ -287,7 +294,6 @@ struct Qwen4Engine::Impl {
     id<MTLDevice> dev = nil;
     id<MTLCommandQueue> queue = nil;
     id<MTLCommandQueue> rb_queue = nil;
-    id<MTLLibrary> lib = nil;
     id<MTLEvent> pipe_ev = nil;
     id<MTLEvent> rb_ev = nil;
     uint64_t ev_val = 0;
@@ -414,7 +420,6 @@ struct Qwen4Engine::Impl {
     MRopePositionTracker pos_tracker;
     std::string model_dir, vision_shader_path;
     VisionEncoder vision;
-    id<MTLComputePipelineState> scatter = nil;
 
     size_t max_rows = 4096;
     uint32_t qsa_scores_cap_blocks = 0;
@@ -425,10 +430,6 @@ struct Qwen4Engine::Impl {
     bool capture_dflash_active = false;
     size_t capture_offset = 0;
     bool use_bar = true;
-
-    id<MTLComputePipelineState> make_pipe(const char* name) {
-        return mtl::make_compute_pipeline(dev, lib, name, "Target kernel");
-    }
 
     id<MTLBuffer> alloc_buf(size_t bytes) {
         return mtl::alloc_shared_buffer(dev, bytes, "Target MTLBuffer");
@@ -479,16 +480,16 @@ struct Qwen4Engine::Impl {
     QLinearBuf load_qlinear(const std::string& base, uint32_t N, uint32_t K);
     QLinearBuf load_repacked_hc_up(const std::string& base);
     QLinearBuf load_fused_qlinear(const std::vector<std::string>& bases, uint32_t total_N, uint32_t K);
-    void load_pipelines(const std::string& shader_path);
-    void load_weights(const std::string& model_dir, int num_layers);
-    void alloc_scratch(const Qwen4Config& cfg, int max_seq_len);
+    void load_layer(int i);
+    void load_weights(const std::string& model_dir);
+    void alloc_scratch(const Qwen4Config& cfg);
 
     void advance_ple_history(std::span<const int> tokens);
     void compute_ple_embeddings(std::span<const int> tokens);
     enum class Pass { Intermediate, Last, VerifyBatch };
-    double run_chunk(const Qwen4Config& cfg, std::span<const int> tokens, Pass pass,
+    double run_chunk(std::span<const int> tokens, Pass pass,
                      bool want_logits, const PreparedVision* images);
-    double inspect_chunk(const Qwen4Config& cfg, uint32_t T, bool last, const VerifyCallback& inspect);
+    double inspect_chunk(uint32_t T, bool last, const VerifyCallback& inspect);
     PreparedVision prepare_new_images(const std::vector<ImageSpan>& req_spans,
                                         const std::vector<VisionImageInput>& images,
                                         int reused, int length, VisionStats& stats);
@@ -540,7 +541,7 @@ struct Qwen4Engine::Impl {
     inline void inject_images(id<MTLComputeCommandEncoder> enc, uint32_t T, int start,
                               const PreparedVision& images) {
         if (start >= images.last_image || start + int(T) <= images.first_image) return;
-        [enc setComputePipelineState:scatter];
+        [enc setComputePipelineState:pipe.scatter];
         [enc setBuffer:images.features offset:0 atIndex:0];
         [enc setBuffer:images.indices offset:size_t(start) * sizeof(int) atIndex:1];
         [enc setBuffer:scratch.H offset:0 atIndex:2];
@@ -577,18 +578,18 @@ struct Qwen4Engine::Impl {
     }
 
     inline void encode_rms_g2048(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> x, id<MTLBuffer> w,
-                                 id<MTLBuffer> y, uint32_t T, float eps) {
+                                 id<MTLBuffer> y, uint32_t T) {
         [enc setComputePipelineState:pipe.rms_g2048];
         [enc setBuffer:x offset:0 atIndex:0]; [enc setBuffer:w offset:0 atIndex:1]; [enc setBuffer:y offset:0 atIndex:2];
-        mtl::set_const(enc, eps, 3);
+        mtl::set_const(enc, arch::rms_norm_eps, 3);
         [enc dispatchThreadgroups:MTLSizeMake(arch::hc_streams, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
 
     inline void encode_hc_rms_g2048(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> x, id<MTLBuffer> w,
-                                    id<MTLBuffer> y, uint32_t T, float eps) {
+                                    id<MTLBuffer> y, uint32_t T) {
         [enc setComputePipelineState:(T >= 17u) ? pipe.rms_g2048_f16 : pipe.rms_g2048];
         [enc setBuffer:x offset:0 atIndex:0]; [enc setBuffer:w offset:0 atIndex:1]; [enc setBuffer:y offset:0 atIndex:2];
-        mtl::set_const(enc, eps, 3);
+        mtl::set_const(enc, arch::rms_norm_eps, 3);
         [enc dispatchThreadgroups:MTLSizeMake(arch::hc_streams, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
 
@@ -679,19 +680,19 @@ struct Qwen4Engine::Impl {
         }
     }
 
-    inline void encode_ple(id<MTLComputeCommandEncoder> enc, uint32_t T, float eps) {
+    inline void encode_ple(id<MTLComputeCommandEncoder> enc, uint32_t T) {
         encode_q8_g64(enc, weights.ple.key_proj, scratch.ple_emb, scratch.qkvzab, T);
         encode_q8_g64(enc, weights.ple.value_proj, scratch.ple_emb, scratch.ple_val, T);
         bar(enc);
-        encode_rms_g2048(enc, scratch.qkvzab, weights.ple.norm_key, scratch.normed, T, eps);
-        encode_rms_g2048(enc, scratch.H, weights.ple.norm_query, scratch.ple_q, T, eps);
+        encode_rms_g2048(enc, scratch.qkvzab, weights.ple.norm_key, scratch.normed, T);
+        encode_rms_g2048(enc, scratch.H, weights.ple.norm_query, scratch.ple_q, T);
         bar(enc);
         [enc setComputePipelineState:pipe.ple_gate];
         [enc setBuffer:scratch.normed offset:0 atIndex:0]; [enc setBuffer:scratch.ple_q offset:0 atIndex:1];
         [enc setBuffer:scratch.ple_val offset:0 atIndex:2]; [enc setBuffer:scratch.ple_gated offset:0 atIndex:3];
         [enc dispatchThreadgroups:MTLSizeMake(4, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         bar(enc);
-        encode_rms_g2048(enc, scratch.ple_gated, weights.ple.norm_conv, scratch.normed, T, eps);
+        encode_rms_g2048(enc, scratch.ple_gated, weights.ple.norm_conv, scratch.normed, T);
         bar(enc);
         const uint32_t save_h = save_rollback_active ? 1u : 0u;
         [enc setComputePipelineState:pipe.ple_conv_add];
@@ -704,7 +705,7 @@ struct Qwen4Engine::Impl {
     }
 
     inline id<MTLBuffer> encode_deltanet_core(id<MTLComputeCommandEncoder> enc, const LayerWeights& lw,
-                                              LinearCache& lc, uint32_t T, float eps) {
+                                              LinearCache& lc, uint32_t T) {
         id<MTLBuffer> cin = lc.conv_state[lc.conv_ping];
         id<MTLBuffer> cout = lc.conv_state[lc.conv_ping ^ 1];
         lc.conv_ping ^= 1;
@@ -748,7 +749,7 @@ struct Qwen4Engine::Impl {
             [enc setComputePipelineState:pipe.deltanet_norm_h2h];
             [enc setBuffer:scratch.wy_W offset:0 atIndex:0]; [enc setBuffer:scratch.qkvzab offset:0 atIndex:1];
             [enc setBuffer:lw.lin_norm_w offset:0 atIndex:2]; [enc setBuffer:scratch.attn_y offset:0 atIndex:3];
-            mtl::set_const(enc, eps, 4);
+            mtl::set_const(enc, arch::rms_norm_eps, 4);
             [enc dispatchThreadgroups:MTLSizeMake(32, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
             return scratch.attn_y;
         }
@@ -783,36 +784,36 @@ struct Qwen4Engine::Impl {
             [enc setComputePipelineState:pipe.deltanet_norm_f2h];
             [enc setBuffer:scratch.attn_y offset:0 atIndex:0]; [enc setBuffer:scratch.qkvzab offset:0 atIndex:1];
             [enc setBuffer:lw.lin_norm_w offset:0 atIndex:2]; [enc setBuffer:scratch.conv_out offset:0 atIndex:3];
-            mtl::set_const(enc, eps, 4);
+            mtl::set_const(enc, arch::rms_norm_eps, 4);
             [enc dispatchThreadgroups:MTLSizeMake(32, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
             return scratch.conv_out;
         }
         [enc setComputePipelineState:pipe.deltanet_norm];
         [enc setBuffer:scratch.attn_y offset:0 atIndex:0]; [enc setBuffer:scratch.qkvzab offset:0 atIndex:1];
-        [enc setBuffer:lw.lin_norm_w offset:0 atIndex:2]; mtl::set_const(enc, eps, 3);
+        [enc setBuffer:lw.lin_norm_w offset:0 atIndex:2]; mtl::set_const(enc, arch::rms_norm_eps, 3);
         [enc dispatchThreadgroups:MTLSizeMake(32, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
         return scratch.attn_y;
     }
 
     inline void encode_deltanet(id<MTLComputeCommandEncoder> enc, const LayerWeights& lw,
-                                LinearCache& lc, uint32_t T, float eps) {
+                                LinearCache& lc, uint32_t T) {
         encode_q8_g64(enc, lw.lin_qkvzab, scratch.mixed, scratch.qkvzab, T, T >= 17u);
         bar(enc);
-        id<MTLBuffer> y_buf = encode_deltanet_core(enc, lw, lc, T, eps);
+        id<MTLBuffer> y_buf = encode_deltanet_core(enc, lw, lc, T);
         bar(enc);
         encode_out_hc_256(enc, lw.lin_out_proj, y_buf, T);
         bar(enc);
     }
 
     inline void encode_qsa_core(id<MTLComputeCommandEncoder> enc, const LayerWeights& lw,
-                                QsaCache& lc, uint32_t T, uint32_t past_len, float eps) {
+                                QsaCache& lc, uint32_t T, uint32_t past_len) {
         [enc setComputePipelineState:pipe.qsa_prep];
         [enc setBuffer:scratch.qkvzab offset:0 atIndex:0]; [enc setBuffer:lw.attn_q_norm offset:0 atIndex:1];
         [enc setBuffer:lw.attn_k_norm offset:0 atIndex:2]; [enc setBuffer:lw.idx_q_norm offset:0 atIndex:3];
         [enc setBuffer:scratch.qsa_Q offset:0 atIndex:4]; [enc setBuffer:lc.k_cache offset:0 atIndex:5];
         [enc setBuffer:lc.v_cache offset:0 atIndex:6]; [enc setBuffer:scratch.qsa_IQ offset:0 atIndex:7];
         [enc setBuffer:lc.ik_cache offset:0 atIndex:8]; mtl::set_const(enc, past_len, 9);
-        [enc setBuffer:page_table offset:0 atIndex:10]; mtl::set_const(enc, eps, 11);
+        [enc setBuffer:page_table offset:0 atIndex:10]; mtl::set_const(enc, arch::rms_norm_eps, 11);
         [enc setBuffer:positions offset:0 atIndex:12]; mtl::set_const(enc, T, 13);
         [enc dispatchThreadgroups:MTLSizeMake(23, T, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
         bar(enc);
@@ -823,7 +824,7 @@ struct Qwen4Engine::Impl {
             [enc setComputePipelineState:pipe.qsa_blocks];
             [enc setBuffer:lc.ik_cache offset:0 atIndex:0]; [enc setBuffer:lw.idx_k_norm offset:0 atIndex:1];
             [enc setBuffer:lc.iblk_cache offset:0 atIndex:2]; mtl::set_const(enc, first_blk, 3);
-            mtl::set_const(enc, eps, 4); [enc setBuffer:page_table offset:0 atIndex:5]; [enc setBuffer:positions offset:0 atIndex:6];
+            mtl::set_const(enc, arch::rms_norm_eps, 4); [enc setBuffer:page_table offset:0 atIndex:5]; [enc setBuffer:positions offset:0 atIndex:6];
             [enc dispatchThreadgroups:MTLSizeMake(num_new, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
             lc.built_blocks = total_blocks;
             bar(enc);
@@ -877,10 +878,10 @@ struct Qwen4Engine::Impl {
     }
 
     inline void encode_qsa(id<MTLComputeCommandEncoder> enc, const LayerWeights& lw,
-                           QsaCache& lc, uint32_t T, uint32_t past_len, float eps) {
+                           QsaCache& lc, uint32_t T, uint32_t past_len) {
         encode_q8_g64(enc, lw.attn_qkvi, scratch.mixed, scratch.qkvzab, T, T >= 17u);
         bar(enc);
-        encode_qsa_core(enc, lw, lc, T, past_len, eps);
+        encode_qsa_core(enc, lw, lc, T, past_len);
         bar(enc);
         encode_out_hc_256(enc, lw.attn_o_proj, scratch.attn_y, T);
         bar(enc);
@@ -1116,8 +1117,8 @@ struct Qwen4Engine::Impl {
     }
 
     inline void encode_hc(id<MTLComputeCommandEncoder> enc, const HyperConnWeights& hc,
-                          uint32_t T, float eps, bool inject = true) {
-        encode_hc_rms_g2048(enc, scratch.H, hc.hc_norm, scratch.normed, T, eps);
+                          uint32_t T, bool inject = true) {
+        encode_hc_rms_g2048(enc, scratch.H, hc.hc_norm, scratch.normed, T);
         bar(enc);
         encode_hc_down_split8(enc, hc.down_inj, scratch.normed, T);
         bar(enc);
@@ -1127,16 +1128,16 @@ struct Qwen4Engine::Impl {
         encode_hc_up_mix(enc, hc.up, T, flag, flag);
     }
 
-    inline void encode_layer(id<MTLComputeCommandEncoder> enc, int i, uint32_t T, uint32_t past_len, float eps) {
-        if (weights.layers[i].has_ple) encode_ple(enc, T, eps);
-        encode_layer_body(enc, i, T, past_len, eps, capture_dflash_active);
+    inline void encode_layer(id<MTLComputeCommandEncoder> enc, int i, uint32_t T, uint32_t past_len) {
+        if (i == arch::ple_layer_idx) encode_ple(enc, T);
+        encode_layer_body(enc, i, T, past_len, capture_dflash_active);
     }
 
     // Verification inspects the PLE output before running the same layer body.
     inline void encode_layer_body(id<MTLComputeCommandEncoder> enc, int i, uint32_t T,
-                                  uint32_t past_len, float eps, bool capture) {
+                                  uint32_t past_len, bool capture) {
         const auto& lw = weights.layers[i];
-        encode_hc(enc, lw.attn_hc, T, eps);
+        encode_hc(enc, lw.attn_hc, T);
         bar(enc);
 
         // DFlash2 reads the previous layer output alongside the attention projection.
@@ -1148,10 +1149,10 @@ struct Qwen4Engine::Impl {
             [enc dispatchThreads:MTLSizeMake(512, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         }
 
-        if (lw.is_linear) encode_deltanet(enc, lw, linear[lw.cache_index], T, eps);
-        else encode_qsa(enc, lw, current().kv[lw.cache_index], T, past_len, eps);
+        if (lw.is_linear) encode_deltanet(enc, lw, linear[lw.cache_index], T);
+        else encode_qsa(enc, lw, current().kv[lw.cache_index], T, past_len);
 
-        encode_hc(enc, lw.mlp_hc, T, eps);
+        encode_hc(enc, lw.mlp_hc, T);
         bar(enc);
         encode_moe(enc, lw, T);
     }

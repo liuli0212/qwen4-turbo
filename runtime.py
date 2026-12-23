@@ -15,6 +15,7 @@ from native_client import (
     NativeClient,
     parse_done_frame,
     parse_idle_frame,
+    parse_perf_frame,
     parse_store_frame,
     write_agent_frame,
 )
@@ -424,7 +425,7 @@ class Worker:
                     self.mem = mem
                 return paused
             elif line.startswith("PERF "):
-                perf = json.loads(line[5:])
+                perf = parse_perf_frame(line[5:])
             elif line.startswith("SLOT "):
                 job.slot = int(line[5:])
             elif line.startswith("STORE "):

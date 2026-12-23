@@ -20,17 +20,25 @@ namespace {
 enum class VisionAct : uint32_t { None = 0, QuickGELU = 1, ExactGELU = 2 };
 } // namespace
 
+struct VisionPipelines {
+    VisionPipelines() = default;
+    VisionPipelines(id<MTLDevice> dev, const std::string& path)
+        : shader(mtl::compile_metal_library(dev, path, "Vision")) {}
+
+    mtl::ShaderLibrary shader;
+
+    mtl::Pipeline gemm = shader.make("vis_gemm_bf16");
+    mtl::Pipeline add_pos = shader.make("vis_add_pos_embed");
+    mtl::Pipeline ln = shader.make("vis_layernorm_1152");
+    mtl::Pipeline rope = shader.make("vis_apply_2d_rope");
+    mtl::Pipeline attn = shader.make("vis_flash_attn");
+};
+
 struct VisionEncoder::Impl {
     bool loaded = false;
     id<MTLDevice> dev = nil;
     id<MTLCommandQueue> queue = nil;
-    id<MTLLibrary> lib = nil;
-
-    id<MTLComputePipelineState> p_gemm = nil;
-    id<MTLComputePipelineState> p_add_pos = nil;
-    id<MTLComputePipelineState> p_ln = nil;
-    id<MTLComputePipelineState> p_rope = nil;
-    id<MTLComputePipelineState> p_attn = nil;
+    VisionPipelines pipe;
 
     struct LinearBF16 {
         id<MTLBuffer> w = nil;
@@ -89,10 +97,6 @@ struct VisionEncoder::Impl {
         return mtl::alloc_shared_buffer(dev, bytes, "Vision MTLBuffer");
     }
 
-    id<MTLComputePipelineState> make_pipe(const char* name) {
-        return mtl::make_compute_pipeline(dev, lib, name, "Vision kernel");
-    }
-
     void ensure_scratch(uint32_t n_p) {
         if (n_p <= cap_patches) return;
         const uint32_t cap = std::max(n_p, std::max(1024u, cap_patches * 2u));
@@ -115,7 +119,7 @@ struct VisionEncoder::Impl {
                             VisionAct act = VisionAct::None, bool add_res = false) {
         const uint32_t act_u32 = static_cast<uint32_t>(act);
         const uint32_t res_u32 = add_res ? 1u : 0u;
-        [enc setComputePipelineState:p_gemm];
+        [enc setComputePipelineState:pipe.gemm];
         [enc setBuffer:x offset:0 atIndex:0];
         [enc setBuffer:lin.w offset:0 atIndex:1];
         [enc setBuffer:lin.b offset:0 atIndex:2];
@@ -131,7 +135,7 @@ struct VisionEncoder::Impl {
 
     inline void encode_ln(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> x, const NormBF16& nm,
                           id<MTLBuffer> y, uint32_t M) {
-        [enc setComputePipelineState:p_ln];
+        [enc setComputePipelineState:pipe.ln];
         [enc setBuffer:x offset:0 atIndex:0];
         [enc setBuffer:nm.w offset:0 atIndex:1];
         [enc setBuffer:nm.b offset:0 atIndex:2];
@@ -222,7 +226,7 @@ struct VisionEncoder::Impl {
 
         // 1. PatchEmbed + PosEmbed
         encode_gemm(enc, patch_in_buf, patch_proj, h_buf, n_p);
-        [enc setComputePipelineState:p_add_pos];
+        [enc setComputePipelineState:pipe.add_pos];
         [enc setBuffer:h_buf offset:0 atIndex:0];
         [enc setBuffer:pos_embed offset:0 atIndex:1];
         [enc setBuffer:interp_idx_buf offset:0 atIndex:2];
@@ -237,13 +241,13 @@ struct VisionEncoder::Impl {
             encode_ln(enc, h_buf, b.norm1, ln_buf, n_p);
             encode_gemm(enc, ln_buf, b.qkv, qkv_buf, n_p);
 
-            [enc setComputePipelineState:p_rope];
+            [enc setComputePipelineState:pipe.rope];
             [enc setBuffer:qkv_buf offset:0 atIndex:0];
             [enc setBuffer:rc_buf offset:0 atIndex:1];
             mtl::set_const(enc, n_p, 2);
             [enc dispatchThreadgroups:MTLSizeMake(32, n_p, 1) threadsPerThreadgroup:MTLSizeMake(36, 1, 1)];
 
-            [enc setComputePipelineState:p_attn];
+            [enc setComputePipelineState:pipe.attn];
             [enc setBuffer:qkv_buf offset:0 atIndex:0];
             [enc setBuffer:seg_buf offset:0 atIndex:1];
             [enc setBuffer:attn_out_buf offset:0 atIndex:2];
@@ -302,13 +306,7 @@ void VisionEncoder::ensure_loaded(void* mtl_device, void* mtl_queue,
     @autoreleasepool {
         impl_->dev = (__bridge id<MTLDevice>)mtl_device;
         impl_->queue = (__bridge id<MTLCommandQueue>)mtl_queue;
-        impl_->lib = mtl::compile_metal_library(impl_->dev, vision_shader_path, "Vision shader");
-
-        impl_->p_gemm    = impl_->make_pipe("vis_gemm_bf16");
-        impl_->p_add_pos = impl_->make_pipe("vis_add_pos_embed");
-        impl_->p_ln      = impl_->make_pipe("vis_layernorm_1152");
-        impl_->p_rope    = impl_->make_pipe("vis_apply_2d_rope");
-        impl_->p_attn    = impl_->make_pipe("vis_flash_attn");
+        impl_->pipe = VisionPipelines(impl_->dev, vision_shader_path);
 
         SafetensorsLoader vst;
         vst.load_dir(model_dir, "vision_tower.");

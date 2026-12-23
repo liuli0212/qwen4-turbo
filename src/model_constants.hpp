@@ -6,7 +6,8 @@
 namespace q4t::arch {
 
 // Qwen4-35B-A3B backbone dimensions
-inline constexpr uint32_t num_layers = 40;
+inline constexpr int num_layers = 40;
+inline constexpr float rms_norm_eps = 1e-6f;
 inline constexpr uint32_t num_linear_layers = 30;
 inline constexpr uint32_t num_qsa_layers = 10;
 inline constexpr uint32_t hidden_size = 2048;
@@ -38,7 +39,7 @@ inline constexpr uint32_t qsa_idx_heads = 4;
 inline constexpr uint32_t qsa_idx_head_dim = 128;
 
 // PLE dimensions
-inline constexpr uint32_t ple_layer_idx = 1;
+inline constexpr int ple_layer_idx = 1;
 inline constexpr uint32_t ple_conv_hist_rows = 9;
 inline constexpr uint32_t ple_conv_channels = 8192;
 

@@ -110,34 +110,41 @@ struct DraftVocabShortlist {
     }
 };
 
+struct DraftPipelines {
+    DraftPipelines() = default;
+    DraftPipelines(id<MTLDevice> dev, const std::string& path)
+        : shader(mtl::compile_metal_library(dev, path, "DFlash2")) {}
+
+    mtl::ShaderLibrary shader;
+
+    mtl::Pipeline embed = shader.make("df_embed_q8_g64");
+    mtl::Pipeline rms = shader.make("df_rms_norm_2048");
+    mtl::Pipeline bf16_m8 = shader.make("df_bf16_gemm_m8_n16");
+    mtl::Pipeline bf16_m8_sk = shader.make("df_bf16_gemm_m8_n16_sk");
+    mtl::Pipeline sk_reduce = shader.make("df_splitk_reduce");
+    mtl::Pipeline bf16_m64 = shader.make("df_bf16_gemm_m64_n64");
+    mtl::Pipeline mlp_gu_m8 = shader.make("df_mlp_gu_swiglu_m8");
+    mtl::Pipeline gdc_prep = shader.make("df_gdc_prepare");
+    mtl::Pipeline gdc_fin = shader.make("df_gdc_finish_add");
+    mtl::Pipeline ctx_kv_rope = shader.make("df_ctx_kv_rope_store");
+    mtl::Pipeline prop_qkv_rope = shader.make("df_prop_qkv_rope");
+    mtl::Pipeline gqa_p1 = shader.make("df_gqa_flash_p1");
+    mtl::Pipeline gqa_p2 = shader.make("df_gqa_flash_p2");
+    mtl::Pipeline lm_project = shader.make("df_lm_head_project");
+    mtl::Pipeline lm_top16_s1 = shader.make("df_lm_head_top16_stage1");
+    mtl::Pipeline lm_top16_s2 = shader.make("df_lm_head_top16_stage2");
+    mtl::Pipeline selector = shader.make("df_candidate_selector");
+};
+
 struct DFlash2Engine::Impl {
     id<MTLDevice> dev = nil;
     id<MTLCommandQueue> queue = nil;
-    id<MTLLibrary> lib = nil;
+    DraftPipelines pipe;
 
     // Shared target buffers (non-owning bridged references, target outlives draft)
     id<MTLBuffer> embed_w = nil, embed_s = nil, embed_b = nil;
     id<MTLBuffer> lm_w = nil, lm_s = nil, lm_b = nil;
     id<MTLBuffer> target_cap_buf = nil;
-
-    // Pipelines
-    id<MTLComputePipelineState> p_embed = nil;
-    id<MTLComputePipelineState> p_rms = nil;
-    id<MTLComputePipelineState> p_bf16_m8 = nil;
-    id<MTLComputePipelineState> p_bf16_m8_sk = nil;
-    id<MTLComputePipelineState> p_sk_reduce = nil;
-    id<MTLComputePipelineState> p_bf16_m64 = nil;
-    id<MTLComputePipelineState> p_mlp_gu_m8 = nil;
-    id<MTLComputePipelineState> p_gdc_prep = nil;
-    id<MTLComputePipelineState> p_gdc_fin = nil;
-    id<MTLComputePipelineState> p_ctx_kv_rope = nil;
-    id<MTLComputePipelineState> p_prop_qkv_rope = nil;
-    id<MTLComputePipelineState> p_gqa_p1 = nil;
-    id<MTLComputePipelineState> p_gqa_p2 = nil;
-    id<MTLComputePipelineState> p_lm_project = nil;
-    id<MTLComputePipelineState> p_lm_top16_s1 = nil;
-    id<MTLComputePipelineState> p_lm_top16_s2 = nil;
-    id<MTLComputePipelineState> p_selector = nil;
 
     // Weights
     SafetensorsLoader st;
@@ -190,10 +197,6 @@ struct DFlash2Engine::Impl {
     static constexpr uint32_t block = block_size, proposals = block - 1;
     static constexpr float EPS = 1e-6f;
 
-    id<MTLComputePipelineState> make_pipe(const char* name) {
-        return mtl::make_compute_pipeline(dev, lib, name, "DFlash2 kernel");
-    }
-
     id<MTLBuffer> alloc_buf(size_t bytes) {
         return mtl::alloc_shared_buffer(dev, bytes, "DFlash2 MTLBuffer");
     }
@@ -225,27 +228,6 @@ struct DFlash2Engine::Impl {
             std::memcpy(dst + (r * 2 + 1) * row_bytes, ut.data + r * row_bytes, row_bytes);
         }
         return b;
-    }
-
-    void load_pipelines(const std::string& shader_path) {
-        lib = mtl::compile_metal_library(dev, shader_path, "DFlash2 shader");
-        p_embed         = make_pipe("df_embed_q8_g64");
-        p_rms           = make_pipe("df_rms_norm_2048");
-        p_bf16_m8       = make_pipe("df_bf16_gemm_m8_n16");
-        p_bf16_m8_sk    = make_pipe("df_bf16_gemm_m8_n16_sk");
-        p_sk_reduce     = make_pipe("df_splitk_reduce");
-        p_bf16_m64      = make_pipe("df_bf16_gemm_m64_n64");
-        p_mlp_gu_m8     = make_pipe("df_mlp_gu_swiglu_m8");
-        p_gdc_prep      = make_pipe("df_gdc_prepare");
-        p_gdc_fin       = make_pipe("df_gdc_finish_add");
-        p_ctx_kv_rope   = make_pipe("df_ctx_kv_rope_store");
-        p_prop_qkv_rope = make_pipe("df_prop_qkv_rope");
-        p_gqa_p1        = make_pipe("df_gqa_flash_p1");
-        p_gqa_p2        = make_pipe("df_gqa_flash_p2");
-        p_lm_project    = make_pipe("df_lm_head_project");
-        p_lm_top16_s1   = make_pipe("df_lm_head_top16_stage1");
-        p_lm_top16_s2   = make_pipe("df_lm_head_top16_stage2");
-        p_selector      = make_pipe("df_candidate_selector");
     }
 
     void load_weights(const std::string& draft_dir) {
@@ -315,23 +297,23 @@ struct DFlash2Engine::Impl {
                                  id<MTLBuffer> X, size_t x_off, id<MTLBuffer> Y,
                                  uint32_t N, uint32_t K, uint32_t T, uint32_t k_splits = 1u) {
         if (T <= 16u && k_splits > 1u) {
-            [enc setComputePipelineState:p_bf16_m8_sk];
+            [enc setComputePipelineState:pipe.bf16_m8_sk];
             [enc setBuffer:W offset:0 atIndex:0]; [enc setBuffer:X offset:x_off atIndex:1]; [enc setBuffer:sk_part_buf offset:0 atIndex:2];
             mtl::set_const(enc, N, 3); mtl::set_const(enc, K, 4);
             mtl::set_const(enc, T, 5); mtl::set_const(enc, k_splits, 6);
             [enc dispatchThreadgroups:MTLSizeMake((N + 15u) / 16u, k_splits, (T + 7u) / 8u) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
             bar(enc);
-            [enc setComputePipelineState:p_sk_reduce];
+            [enc setComputePipelineState:pipe.sk_reduce];
             [enc setBuffer:sk_part_buf offset:0 atIndex:0]; [enc setBuffer:Y offset:0 atIndex:1];
             mtl::set_const(enc, N, 2); mtl::set_const(enc, k_splits, 3);
             [enc dispatchThreads:MTLSizeMake(N, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         } else if (T <= 16u) {
-            [enc setComputePipelineState:p_bf16_m8];
+            [enc setComputePipelineState:pipe.bf16_m8];
             [enc setBuffer:W offset:0 atIndex:0]; [enc setBuffer:X offset:x_off atIndex:1]; [enc setBuffer:Y offset:0 atIndex:2];
             mtl::set_const(enc, N, 3); mtl::set_const(enc, K, 4); mtl::set_const(enc, T, 5);
             [enc dispatchThreadgroups:MTLSizeMake((N + 15u) / 16u, (T + 7u) / 8u, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
         } else {
-            [enc setComputePipelineState:p_bf16_m64];
+            [enc setComputePipelineState:pipe.bf16_m64];
             [enc setBuffer:W offset:0 atIndex:0]; [enc setBuffer:X offset:x_off atIndex:1]; [enc setBuffer:Y offset:0 atIndex:2];
             mtl::set_const(enc, N, 3); mtl::set_const(enc, K, 4); mtl::set_const(enc, T, 5);
             [enc dispatchThreadgroups:MTLSizeMake((N + 63u) / 64u, (T + 63u) / 64u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -341,7 +323,7 @@ struct DFlash2Engine::Impl {
     void encode_draft_head(id<MTLComputeCommandEncoder> enc, uint32_t num_proposals) {
         const uint32_t V = shortlist.count;
         const uint32_t use_rows = V != arch::vocab_size;
-        [enc setComputePipelineState:p_lm_project];
+        [enc setComputePipelineState:pipe.lm_project];
         [enc setBuffer:lm_w offset:0 atIndex:0]; [enc setBuffer:lm_s offset:0 atIndex:1];
         [enc setBuffer:lm_b offset:0 atIndex:2]; [enc setBuffer:norm_buf offset:0 atIndex:3];
         [enc setBuffer:lm_logits offset:0 atIndex:4];
@@ -350,7 +332,7 @@ struct DFlash2Engine::Impl {
         [enc dispatchThreadgroups:MTLSizeMake((V + 31u) / 32u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         bar(enc);
 
-        [enc setComputePipelineState:p_lm_top16_s1];
+        [enc setComputePipelineState:pipe.lm_top16_s1];
         [enc setBuffer:lm_logits offset:0 atIndex:0];
         [enc setBuffer:lm_part_val offset:0 atIndex:1]; [enc setBuffer:lm_part_idx offset:0 atIndex:2];
         mtl::set_const(enc, V, 3); [enc setBuffer:shortlist.rows offset:0 atIndex:4];
@@ -364,7 +346,7 @@ struct DFlash2Engine::Impl {
 
     void rms(Encoder enc, id<MTLBuffer> input, id<MTLBuffer> weight, id<MTLBuffer> output,
              uint32_t count, size_t offset = 0) {
-        [enc setComputePipelineState:p_rms];
+        [enc setComputePipelineState:pipe.rms];
         [enc setBuffer:input offset:offset atIndex:0]; [enc setBuffer:weight offset:0 atIndex:1];
         [enc setBuffer:output offset:0 atIndex:2]; mtl::set_const(enc, EPS, 3);
         [enc dispatchThreadgroups:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -381,7 +363,7 @@ struct DFlash2Engine::Impl {
 
     void attention(Encoder enc, const DFLayerWeights& lw, const DFLayerCache& lc,
                    uint32_t position, uint32_t causal_flag) {
-        [enc setComputePipelineState:p_prop_qkv_rope];
+        [enc setComputePipelineState:pipe.prop_qkv_rope];
         [enc setBuffer:qkv_buf offset:0 atIndex:0]; [enc setBuffer:lw.q_norm offset:0 atIndex:1];
         [enc setBuffer:lw.k_norm offset:0 atIndex:2]; [enc setBuffer:Q_buf offset:0 atIndex:3];
         [enc setBuffer:PK_buf offset:0 atIndex:4]; [enc setBuffer:PV_buf offset:0 atIndex:5];
@@ -390,7 +372,7 @@ struct DFlash2Engine::Impl {
         bar(enc);
 
         // Flash decoding over shared KV, followed by the split reduction.
-        [enc setComputePipelineState:p_gqa_p1];
+        [enc setComputePipelineState:pipe.gqa_p1];
         [enc setBuffer:Q_buf offset:0 atIndex:0]; [enc setBuffer:lc.k_cache offset:0 atIndex:1];
         [enc setBuffer:lc.v_cache offset:0 atIndex:2]; [enc setBuffer:PK_buf offset:0 atIndex:3];
         [enc setBuffer:PV_buf offset:0 atIndex:4]; [enc setBuffer:gqa_flash_buf offset:0 atIndex:5];
@@ -398,19 +380,19 @@ struct DFlash2Engine::Impl {
         mtl::set_const(enc, WINDOW, 8); mtl::set_const(enc, causal_flag, 9);
         [enc dispatchThreadgroups:MTLSizeMake(2, block, 8) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         bar(enc);
-        [enc setComputePipelineState:p_gqa_p2];
+        [enc setComputePipelineState:pipe.gqa_p2];
         [enc setBuffer:gqa_flash_buf offset:0 atIndex:0]; [enc setBuffer:attn_buf offset:0 atIndex:1];
         [enc dispatchThreadgroups:MTLSizeMake(16, block, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
 
     void select_candidates(Encoder enc, int anchor_token) {
-        [enc setComputePipelineState:p_lm_top16_s2];
+        [enc setComputePipelineState:pipe.lm_top16_s2];
         [enc setBuffer:lm_part_val offset:0 atIndex:0]; [enc setBuffer:lm_part_idx offset:0 atIndex:1];
         [enc setBuffer:top16_val offset:0 atIndex:2]; [enc setBuffer:top16_idx offset:0 atIndex:3];
         [enc dispatchThreadgroups:MTLSizeMake(proposals, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         bar(enc);
 
-        [enc setComputePipelineState:p_selector];
+        [enc setComputePipelineState:pipe.selector];
         [enc setBuffer:h_proj_buf offset:0 atIndex:0]; [enc setBuffer:top16_val offset:0 atIndex:1];
         [enc setBuffer:top16_idx offset:0 atIndex:2]; [enc setBuffer:sel_pred_cb offset:0 atIndex:3];
         [enc setBuffer:sel_succ_cb offset:0 atIndex:4]; [enc setBuffer:out_draft offset:0 atIndex:5];
@@ -439,7 +421,7 @@ struct DFlash2Engine::Impl {
         stage(times.conv, [&](Encoder e) {
             encode_bf16_gemm(e, lw.attn_conv_proj, norm_buf, 0, dyn_buf, 512, arch::hidden_size, block, 8);
             if (!count) return;
-            [e setComputePipelineState:p_ctx_kv_rope];
+            [e setComputePipelineState:pipe.ctx_kv_rope];
             [e setBuffer:ctx_kv offset:0 atIndex:0]; [e setBuffer:lw.k_norm offset:0 atIndex:1];
             [e setBuffer:lc.k_cache offset:0 atIndex:2]; [e setBuffer:lc.v_cache offset:0 atIndex:3];
             mtl::set_const(e, start, 4); mtl::set_const(e, WINDOW, 5);
@@ -447,7 +429,7 @@ struct DFlash2Engine::Impl {
             [e dispatchThreadgroups:MTLSizeMake(arch::df_kv_heads, count, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
         });
         stage(times.misc, [&](Encoder e) {
-            convolution(e, p_gdc_prep, norm_buf, lw.attn_conv_base, prep_buf);
+            convolution(e, pipe.gdc_prep, norm_buf, lw.attn_conv_base, prep_buf);
         });
         stage(times.qkv, [&](Encoder e) {
             encode_bf16_gemm(e, lw.qkv_proj, prep_buf, 0, qkv_buf, 2560, arch::hidden_size, block, 4);
@@ -457,7 +439,7 @@ struct DFlash2Engine::Impl {
             encode_bf16_gemm(e, lw.o_proj, attn_buf, 0, o_buf, arch::hidden_size, arch::hidden_size, block, 4);
         });
         stage(times.misc, [&](Encoder e) {
-            convolution(e, p_gdc_fin, o_buf, lw.attn_conv_base, x_buf);
+            convolution(e, pipe.gdc_fin, o_buf, lw.attn_conv_base, x_buf);
             bar(e);
             rms(e, x_buf, lw.post_attn_ln, norm_buf, block);
         });
@@ -465,10 +447,10 @@ struct DFlash2Engine::Impl {
             encode_bf16_gemm(e, lw.mlp_conv_proj, norm_buf, 0, dyn_buf, 512, arch::hidden_size, block, 8);
         });
         stage(times.misc, [&](Encoder e) {
-            convolution(e, p_gdc_prep, norm_buf, lw.mlp_conv_base, prep_buf);
+            convolution(e, pipe.gdc_prep, norm_buf, lw.mlp_conv_base, prep_buf);
         });
         stage(times.gate_up, [&](Encoder e) {
-            [e setComputePipelineState:p_mlp_gu_m8];
+            [e setComputePipelineState:pipe.mlp_gu_m8];
             [e setBuffer:lw.mlp_gu offset:0 atIndex:0]; [e setBuffer:prep_buf offset:0 atIndex:1];
             [e setBuffer:mlp_mid offset:0 atIndex:2]; mtl::set_const(e, block, 3);
             [e dispatchThreadgroups:MTLSizeMake(768, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
@@ -477,7 +459,7 @@ struct DFlash2Engine::Impl {
             encode_bf16_gemm(e, lw.mlp_down, mlp_mid, 0, o_buf, arch::hidden_size, arch::df_mlp_inter, block, 4);
         });
         stage(times.misc, [&](Encoder e) {
-            convolution(e, p_gdc_fin, o_buf, lw.mlp_conv_base, x_buf);
+            convolution(e, pipe.gdc_fin, o_buf, lw.mlp_conv_base, x_buf);
         });
     }
 
@@ -506,7 +488,7 @@ struct DFlash2Engine::Impl {
         };
 
         stage(times.fc, [&](Encoder e) {
-            [e setComputePipelineState:p_embed];
+            [e setComputePipelineState:pipe.embed];
             [e setBuffer:embed_w offset:0 atIndex:0]; [e setBuffer:embed_s offset:0 atIndex:1];
             [e setBuffer:embed_b offset:0 atIndex:2]; [e setBuffer:tok_ids offset:0 atIndex:3];
             [e setBuffer:x_buf offset:0 atIndex:4]; mtl::set_const(e, block, 5);
@@ -551,7 +533,7 @@ void DFlash2Engine::load(const std::string& draft_dir, const std::string& shader
         impl_->lm_b           = (__bridge id<MTLBuffer>)shared.lm_head_b;
         impl_->target_cap_buf = (__bridge id<MTLBuffer>)shared.dflash_cap;
 
-        impl_->load_pipelines(shader_path);
+        impl_->pipe = DraftPipelines(impl_->dev, shader_path);
         impl_->load_weights(draft_dir);
         impl_->alloc_scratch();
 
