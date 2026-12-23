@@ -1,4 +1,5 @@
 """Real Metal replay across 128 Ki tokens, using an isolated ~3 GiB SSD cache."""
+import json
 import os
 import subprocess
 import tempfile
@@ -16,8 +17,9 @@ def generate(proc, ids):
             output.append(int(line.split()[1]))
         if line.startswith("DONE "):
             assert len(output) == 16
-            print("prompt", len(ids), "DONE", line.split()[1:], flush=True)
-            return output, int(line.split()[1])
+            info = json.loads(line[5:])
+            print("prompt", len(ids), "DONE", info, flush=True)
+            return output, info["cached_tokens"]
     raise RuntimeError("worker exited")
 
 

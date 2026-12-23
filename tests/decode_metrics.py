@@ -5,9 +5,11 @@ from itertools import count
 from pathlib import Path
 import struct
 import sys
+from threading import Condition
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from native_client import NativeClient
 from runtime import Job, Worker
 
 
@@ -18,11 +20,12 @@ def test_slices(repeats=70000, anchor=0, transient=False):
     job.transient = transient
     pipe = BytesIO()
     worker = object.__new__(Worker)
-    worker.proc = Mock(stdin=pipe)
+    worker.client = NativeClient()
+    worker.client.proc = Mock(stdin=pipe)
     worker.store = {}
     worker.start = Mock()
     worker.interrupt = Mock()
-    worker.queue = Mock()
+    worker.queue = Mock(cv=Condition())
     worker.queue.yield_to_waiter.side_effect = [True, True]
     worker.completed = worker.stops = worker.cancels = worker.errors = 0
     worker.recent = []
@@ -51,7 +54,7 @@ def test_slices(repeats=70000, anchor=0, transient=False):
             yield f"TOK {t}"
         if len(before) < len(segments):
             check()
-        yield f"DONE 0 100 {elapsed} 2.0 33.0"
+        yield f'DONE {{"cached_tokens":0,"prefill_ms":100,"decode_ms":{elapsed},"avg_accept_len":2.0,"footprint_gib":33.0}}'
 
     worker.lines = lines
     with patch("runtime.CLOCK", side_effect=count()):
@@ -61,7 +64,7 @@ def test_slices(repeats=70000, anchor=0, transient=False):
     assert r["generated"] == 8 and r["decode_tokens"] == 5
     assert r["decode_ms"] == 50 and r["decode_tps"] == 100
 
-    worker.lines = lambda *args: iter(["SLOT 0", "TOK 9", "DONE 0 100 0 0 33.0"])
+    worker.lines = lambda *args: iter(["SLOT 0", "TOK 9", 'DONE {"cached_tokens":0,"prefill_ms":100,"decode_ms":0,"avg_accept_len":0,"footprint_gib":33.0}'])
     assert list(worker.generate(Job(ids, 1, False, 0), ids, 1, lambda: None)) == [9]
     assert worker.recent[-1]["decode_tps"] is None
 

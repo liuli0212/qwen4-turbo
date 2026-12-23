@@ -1,25 +1,34 @@
 """Metrics only. The browser never receives the model key or any prompts."""
 
-from pathlib import Path
+import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import argparse, json, os, secrets, sys, time, webbrowser
+import json
+from pathlib import Path
+import secrets
+import sys
+import threading
+import time
+import webbrowser
 
-BASE = f"http://127.0.0.1:{int(os.getenv('Q4_PORT', '8317'))}/v1"
-KEY = Path(os.getenv("Q4_API_KEY_FILE") or (Path.home() / ".hermes/qwen-turbo.key")).expanduser()
+from config import KEY_FILE as KEY, PORT, format_bytes as amount, slot_label
+
+BASE = f"http://127.0.0.1:{PORT}/v1"
 _client = None
+_client_lock = threading.Lock()
 
 
 def get_client():
     global _client
-    if _client is None:
-        import httpx
+    with _client_lock:
+        if _client is None:
+            import httpx
 
-        _client = httpx.Client(
-            trust_env=False,
-            timeout=60,
-            headers={"Authorization": "Bearer " + KEY.read_text().strip()},
-        )
-    return _client
+            _client = httpx.Client(
+                trust_env=False,
+                timeout=60,
+                headers={"Authorization": "Bearer " + KEY.read_text().strip()},
+            )
+        return _client
 
 
 def sample(action=None):
@@ -33,13 +42,6 @@ def sample(action=None):
         raise RuntimeError("维护未完成，请检查任务队列、持久化状态和缓存错误。")
     r.raise_for_status()
     return r.json()
-
-
-def amount(n):
-    for factor, unit in ((1e12,"TB"),(1e9,"GB"),(1e6,"MB"),(1e3,"KB")):
-        if n >= factor:
-            return f"{n/factor:.2f} {unit}"
-    return f"{n} B"
 
 
 def console(s):
@@ -61,7 +63,7 @@ def console(s):
         for row in mem["slots"]:
             if not (row["kv_bytes"] or row["snapshot_bytes"]):
                 continue
-            label = ("主会话", "辅助会话", "短请求", "图像")[row["slot"]]
+            label = slot_label(row["slot"])
             if row["packed_bytes"]:
                 label += "（压缩）"
             idle = row["idle_seconds"]
@@ -162,14 +164,14 @@ if __name__ == "__main__":
     if a.last is not None:
         if not 1 <= a.last <= 10000:
             p.error("count must be 1..10000")
-        from inference_log import last_requests
+        from perf_report import last_requests
 
         last_requests(a.last)
         sys.exit(0)
     if a.perf is not None:
         if not 1 <= a.perf <= 720:
             p.error("hours must be 1..720")
-        from inference_log import report
+        from perf_report import report
 
         report(a.perf)
         sys.exit(0)

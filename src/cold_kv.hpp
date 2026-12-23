@@ -1,9 +1,10 @@
 #pragma once
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
+#include <stdexcept>
 #include <vector>
-#include <bit>
 
 namespace q4t {
 // Cold-only, optional. The last several thousand tokens stay BF16. Keep
@@ -34,7 +35,8 @@ struct ColdKV {
                 codes[i+j]=int8_t(std::nearbyint(decode(src[i+j])*inv));
         }
     }
-    void unpack(uint16_t* dst,size_t capacity) {
+    // Unpacks INT8 + BF16 tail into dst and releases the packed storage.
+    void unpack_and_clear(uint16_t* dst,size_t capacity) {
         if (codes.size()+tail.size()>capacity) throw std::logic_error("Cold KV overflow");
         for (size_t i=0;i<codes.size();i+=group)
             for (size_t j=0;j<group;++j) dst[i+j]=encode(codes[i+j]*scales[i/group]);

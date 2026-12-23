@@ -1,6 +1,20 @@
 #include "agent_protocol.hpp"
+#include <charconv>
+#include <string_view>
 
 namespace q4t {
+
+namespace {
+
+template <typename Int>
+bool parse_strict_int(std::string_view s, Int& out) noexcept {
+    if (s.empty()) return false;
+    const char* end = s.data() + s.size();
+    auto res = std::from_chars(s.data(), end, out, 10);
+    return res.ec == std::errc{} && res.ptr == end;
+}
+
+} // namespace
 
 std::vector<int> read_token_list(std::istream& input) {
     std::vector<int> tokens;
@@ -11,32 +25,31 @@ std::vector<int> read_token_list(std::istream& input) {
 }
 
 std::vector<VisionImageInput> load_vision_bundle(std::istream& in) {
-    size_t total = 0;
-    uint32_t magic = 0, count = 0;
-    in.read(reinterpret_cast<char*>(&magic), 4);
-    in.read(reinterpret_cast<char*>(&count), 4);
-    if (!in || magic != kVisionBundleMagic || count > kMaxImagesPerRequest)
+    VisionBundleHeader bh{};
+    in.read(reinterpret_cast<char*>(&bh), sizeof(bh));
+    if (!in || bh.magic != kVisionBundleMagic || bh.count > kMaxImagesPerRequest)
         throw FrameError("Invalid vision bundle header");
-    std::vector<VisionImageInput> images(count);
+
+    size_t total = 0;
+    std::vector<VisionImageInput> images(bh.count);
     for (auto& img : images) {
-        uint32_t flags = 0;
-        in.read(reinterpret_cast<char*>(&img.hash), 8);
-        in.read(reinterpret_cast<char*>(&img.grid_t), 4);
-        in.read(reinterpret_cast<char*>(&img.grid_h), 4);
-        in.read(reinterpret_cast<char*>(&img.grid_w), 4);
-        in.read(reinterpret_cast<char*>(&flags), 4);
-        if (!in || !img.hash || img.grid_t != 1 ||
-            !img.grid_h || img.grid_h > 512 || img.grid_h % 2 ||
-            !img.grid_w || img.grid_w > 512 || img.grid_w % 2)
+        VisionImageHeader ih{};
+        in.read(reinterpret_cast<char*>(&ih), sizeof(ih));
+        if (!in || !ih.hash || ih.grid_t != 1u || !is_valid_vision_grid(ih.grid_h, ih.grid_w))
             throw FrameError("Invalid vision grid dimensions");
-        if (flags != kVisionFlagMetaOnly && flags != kVisionFlagUint8)
+        if (ih.flags != kVisionFlagMetaOnly && ih.flags != kVisionFlagUint8)
             throw FrameError("Invalid vision image flags");
+
+        img.hash = ih.hash;
+        img.grid_t = ih.grid_t;
+        img.grid_h = ih.grid_h;
+        img.grid_w = ih.grid_w;
 
         const size_t patches = size_t(img.grid_h) * img.grid_w;
         total += patches;
         if (total > kMaxVisionPatches) throw FrameError("Invalid vision grid dimensions");
-        if (flags == kVisionFlagUint8) {
-            img.patches_u8.resize(patches * 768u);
+        if (ih.flags == kVisionFlagUint8) {
+            img.patches_u8.resize(patches * kVisionPatchBytes);
             in.read(reinterpret_cast<char*>(img.patches_u8.data()), img.patches_u8.size());
             if (!in) throw FrameError("Truncated vision patch data");
         }
@@ -46,32 +59,36 @@ std::vector<VisionImageInput> load_vision_bundle(std::istream& in) {
 
 // Mirror Job.write_frame in runtime.py. The legacy line protocol omits S
 // and carries only an output limit and an EOS flag before the token list.
-static void read_options(std::string first, std::istream& input, int max_seq, GenerationRequest& req) {
+static void read_options(std::string tok, std::istream& input, int max_seq, GenerationRequest& req) {
     auto& cache = req.cache;
-    cache.transient = first == "TRANSIENT";
-    if (cache.transient && !(input >> first))
-        throw std::invalid_argument("Missing transient request");
+    if (tok == "TRANSIENT") {
+        cache.transient = true;
+        if (!(input >> tok)) throw std::invalid_argument("Missing transient request");
+    }
 
-    auto boundary = [&](const char* name, int& value, const char* error) {
-        if (first == name && (!(input >> value >> first) || value <= 0 || value >= max_seq))
-            throw std::invalid_argument(error);
+    auto read_boundary = [&](const char* keyword, int& out_value, const char* error_msg) {
+        if (tok != keyword) return;
+        if (!(input >> out_value) || out_value <= 0 || out_value >= max_seq || !(input >> tok))
+            throw std::invalid_argument(error_msg);
     };
-    boundary("BASE", cache.original_length, "Invalid original prompt length");
-    boundary("ANCHOR", cache.boundary, "Invalid prompt boundary");
-    if (first == "R") {
-        if (!(input >> cache.reserved_slot >> first) || first != "S" ||
+    read_boundary("BASE", cache.original_length, "Invalid original prompt length");
+    read_boundary("ANCHOR", cache.boundary, "Invalid prompt boundary");
+
+    if (tok == "R") {
+        if (!(input >> cache.reserved_slot) || !(input >> tok) || tok != "S" ||
             !slot::is_valid(cache.reserved_slot))
             throw std::invalid_argument("Invalid slot request");
-    } else if (first == "PIN") {
+    } else if (tok == "PIN") {
         int mask = -1;
-        if (!(input >> mask >> first) || first != "S" ||
+        if (!(input >> mask) || !(input >> tok) || tok != "S" ||
             mask < 0 || mask > int(slot::all_slots_mask))
             throw std::invalid_argument("Invalid pin mask");
         cache.pinned_mask = uint32_t(mask);
     }
 
-    if (first != "S") {
-        req.max_tokens = std::stoi(first);
+    if (tok != "S") {
+        if (!parse_strict_int(tok, req.max_tokens))
+            throw std::invalid_argument("Invalid output limit");
         if (!(input >> req.stop_on_eos)) throw std::invalid_argument("Expected limit and EOS flag");
         return;
     }
@@ -82,17 +99,15 @@ static void read_options(std::string first, std::istream& input, int max_seq, Ge
                 >> sampling.top_p >> sampling.top_k >> seed))
         throw std::invalid_argument("Expected sampling params");
     if (seed == "-1" || seed == "none") return;
-    if (seed[0] == '-') throw std::invalid_argument("Invalid seed");
-    size_t parsed = 0;
-    sampling.seed = std::stoull(seed, &parsed, 10);
-    if (parsed != seed.size()) throw std::invalid_argument("Invalid seed");
+    if (!parse_strict_int(seed, sampling.seed))
+        throw std::invalid_argument("Invalid seed");
     sampling.has_seed = true;
 }
 
 GenerationRequest read_agent_request(std::string first, std::istream& header,
                                      std::istream& payload, int max_seq) {
     GenerationRequest req;
-    read_options(first, header, max_seq, req);
+    read_options(std::move(first), header, max_seq, req);
     if ((header >> std::ws).peek() != '@') {
         req.tokens = read_token_list(header);
         return req;

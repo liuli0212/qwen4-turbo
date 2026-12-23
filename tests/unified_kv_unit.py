@@ -5,6 +5,7 @@ import hashlib
 import io
 import struct
 import sys
+from threading import Condition
 import tempfile
 import threading
 from pathlib import Path
@@ -178,7 +179,8 @@ def test_cache_diff_qgp5():
 def test_uint8_bundle_meta_cache_and_retry():
     import numpy as np
     from unittest.mock import Mock
-    from runtime import Job, Worker, VISION_MAGIC, VISION_FLAG_META, VISION_FLAG_UINT8
+    from native_client import NativeClient, VISION_MAGIC, VISION_FLAG_META, VISION_FLAG_UINT8
+    from runtime import AgentRequestError, Job, Worker
 
     # Clear cache for deterministic test
     with api._IMAGE_META_LOCK:
@@ -217,20 +219,21 @@ def test_uint8_bundle_meta_cache_and_retry():
 
     # 4. Worker.generate transparently retries on ERR MISSING_IMAGE_DATA by materializing uint8
     w = Worker.__new__(Worker)
-    w.proc = Mock(stdin=io.BytesIO(), poll=lambda: None)
+    w.client = NativeClient()
+    w.client.proc = Mock(stdin=io.BytesIO(), poll=lambda: None)
     w.start = Mock()
     w.store = {}
     w.mem = 0
-    w.queue = Mock()
+    w.queue = Mock(cv=Condition())
     w.completed = w.stops = w.cancels = w.errors = 0
     w.recent = []
 
     seen_flags = []
     def fake_lines(heartbeat, check):
-        w.proc.stdin.seek(0)
-        frame = w.proc.stdin.read()
-        w.proc.stdin.seek(0)
-        w.proc.stdin.truncate()
+        w.client.proc.stdin.seek(0)
+        frame = w.client.proc.stdin.read()
+        w.client.proc.stdin.seek(0)
+        w.client.proc.stdin.truncate()
         nl_i = frame.index(b"\n") + 1
         bundle = frame[nl_i + 12:]
         magic, cnt = struct.unpack_from("<II", bundle, 0)
@@ -243,12 +246,23 @@ def test_uint8_bundle_meta_cache_and_retry():
         assert len(bundle) - 32 == gh * gw * 768
         yield "SLOT 0"
         yield "TOK 42"
-        yield "DONE 0 10 5 1.0 30.0"
+        yield 'DONE {"cached_tokens":0,"prefill_ms":10,"decode_ms":5,"avg_accept_len":1.0,"footprint_gib":30.0}'
 
     w.lines = fake_lines
     out = list(w.generate(Job([1, 2, 3], 4, False, 0), [1, 2, 3], 4, lambda: None, images=[b2[0]]))
     assert out == [42]
     assert seen_flags == [(VISION_FLAG_META, 0), (VISION_FLAG_UINT8, 4096 * 768)], seen_flags
+    # A second miss must propagate. Never replay a request after visible output.
+    for first, attempts in [([], 2), (["TOK 42"], 1)]:
+        w.lines = Mock(side_effect=[first + ["ERR MISSING_IMAGE_DATA"], ["ERR MISSING_IMAGE_DATA"]])
+        job = Job([1, 2, 3], 4, True, 0)
+        try:
+            list(w.generate(job, [1, 2, 3], 4, lambda: None, images=[b2[0]]))
+        except AgentRequestError as exc:
+            assert str(exc) == "MISSING_IMAGE_DATA"
+        else:
+            raise AssertionError("Missing image error swallowed")
+        assert w.lines.call_count == attempts
     print("2Q4V uint8 bundle, 32768 budget, metadata cache & MISSING_IMAGE_DATA retry passed")
 
 

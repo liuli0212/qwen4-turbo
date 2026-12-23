@@ -1,5 +1,6 @@
 """Synthetic repair and interruption tests, no live service or tools."""
 
+import json
 import os
 import signal
 import subprocess
@@ -30,7 +31,8 @@ def ask(p, ids, anchor):
     print("ANCHOR", anchor, 1, 1, *ids, file=p.stdin, flush=True)
     for line in p.stdout:
         if line.startswith("DONE "):
-            return int(line.split()[1]), float(line.split()[2])
+            info = json.loads(line[5:])
+            return info["cached_tokens"], info["prefill_ms"]
     raise RuntimeError(p.wait())
 
 

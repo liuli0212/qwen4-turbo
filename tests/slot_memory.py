@@ -19,11 +19,14 @@ def send(command):
         if line.startswith("MEMORY "):
             memory = json.loads(line[7:])
         if line.startswith("STORE "):
-            store = list(map(int, line.split()[1:]))
+            s = json.loads(line[6:])
+            store = [int(s["enabled"]), s["written_bytes"], s["restored_tokens"], s["errors"]]
         if line.startswith(("DONE ", "IDLE ")):
-            done = line.startswith("DONE ")
-            result = int(line.split()[1 if done else 2])
-            print(command[:13], result, "GiB", line.split()[-1 if done else 1],
+            tag, payload = line.split(" ", 1)
+            info = json.loads(payload)
+            done = tag == "DONE"
+            result = info["cached_tokens"] if done else int(info["ok"])
+            print(command[:13], result, "GiB", info["footprint_gib"],
                   [s["tokens"] for s in memory["slots"]], flush=True)
             return result, output, memory, store
     raise RuntimeError("worker exited")

@@ -1,4 +1,5 @@
 #pragma once
+#include "special_tokens.hpp"
 #include "vision.hpp"
 #include <CommonCrypto/CommonDigest.h>
 #include <condition_variable>
@@ -26,10 +27,10 @@
 #include <unistd.h>
 
 namespace q4t {
-namespace fs = std::filesystem;
 // One process owns a namespace. Only the writer publishes new files. Readers
 // verify every component before trusting it. Manifests are committed last.
 struct PageStore {
+    using Path = std::filesystem::path;
     using Bytes = std::vector<unsigned char>;
     using Digest = std::array<unsigned char,32>;
     struct Header {
@@ -57,7 +58,7 @@ struct PageStore {
         auto src = static_cast<const unsigned char*>(p);
         b.insert(b.end(),src,src+n);
     }
-    fs::path dir;
+    Path dir;
     int lock_fd=-1;
     uint64_t cap=32ULL<<30;
     uint32_t minimum=256, stride=1;
@@ -65,7 +66,7 @@ struct PageStore {
     std::atomic<uint64_t> written{0}, restored{0}, faults{0};
     // Writer-thread-only accounting. Keep only daily byte increments and
     // successful manifest counts, never paths, tokens or request identifiers.
-    fs::path ledger;
+    Path ledger;
     uint64_t unreported=0, commits=0;
     std::string day;
     uint32_t idle_stride=4096;
@@ -96,6 +97,20 @@ struct PageStore {
         return dash!=name.npos && decimal(name.substr(0,dash),256,524288) &&
                digest_name(name.substr(dash+1));
     }
+    static size_t write_all(int fd, const void* buf, size_t len) noexcept {
+        const auto* p = static_cast<const unsigned char*>(buf);
+        size_t offset = 0;
+        while (offset < len) {
+            const ssize_t n = ::write(fd, p + offset, len - offset);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (n == 0) break;
+            offset += size_t(n);
+        }
+        return offset;
+    }
     void record(bool force=false) {
         if (ledger.empty() || (!unreported && !commits) ||
             (!force && unreported < (256ULL<<20))) return;
@@ -103,9 +118,9 @@ struct PageStore {
         int fd=::open(file.c_str(), O_CREAT|O_APPEND|O_WRONLY|O_NOFOLLOW,0600);
         if (fd<0) { ++faults; return; }
         auto line=std::to_string(unreported)+" "+std::to_string(commits)+"\n";
-        ssize_t size=::write(fd,line.data(),line.size());
+        const size_t size=write_all(fd,line.data(),line.size());
         close(fd);
-        if (size==ssize_t(line.size())) unreported=commits=0;
+        if (size==line.size()) unreported=commits=0;
         else ++faults;
     }
     void account(size_t amount) {
@@ -130,8 +145,8 @@ struct PageStore {
         if (name.empty()) return;
         dir=name;
         std::error_code ec;
-        fs::create_directories(dir,ec);
-        if (ec || fs::is_symlink(dir,ec) || chmod(dir.c_str(),0700)) return;
+        std::filesystem::create_directories(dir,ec);
+        if (ec || std::filesystem::is_symlink(dir,ec) || chmod(dir.c_str(),0700)) return;
         lock_fd=::open((dir/".lock").c_str(),O_CREAT|O_RDWR|O_NOFOLLOW,0600);
         if (lock_fd<0) return;
         if (flock(lock_fd,LOCK_EX|LOCK_NB)) {
@@ -185,16 +200,11 @@ struct PageStore {
         std::unique_lock<std::mutex> lk(mu);
         cv.wait(lk,[&]{return jobs.empty() && !working;});
     }
-    bool put(const fs::path& file, const Bytes& bytes) {
+    bool put(const Path& file, const Bytes& bytes) {
         auto tmp=file.string()+".tmp";
         int fd=::open(tmp.c_str(),O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW,0600);
         if (fd<0) { ++faults; return false; }
-        size_t offset=0;
-        while (offset<bytes.size()) {
-            auto n=write(fd, bytes.data()+offset,bytes.size()-offset);
-            if (n<=0) break;
-            offset+=n;
-        }
+        const size_t offset = write_all(fd, bytes.data(), bytes.size());
         account(offset);
         if (close(fd) || offset!=bytes.size()) {
             unlink(tmp.c_str()); ++faults; return false;
@@ -205,9 +215,9 @@ struct PageStore {
         }
         return true;
     }
-    bool read_checked_unlocked(const fs::path& file, size_t n, Bytes& b,const Digest* expected=nullptr) {
+    bool read_checked_unlocked(const Path& file, size_t n, Bytes& b,const Digest* expected=nullptr) {
         std::error_code ec;
-        if (fs::is_symlink(file,ec) || fs::file_size(file,ec)!=n || ec) return false;
+        if (std::filesystem::is_symlink(file,ec) || std::filesystem::file_size(file,ec)!=n || ec) return false;
         b.resize(n);
         std::ifstream in(file,std::ios::binary);
         if (!in.read(reinterpret_cast<char*>(b.data()),n)) return false;
@@ -216,21 +226,21 @@ struct PageStore {
         auto got=hash(b.data(),n-32);
         return !memcmp(got.data(),b.data()+n-32,32);
     }
-    bool read_checked(const fs::path& file, size_t n, Bytes& b,const Digest* expected=nullptr) {
+    bool read_checked(const Path& file, size_t n, Bytes& b,const Digest* expected=nullptr) {
         std::shared_lock<std::shared_mutex> flk(fs_mu);
         return read_checked_unlocked(file, n, b, expected);
     }
     bool room(size_t bytes) {
         std::error_code ec;
-        auto space=fs::space(dir,ec);
+        auto space=std::filesystem::space(dir,ec);
         return !ec && bytes<=cap && space.available>bytes+(4ULL<<30);
     }
-    fs::path page(const Digest& d) const { return dir/(hex(d)+".kv"); }
-    fs::path state(const Digest& d) const { return dir/(hex(d)+".state"); }
+    Path page(const Digest& d) const { return dir/(hex(d)+".kv"); }
+    Path state(const Digest& d) const { return dir/(hex(d)+".state"); }
     bool exists(const Digest& d) {
         std::shared_lock<std::shared_mutex> flk(fs_mu);
         std::error_code ec;
-        return fs::is_regular_file(page(d),ec);
+        return std::filesystem::is_regular_file(page(d),ec);
     }
     // A suspended prompt may have uncommitted groups on disk. Only the
     // writer touches these sets. Expired leases can be swept immediately.
@@ -247,11 +257,11 @@ struct PageStore {
         lease.reset();
         schedule([this]{collect();});
     }
-    bool put_blob(const fs::path& path,const Digest& d,const Bytes& b) {
+    bool put_blob(const Path& path,const Digest& d,const Bytes& b) {
         // A rewind can reproduce the same page or state. Never reuse a
         // damaged file just because its name matches the expected digest.
         std::error_code ec;
-        if (fs::is_regular_file(path,ec)) {
+        if (std::filesystem::is_regular_file(path,ec)) {
             Bytes check;
             if (read_checked(path,b.size(),check,&d)) return true;
         }
@@ -276,8 +286,7 @@ struct PageStore {
         for (size_t i = 0; i < spans.size(); ++i) {
             const auto& s = spans[i];
             if (!s.hash || s._pad != 0) return false;
-            if (s.grid_h < 2 || s.grid_h > 512 || (s.grid_h % 2) != 0) return false;
-            if (s.grid_w < 2 || s.grid_w > 512 || (s.grid_w % 2) != 0) return false;
+            if (!is_valid_vision_grid(s.grid_h, s.grid_w)) return false;
             const uint64_t tc = uint64_t(s.grid_h / 2u) * uint64_t(s.grid_w / 2u);
             if (tc == 0) return false;
             const uint64_t end = uint64_t(s.start) + tc;
@@ -287,7 +296,7 @@ struct PageStore {
         }
         return true;
     }
-    fs::path index(const int* ids, int pos, const std::vector<ImageSpan>& spans = {}) const {
+    Path index(const int* ids, int pos, const std::vector<ImageSpan>& spans = {}) const {
         CC_SHA256_CTX ctx;
         CC_SHA256_Init(&ctx);
         CC_SHA256_Update(&ctx, ids, CC_LONG(size_t(pos) * 4));
@@ -336,13 +345,40 @@ struct PageStore {
         return ticket;
     }
     struct Manifest { Header h; std::vector<ImageSpan> spans; std::vector<Digest> pages; };
-    bool manifest_unlocked(const fs::path& file, int pos, Manifest& out,
+    // Zero-overhead RAII shared-lock session for multi-step SSD reads/probing.
+    class ReadSession {
+        PageStore& store_;
+        std::shared_lock<std::shared_mutex> lock_;
+    public:
+        explicit ReadSession(PageStore& store) : store_(store), lock_(store.fs_mu) {}
+        ReadSession(const ReadSession&) = delete;
+        ReadSession& operator=(const ReadSession&) = delete;
+
+        std::vector<int> candidates(int low, int high) { return store_.candidates_unlocked(low, high); }
+        bool manifest(const Path& file, int pos, Manifest& out,
+                      const int* expected_ids = nullptr,
+                      const std::vector<ImageSpan>* expected_spans = nullptr) {
+            return store_.manifest_unlocked(file, pos, out, expected_ids, expected_spans);
+        }
+        bool read_checked(const Path& file, size_t n, Bytes& b, const Digest* expected = nullptr) {
+            return store_.read_checked_unlocked(file, n, b, expected);
+        }
+        void touch(const Path& file) const { store_.touch_unlocked(file); }
+        Path index(const int* ids, int pos, const std::vector<ImageSpan>& spans = {}) const {
+            return store_.index(ids, pos, spans);
+        }
+        Path state(const Digest& d) const { return store_.state(d); }
+        Path page(const Digest& d) const { return store_.page(d); }
+    };
+    ReadSession read_session() { return ReadSession(*this); }
+
+    bool manifest_unlocked(const Path& file, int pos, Manifest& out,
                            const int* expected_ids = nullptr,
                            const std::vector<ImageSpan>* expected_spans = nullptr) {
         if (pos < 256 || pos > 524288) return false;
         std::error_code ec;
-        if (fs::is_symlink(file, ec) || ec) return false;
-        const uint64_t fsz = fs::file_size(file, ec);
+        if (std::filesystem::is_symlink(file, ec) || ec) return false;
+        const uint64_t fsz = std::filesystem::file_size(file, ec);
         if (ec) return false;
         const size_t min_sz = index_size(uint32_t(pos), 0);
         const size_t max_sz = index_size(uint32_t(pos), kMaxImagesPerRequest);
@@ -353,7 +389,7 @@ struct PageStore {
         auto& h = out.h;
         memcpy(&h, b.data(), sizeof(h));
         if (h.magic != magic || h.pos != uint32_t(pos) || h.count != (h.pos + group - 1) / group ||
-            h.image_count > kMaxImagesPerRequest || h.next < 0 || h.next >= 248320 ||
+            h.image_count > kMaxImagesPerRequest || h.next < 0 || h.next >= tok::vocab_size ||
             fsz != index_size(h.pos, h.image_count))
             return false;
 
@@ -377,7 +413,7 @@ struct PageStore {
         }
         return true;
     }
-    bool manifest(const fs::path& file, int pos, Manifest& out,
+    bool manifest(const Path& file, int pos, Manifest& out,
                   const int* expected_ids = nullptr,
                   const std::vector<ImageSpan>* expected_spans = nullptr) {
         std::shared_lock<std::shared_mutex> flk(fs_mu);
@@ -386,7 +422,7 @@ struct PageStore {
     std::vector<int> candidates_unlocked(int low,int high) {
         std::vector<int> positions;
         std::error_code ec;
-        for (auto& e:fs::directory_iterator(dir,ec)) {
+        for (auto& e:std::filesystem::directory_iterator(dir,ec)) {
             if (e.path().extension()!=".idx") continue;
             long p=strtol(e.path().filename().c_str(),nullptr,10);
             if (p>low && p<=high && p<=524288) positions.push_back(int(p));
@@ -399,7 +435,7 @@ struct PageStore {
         std::shared_lock<std::shared_mutex> flk(fs_mu);
         return candidates_unlocked(low, high);
     }
-    void touch_unlocked(const fs::path& file) const {
+    void touch_unlocked(const Path& file) const {
         struct stat st{};
         if (lstat(file.c_str(),&st)!=0 || !S_ISREG(st.st_mode)) return;
         const std::time_t now=std::time(nullptr);
@@ -407,7 +443,7 @@ struct PageStore {
             uint64_t(now-st.st_mtime)<touch_debounce_sec) return;
         utimensat(AT_FDCWD,file.c_str(),nullptr,AT_SYMLINK_NOFOLLOW);
     }
-    void prune_one(const fs::path& sibling, std::time_t now) const {
+    void prune_one(const Path& sibling, std::time_t now) const {
         // Pin the directory and its existing lock before trusting any metadata.
         // Never create a lock in a directory whose ownership is uncertain.
         int fd=::open(sibling.c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
@@ -468,7 +504,7 @@ struct PageStore {
         if (parent.empty()) return;
         const auto now=std::time(nullptr);
         std::error_code ec;
-        for (const auto& entry:fs::directory_iterator(parent,ec)) {
+        for (const auto& entry:std::filesystem::directory_iterator(parent,ec)) {
             const auto& sibling=entry.path();
             if (sibling!=dir && is_namespace_name(sibling.filename().string()))
                 prune_one(sibling,now);
@@ -479,12 +515,12 @@ struct PageStore {
     void collect() {
         std::unique_lock<std::shared_mutex> flk(fs_mu);
         std::error_code ec;
-        std::vector<std::pair<fs::file_time_type,fs::path>> manifests;
-        for (auto& e:fs::directory_iterator(dir,ec)) {
+        std::vector<std::pair<std::filesystem::file_time_type,Path>> manifests;
+        for (auto& e:std::filesystem::directory_iterator(dir,ec)) {
             if (!cache_filename(e.path().filename().string()) ||
-                !fs::is_regular_file(e.symlink_status(ec))) continue;
+                !std::filesystem::is_regular_file(e.symlink_status(ec))) continue;
             if (e.path().extension()==".idx") manifests.emplace_back(e.last_write_time(ec),e.path());
-            if (e.path().extension()==".tmp" && e.is_regular_file(ec)) fs::remove(e.path(),ec);
+            if (e.path().extension()==".tmp" && e.is_regular_file(ec)) std::filesystem::remove(e.path(),ec);
         }
         std::sort(manifests.rbegin(),manifests.rend());
         uint64_t used=0;
@@ -493,16 +529,16 @@ struct PageStore {
             const auto& file=item.second;
             Manifest m;
             int pos=atoi(file.filename().c_str());
-            if (!manifest_unlocked(file,pos,m)) {fs::remove(file,ec);continue;}
-            std::vector<fs::path> files{state(m.h.state)};
+            if (!manifest_unlocked(file,pos,m)) {std::filesystem::remove(file,ec);continue;}
+            std::vector<Path> files{state(m.h.state)};
             for (auto& d:m.pages) files.push_back(page(d));
             uint64_t extra = index_size(m.h.pos, m.h.image_count);
             for (auto& f:files) if (!keep.count(f.string())) {
-                auto n=fs::file_size(f,ec);
+                auto n=std::filesystem::file_size(f,ec);
                 if (ec || n>cap) {extra=cap+1; break;}
                 extra+=n;
             }
-            if (used+extra>cap) {fs::remove(file,ec);continue;}
+            if (used+extra>cap) {std::filesystem::remove(file,ec);continue;}
             for (auto& f:files) keep.insert(f.string());
             used+=extra;
         }
@@ -510,11 +546,11 @@ struct PageStore {
             if (auto live=it->lock()) { keep.insert(live->begin(),live->end()); ++it; }
             else it=staging.erase(it);
         }
-        for (auto& e:fs::directory_iterator(dir,ec)) {
+        for (auto& e:std::filesystem::directory_iterator(dir,ec)) {
             auto ext=e.path().extension();
             if ((ext==".state" || ext==".kv") && !keep.count(e.path().string()) &&
                 cache_filename(e.path().filename().string()) &&
-                fs::is_regular_file(e.symlink_status(ec))) fs::remove(e.path(),ec);
+                std::filesystem::is_regular_file(e.symlink_status(ec))) std::filesystem::remove(e.path(),ec);
         }
     }
 };

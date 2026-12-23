@@ -1,5 +1,6 @@
 #pragma once
 
+#include "special_tokens.hpp"
 #include "vision.hpp"
 #include <algorithm>
 #include <cstdint>
@@ -8,7 +9,7 @@
 
 namespace q4t {
 
-// Pure-CPU validation & extraction of contiguous <|image_pad|> (248056) spans.
+// Pure-CPU validation & extraction of contiguous <|image_pad|> spans.
 // Throws std::invalid_argument before any slot state is modified.
 inline std::vector<ImageSpan> parse_image_spans(
     const std::vector<int>& tokens,
@@ -21,12 +22,10 @@ inline std::vector<ImageSpan> parse_image_spans(
     if (images.empty()) return {};
 
     for (const auto& img : images) {
-        if (!img.hash || img.grid_t != 1u ||
-            img.grid_h < 2u || img.grid_h > 512u || (img.grid_h % 2u) != 0 ||
-            img.grid_w < 2u || img.grid_w > 512u || (img.grid_w % 2u) != 0)
+        if (!img.hash || img.grid_t != 1u || !is_valid_vision_grid(img.grid_h, img.grid_w))
             throw std::invalid_argument("Invalid vision image metadata");
         const size_t n_patches = size_t(img.grid_h) * img.grid_w;
-        if (!img.patches_u8.empty() && img.patches_u8.size() != n_patches * 768u)
+        if (!img.patches_u8.empty() && img.patches_u8.size() != n_patches * kVisionPatchBytes)
             throw std::invalid_argument("Invalid vision patch buffer size");
     }
 
@@ -35,19 +34,19 @@ inline std::vector<ImageSpan> parse_image_spans(
     size_t i = 0;
     const size_t n = tokens.size();
     for (const auto& img : images) {
-        while (i < n && tokens[i] != 248056) ++i;
+        while (i < n && tokens[i] != tok::image_pad) ++i;
         if (i >= n) throw std::invalid_argument("Image pad count mismatch");
         const uint32_t start = uint32_t(i);
         const uint32_t count = img.num_llm_tokens();
         if (i + count > n) throw std::invalid_argument("Bad image placement");
         for (uint32_t k = 0; k < count; ++k) {
-            if (tokens[i + k] != 248056) throw std::invalid_argument("Bad image placement");
+            if (tokens[i + k] != tok::image_pad) throw std::invalid_argument("Bad image placement");
         }
         spans.push_back(ImageSpan{img.hash, start, img.grid_h, img.grid_w, 0});
         i += count;
     }
     while (i < n) {
-        if (tokens[i] == 248056) throw std::invalid_argument("Image pad count mismatch");
+        if (tokens[i] == tok::image_pad) throw std::invalid_argument("Image pad count mismatch");
         ++i;
     }
     return spans;
@@ -63,13 +62,15 @@ struct MRopePositionTracker {
     int covered_len = 0;
     int dirty_end = 0;
 
+    static inline void write_pos(int* buf, int i, int t, int h, int w) {
+        buf[4 * i + 0] = t;
+        buf[4 * i + 1] = h;
+        buf[4 * i + 2] = w;
+        buf[4 * i + 3] = 0;
+    }
+
     static void fill_identity(int* buf, int from, int to) {
-        for (int i = from; i < to; ++i) {
-            buf[4 * i + 0] = i;
-            buf[4 * i + 1] = i;
-            buf[4 * i + 2] = i;
-            buf[4 * i + 3] = 0;
-        }
+        for (int i = from; i < to; ++i) write_pos(buf, i, i, i, i);
     }
 
     static void fill_full(int* buf, const std::vector<ImageSpan>& spans, int total_len) {
@@ -77,10 +78,7 @@ struct MRopePositionTracker {
         for (const auto& s : spans) {
             const int start = int(s.start);
             while (i < start && i < total_len) {
-                buf[4 * i + 0] = next;
-                buf[4 * i + 1] = next;
-                buf[4 * i + 2] = next;
-                buf[4 * i + 3] = 0;
+                write_pos(buf, i, next, next, next);
                 ++next;
                 ++i;
             }
@@ -89,20 +87,14 @@ struct MRopePositionTracker {
             for (int r = 0; r < h; ++r) {
                 for (int c = 0; c < w; ++c) {
                     if (i >= total_len) break;
-                    buf[4 * i + 0] = next;
-                    buf[4 * i + 1] = next + r;
-                    buf[4 * i + 2] = next + c;
-                    buf[4 * i + 3] = 0;
+                    write_pos(buf, i, next, next + r, next + c);
                     ++i;
                 }
             }
             next += std::max(h, w);
         }
         while (i < total_len) {
-            buf[4 * i + 0] = next;
-            buf[4 * i + 1] = next;
-            buf[4 * i + 2] = next;
-            buf[4 * i + 3] = 0;
+            write_pos(buf, i, next, next, next);
             ++next;
             ++i;
         }
@@ -144,10 +136,7 @@ struct MRopePositionTracker {
                 for (const auto& s : spans) delta_sum += s.mrope_delta();
                 int next = int(int64_t(covered_len) - delta_sum);
                 for (int i = covered_len; i < total_len; ++i) {
-                    buf[4 * i + 0] = next;
-                    buf[4 * i + 1] = next;
-                    buf[4 * i + 2] = next;
-                    buf[4 * i + 3] = 0;
+                    write_pos(buf, i, next, next, next);
                     ++next;
                 }
             }

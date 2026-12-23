@@ -1,97 +1,241 @@
-<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Qwen4 Turbo · 推理监控</title>
 <style>
-*{box-sizing:border-box}body{background:#10191d;color:#ebf0ed;font:15px/1.6 system-ui;margin:auto;max-width:1150px;padding:4vw;font-variant-numeric:tabular-nums}
-header,section{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap}
-small,th,footer,label{color:#9fb4bb;font-weight:400}small{letter-spacing:.16em}
-h1{font-size:clamp(24px,4vw,43px);font-weight:550;margin:.3em 0}
-#state{color:#6ae6c4;border:1px solid #407060;border-radius:40px;padding:6px 16px}
-#cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(155px,1fr));gap:12px}
-article,.box{background:#19282d;padding:20px;border-radius:14px}b{display:block;font-size:26px;letter-spacing:-.02em;font-weight:550}
-.box{margin:18px 0;overflow:auto}table{width:100%;font-size:14px;border-collapse:collapse;white-space:nowrap}
-td,th{text-align:right;border-bottom:1px solid #2d3c40;padding:12px 8px}td:first-child,th:first-child{text-align:left}
-h2{font-weight:550;font-size:18px;margin:0}#graph{display:flex;gap:4px;align-items:end;height:130px;margin:24px 0 10px}
-.bar{display:flex;flex:1;height:100%;flex-direction:column-reverse;gap:2px;max-width:64px}i{background:#6ae6c4;border-radius:3px}
-i.extra{background:#6998ed}.legend{color:#6ae6c4}.blue{color:#89b4ff}footer{font-size:13px}
-.write-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px;margin:16px 0}
-.write-grid>div{border-left:3px solid #6ae6c4;padding-left:16px}.write-grid>div+div{border-color:#6998ed}
-.write-grid b{font-size:30px}.write-grid span{color:#cbd8dc}#warning{color:#ffd082}
+  * { box-sizing: border-box; }
+  body {
+    background: #10191d;
+    color: #ebf0ed;
+    font: 15px/1.6 system-ui;
+    margin: auto;
+    max-width: 1150px;
+    padding: 4vw;
+    font-variant-numeric: tabular-nums;
+  }
+  header, section {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+  small, th, footer, label { color: #9fb4bb; font-weight: 400; }
+  small { letter-spacing: .16em; }
+  h1 { font-size: clamp(24px, 4vw, 43px); font-weight: 550; margin: .3em 0; }
+  #state {
+    color: #6ae6c4;
+    border: 1px solid #407060;
+    border-radius: 40px;
+    padding: 6px 16px;
+  }
+  #cards {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(155px, 1fr));
+    gap: 12px;
+  }
+  article, .box { background: #19282d; padding: 20px; border-radius: 14px; }
+  b { display: block; font-size: 26px; letter-spacing: -.02em; font-weight: 550; }
+  .box { margin: 18px 0; overflow: auto; }
+  table { width: 100%; font-size: 14px; border-collapse: collapse; white-space: nowrap; }
+  td, th { text-align: right; border-bottom: 1px solid #2d3c40; padding: 12px 8px; }
+  td:first-child, th:first-child { text-align: left; }
+  h2 { font-weight: 550; font-size: 18px; margin: 0; }
+  #graph { display: flex; gap: 4px; align-items: end; height: 130px; margin: 24px 0 10px; }
+  .bar {
+    display: flex;
+    flex: 1;
+    height: 100%;
+    flex-direction: column-reverse;
+    gap: 2px;
+    max-width: 64px;
+  }
+  i { background: #6ae6c4; border-radius: 3px; }
+  i.extra { background: #6998ed; }
+  .legend { color: #6ae6c4; }
+  .blue { color: #89b4ff; }
+  footer { font-size: 13px; }
+  .write-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+    gap: 12px;
+    margin: 16px 0;
+  }
+  .write-grid > div { border-left: 3px solid #6ae6c4; padding-left: 16px; }
+  .write-grid > div + div { border-color: #6998ed; }
+  .write-grid b { font-size: 30px; }
+  .write-grid span { color: #cbd8dc; }
+  #warning { color: #ffd082; }
 </style>
-<header><div><small>LOCAL INFERENCE　/　HERMES</small><h1>Qwen4 Turbo</h1></div><span id="state">正在连接</span></header>
+<header>
+  <div><small>LOCAL INFERENCE　/　HERMES</small><h1>Qwen4 Turbo</h1></div>
+  <span id="state">正在连接</span>
+</header>
 <div id="cards"></div>
 <footer id="limits"></footer>
 <div class="box" id="slotBox" hidden>
-<section><h2>会话内存</h2><label id="slotTotals"></label></section>
-<table><thead><tr><th>会话</th><th>已用 / 容量（token）</th><th>KV 分配</th><th>快照</th><th>状态</th></tr></thead>
-<tbody id="slotRows"></tbody></table>
-<footer id="slotInfo"></footer>
+  <section><h2>会话内存</h2><label id="slotTotals"></label></section>
+  <table>
+    <thead><tr><th>会话</th><th>已用 / 容量（token）</th><th>KV 分配</th><th>快照</th><th>状态</th></tr></thead>
+    <tbody id="slotRows"></tbody>
+  </table>
+  <footer id="slotInfo"></footer>
 </div>
 <div class="box">
-<section><h2>写入量</h2><label id="sample"></label></section>
-<div class="write-grid">
-<div><label>今日 · Turbo 缓存</label><b id="cacheToday">—</b><span id="cacheMore"></span></div>
-<div><label>今日 · 整机内置 SSD</label><b id="ssdToday">—</b><span id="ssdMore"></span></div>
+  <section><h2>写入量</h2><label id="sample"></label></section>
+  <div class="write-grid">
+    <div><label>今日 · Turbo 缓存</label><b id="cacheToday">—</b><span id="cacheMore"></span></div>
+    <div><label>今日 · 整机内置 SSD</label><b id="ssdToday">—</b><span id="ssdMore"></span></div>
+  </div>
+  <footer id="policy"></footer>
+  <footer id="smart"></footer>
+  <footer id="warning"></footer>
+  <footer>缓存按应用实际写入的文件字节统计。整机按 SMART 主机写入量统计，包含系统及其他应用。两者不能相加。</footer>
 </div>
-<footer id="policy"></footer><footer id="smart"></footer><footer id="warning"></footer>
-<footer>缓存按应用实际写入的文件字节统计。整机按 SMART 主机写入量统计，包含系统及其他应用。两者不能相加。</footer>
+<div class="box">
+  <section><h2>最近 40 次输入</h2><span><span class="legend">● 已复用</span>　<span class="blue">● 新计算</span></span></section>
+  <div id="graph"></div>
+  <footer id="rate"></footer>
 </div>
-<div class="box"><section><h2>最近 40 次输入</h2><span><span class="legend">● 已复用</span>　<span class="blue">● 新计算</span></span></section><div id="graph"></div><footer id="rate"></footer></div>
-<div class="box"><section><h2>请求明细</h2><label id="totals"></label></section>
-<table><thead><tr><th>请求</th><th>输入</th><th>复用</th><th>输出</th><th>排队</th><th>首 token</th><th title="每段首 token 之后的生成速度，按解码总时间计算">解码 token/s</th><th>总耗时</th><th>计算段数</th></tr></thead><tbody id="rows"></tbody></table></div>
+<div class="box">
+  <section><h2>请求明细</h2><label id="totals"></label></section>
+  <table>
+    <thead><tr><th>请求</th><th>输入</th><th>复用</th><th>输出</th><th>排队</th><th>首 token</th><th title="每段首 token 之后的生成速度，按解码总时间计算">解码 token/s</th><th>总耗时</th><th>计算段数</th></tr></thead>
+    <tbody id="rows"></tbody>
+  </table>
+</div>
 <footer id="detail"></footer>
 <script>
-const el=id=>document.getElementById(id),fmt=n=>n.toLocaleString('zh-CN'),ms=t=>t==null?'—':t>=1000?(t/1000).toFixed(2)+' s':t+' ms';
-function bytes(n){
- for(const [unit,f] of [['TB',1e12],['GB',1e9],['MB',1e6],['KB',1e3]])
-   if(n>=f)return (n/f).toFixed(2)+' '+unit;
- return n+' B';
+const el = id => document.getElementById(id);
+const fmt = n => n.toLocaleString('zh-CN');
+const ms = t => t == null ? '—' : t >= 1000 ? (t / 1000).toFixed(2) + ' s' : t + ' ms';
+const SLOT_LABELS = ['主会话', '辅助会话', '短请求', '图像'];
+let refreshTimer = null;
+
+function bytes(n) {
+  for (const [unit, f] of [['TB', 1e12], ['GB', 1e9], ['MB', 1e6], ['KB', 1e3]]) {
+    if (n >= f) return (n / f).toFixed(2) + ' ' + unit;
+  }
+  return n + ' B';
 }
-function renderSlots(m,timeout){
- const rows=m?.slots||[],gib=n=>(n/2**30).toFixed(2)+' GiB',mib=n=>(n/2**20).toFixed(1)+' MiB';
- el('slotBox').hidden=!rows.length;
- if(!rows.length)return;
- el('slotTotals').textContent='KV '+gib(m.kv_bytes)+'　·　快照 '+gib(m.snapshot_bytes);
- el('slotRows').innerHTML=rows.map(r=>{
-  const label=['主会话','辅助会话','短请求','图像'][r.slot]+(r.packed_bytes?'（压缩）':'');
-  const state=r.idle_seconds==null?'空闲':r.slot===m.active_slot?'最近使用':'闲置 '+fmt(r.idle_seconds)+' 秒';
-  return '<tr>'+[label,fmt(r.tokens)+' / '+fmt(r.capacity_tokens),mib(r.kv_bytes),
-   fmt(r.snapshots)+' 份 · '+mib(r.snapshot_bytes),state].map(x=>'<td>'+x+'</td>').join('')+'</tr>';
- }).join('');
- el('slotInfo').textContent='计分区 '+mib(m.score_bytes)+'　·　快照池 '+mib(m.pool_bytes)+
-  '　·　'+(timeout?'闲置 '+fmt(timeout)+' 秒后检查':'单独回收关闭')+
-  '　·　已回收 '+fmt(m.reclaimed)+' 次（累计释放分配量 '+gib(m.released_bytes)+'）';
+
+function renderSlots(m, timeout) {
+  const rows = m?.slots || [];
+  const gib = n => (n / 2 ** 30).toFixed(2) + ' GiB';
+  const mib = n => (n / 2 ** 20).toFixed(1) + ' MiB';
+  el('slotBox').hidden = !rows.length;
+  if (!rows.length) return;
+  el('slotTotals').textContent = 'KV ' + gib(m.kv_bytes) + '　·　快照 ' + gib(m.snapshot_bytes);
+  el('slotRows').innerHTML = rows.map(r => {
+    const baseLabel = SLOT_LABELS[r.slot] || ('槽位 ' + r.slot);
+    const label = baseLabel + (r.packed_bytes ? '（压缩）' : '');
+    const state = r.idle_seconds == null
+      ? '空闲'
+      : r.slot === m.active_slot ? '最近使用' : '闲置 ' + fmt(r.idle_seconds) + ' 秒';
+    return '<tr>' + [
+      label,
+      fmt(r.tokens) + ' / ' + fmt(r.capacity_tokens),
+      mib(r.kv_bytes),
+      fmt(r.snapshots) + ' 份 · ' + mib(r.snapshot_bytes),
+      state,
+    ].map(x => '<td>' + x + '</td>').join('') + '</tr>';
+  }).join('');
+  el('slotInfo').textContent =
+    '计分区 ' + mib(m.score_bytes) + '　·　快照池 ' + mib(m.pool_bytes) +
+    '　·　' + (timeout ? '闲置 ' + fmt(timeout) + ' 秒后检查' : '单独回收关闭') +
+    '　·　已回收 ' + fmt(m.reclaimed) + ' 次（累计释放分配量 ' + gib(m.released_bytes) + '）';
 }
-function renderWrites(w){
- const c=w.cache,d=w.ssd,alerts=[];
- el('cacheToday').textContent=bytes(c.today_bytes);
- el('cacheMore').textContent='本月 '+bytes(c.month_bytes)+'　·　今日保存 '+fmt(c.today_commits)+' 次';
- el('ssdToday').textContent=d?bytes(d.today_bytes):'暂无采样';
- el('ssdMore').textContent=d?'本月 '+bytes(d.month_bytes)+'　·　累计 '+bytes(d.lifetime_bytes):'等待 SMART 数据';
- el('sample').textContent=d?'SMART 采样于 '+d.sampled.slice(11,19):'';
- el('smart').textContent=d?'今日从 '+d.today_since.slice(11,19)+' 起算　本月从 '+d.month_since.slice(0,16).replace('T',' ')+' 起算　·　寿命消耗估算 '+d.wear_percent+'%':'';
- if(c.incomplete)alerts.push('缓存统计不完整');
- if(d&&(d.warning||d.media_errors))alerts.push('SMART 告警 '+d.warning+'　介质错误 '+d.media_errors);
- el('warning').textContent=alerts.join('　');
+
+function renderWrites(w) {
+  const c = w.cache, d = w.ssd, alerts = [];
+  el('cacheToday').textContent = bytes(c.today_bytes);
+  el('cacheMore').textContent = '本月 ' + bytes(c.month_bytes) + '　·　今日保存 ' + fmt(c.today_commits) + ' 次';
+  el('ssdToday').textContent = d ? bytes(d.today_bytes) : '暂无采样';
+  el('ssdMore').textContent = d ? '本月 ' + bytes(d.month_bytes) + '　·　累计 ' + bytes(d.lifetime_bytes) : '等待 SMART 数据';
+  el('sample').textContent = d ? 'SMART 采样于 ' + d.sampled.slice(11, 19) : '';
+  el('smart').textContent = d
+    ? '今日从 ' + d.today_since.slice(11, 19) + ' 起算　本月从 ' + d.month_since.slice(0, 16).replace('T', ' ') + ' 起算　·　寿命消耗估算 ' + d.wear_percent + '%'
+    : '';
+  if (c.incomplete) alerts.push('缓存统计不完整');
+  if (d && (d.warning || d.media_errors)) alerts.push('SMART 告警 ' + d.warning + '　介质错误 ' + d.media_errors);
+  el('warning').textContent = alerts.join('　');
 }
-async function refresh(){
-try{
- const s=await (await fetch(location.pathname+'/metrics')).json(),data=s.recent;
- el('state').textContent=s.active?'● 正在推理':s.loaded?'● 模型就绪':'○ 已释放模型';
- renderWrites(s.writes);
- el('limits').textContent=s.slot_limits?'主会话 / 辅助会话 / 短请求上限　'+s.slot_limits.map(n=>fmt(n)).join(' / ')+' token（含输出预算）':'';
- const p=s.policy;
- renderSlots(s.memory,p.slot_idle_seconds);
- el('policy').textContent=(!p.persist||s.store.enabled===false)?'磁盘缓存关闭':'保存间隔 '+fmt(p.stride)+' token　·　空闲 '+(p.save_seconds/60).toFixed(0)+' 分钟后补存至少 '+fmt(p.idle_stride)+' 个新增 token';
- const cards=[['引擎内存',s.footprint_gib+' GiB'],['磁盘缓存',s.disk_gib+' GiB'],['等待请求',s.queued],['处理完成',s.completed],['让出 GPU',s.yields]];
- el('cards').innerHTML=cards.map(([k,v])=>'<article><label>'+k+'</label><b>'+v+'</b></article>').join('');
- const peak=Math.max(1,...data.map(d=>d.prompt));let count=0,hit=0;
- el('graph').innerHTML=data.map(d=>{count+=d.prompt;hit+=d.cached;return '<div class="bar" title="'+fmt(d.cached)+' / '+fmt(d.prompt)+'"><i style="height:'+100*d.cached/peak+'%"></i><i class="extra" style="height:'+100*(d.prompt-d.cached)/peak+'%"></i></div>'}).join('');
- el('rate').textContent=count?'输入复用率 '+(100*hit/count).toFixed(1)+'%　·　单次最高 '+fmt(peak)+' token':'暂无请求';
- el('totals').textContent='停止词 '+s.stopped+'　异常 '+s.errors+'　取消 '+s.cancelled+'　无效工具组 '+s.invalid_calls;
- el('rows').innerHTML=data.slice().reverse().map((d,i)=>'<tr>'+[d.cancelled?'已取消':d.stopped?'停止词':i?'前 '+i+' 次':'最近',fmt(d.prompt),fmt(d.cached),fmt(d.generated),ms(d.queue_ms),ms(d.first_ms),d.decode_tps==null?'—':d.decode_tps.toFixed(1),ms(d.total_ms),d.slices].map(v=>'<td>'+v+'</td>').join('')+'</tr>').join('');
- el('detail').textContent='仅本机　·　刷新于 '+new Date().toLocaleTimeString()+'　·　磁盘恢复 '+fmt(s.store.restored_tokens||0)+' token　·　缓存异常 '+(s.store.errors||0)+'　·　内存取自最近一次引擎报告';
-}catch{el('state').textContent='连接中断，将重试'}
-setTimeout(refresh,2500)}
-refresh()
-</script></html>
+
+function scheduleNext() {
+  clearTimeout(refreshTimer);
+  refreshTimer = null;
+  if (!document.hidden) {
+    refreshTimer = setTimeout(refresh, 2500);
+  }
+}
+
+async function refresh() {
+  clearTimeout(refreshTimer);
+  refreshTimer = null;
+  try {
+    const res = await fetch(location.pathname + '/metrics');
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const s = await res.json(), data = s.recent;
+    el('state').textContent = s.active ? '● 正在推理' : s.loaded ? '● 模型就绪' : '○ 已释放模型';
+    renderWrites(s.writes);
+    el('limits').textContent = s.slot_limits
+      ? '主会话 / 辅助会话 / 短请求上限　' + s.slot_limits.map(n => fmt(n)).join(' / ') + ' token（含输出预算）'
+      : '';
+    const p = s.policy;
+    renderSlots(s.memory, p.slot_idle_seconds);
+    el('policy').textContent = (!p.persist || s.store.enabled === false)
+      ? '磁盘缓存关闭'
+      : '保存间隔 ' + fmt(p.stride) + ' token　·　空闲 ' + (p.save_seconds / 60).toFixed(0) + ' 分钟后补存至少 ' + fmt(p.idle_stride) + ' 个新增 token';
+    const cards = [
+      ['引擎内存', s.footprint_gib + ' GiB'],
+      ['磁盘缓存', s.disk_gib + ' GiB'],
+      ['等待请求', s.queued],
+      ['处理完成', s.completed],
+      ['让出 GPU', s.yields],
+    ];
+    el('cards').innerHTML = cards.map(([k, v]) => '<article><label>' + k + '</label><b>' + v + '</b></article>').join('');
+    const peak = Math.max(1, ...data.map(d => d.prompt));
+    let count = 0, hit = 0;
+    el('graph').innerHTML = data.map(d => {
+      count += d.prompt;
+      hit += d.cached;
+      return '<div class="bar" title="' + fmt(d.cached) + ' / ' + fmt(d.prompt) + '"><i style="height:' + (100 * d.cached / peak) + '%"></i><i class="extra" style="height:' + (100 * (d.prompt - d.cached) / peak) + '%"></i></div>';
+    }).join('');
+    el('rate').textContent = count
+      ? '输入复用率 ' + (100 * hit / count).toFixed(1) + '%　·　单次最高 ' + fmt(peak) + ' token'
+      : '暂无请求';
+    el('totals').textContent = '停止词 ' + s.stopped + '　异常 ' + s.errors + '　取消 ' + s.cancelled + '　无效工具组 ' + s.invalid_calls;
+    el('rows').innerHTML = data.slice().reverse().map((d, i) => '<tr>' + [
+      d.cancelled ? '已取消' : d.stopped ? '停止词' : i ? '前 ' + i + ' 次' : '最近',
+      fmt(d.prompt),
+      fmt(d.cached),
+      fmt(d.generated),
+      ms(d.queue_ms),
+      ms(d.first_ms),
+      d.decode_tps == null ? '—' : d.decode_tps.toFixed(1),
+      ms(d.total_ms),
+      d.slices,
+    ].map(v => '<td>' + v + '</td>').join('') + '</tr>').join('');
+    el('detail').textContent =
+      '仅本机　·　刷新于 ' + new Date().toLocaleTimeString() +
+      '　·　磁盘恢复 ' + fmt(s.store.restored_tokens || 0) + ' token　·　缓存异常 ' + (s.store.errors || 0) +
+      '　·　内存取自最近一次引擎报告';
+  } catch {
+    el('state').textContent = '连接中断，将重试';
+  }
+  scheduleNext();
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    clearTimeout(refreshTimer);
+    refreshTimer = null;
+  } else {
+    refresh();
+  }
+});
+
+refresh();
+</script>
+</html>

@@ -6,12 +6,16 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from threading import Condition
 import tempfile
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from config import WorkerConfig
 import inference_log as il
-from runtime import Job, Worker
+from native_client import NativeClient, parse_done_frame, parse_idle_frame, parse_store_frame
+import perf_report as pr
+from runtime import Job, SlotMemory, Worker
 
 
 def read_rows(root):
@@ -78,11 +82,12 @@ def test_multislice_resume_store_deltas_and_vision():
 
             pipe = BytesIO()
             worker = object.__new__(Worker)
-            worker.proc = Mock(stdin=pipe)
-            worker.proc.poll.side_effect = [1, None]  # Cold on slice 1, warm on slice 2
+            worker.client = NativeClient()
+            worker.client.proc = Mock(stdin=pipe)
+            worker.client.proc.poll.side_effect = [1, None]  # Cold on slice 1, warm on slice 2
             worker.start = Mock()
             worker.interrupt = Mock()
-            worker.queue = Mock()
+            worker.queue = Mock(cv=Condition())
             worker.queue.yield_to_waiter.side_effect = [True, False]
             worker.completed = worker.stops = worker.cancels = worker.errors = 0
             worker.recent = []
@@ -96,22 +101,31 @@ def test_multislice_resume_store_deltas_and_vision():
                 pipe.seek(0)
                 pipe.truncate()
                 if slice_idx == 1:
-                    worker.store = dict(enabled=True, written_bytes=5000, restored_tokens=202, errors=0)
+                    yield 'STORE {"enabled":true,"written_bytes":5000,"restored_tokens":202,"errors":0}'
                     yield "SLOT 0"
                     yield "TOK 1"
                     yield "TOK 2"
                     yield "TOK 3"
                     check()
-                    yield "PERF1 2 1 5 2 0 0 18.0 2.0 10.0 0.5 42.5"
-                    yield "DONE 2 25.0 30.0 2.0 33.40"
+                    yield (
+                        'PERF {"prefill_tokens":2,"steps":1,"draft_proposed":5,"draft_accepted":2,'
+                        '"lookup_proposed":0,"lookup_accepted":0,"prefill_gpu_ms":18.0,'
+                        '"draft_gpu_ms":2.0,"verify_gpu_ms":10.0,"rollback_gpu_ms":0.5,"vision_ms":42.5}'
+                    )
+                    yield 'DONE {"cached_tokens":2,"prefill_ms":25.0,"decode_ms":30.0,"avg_accept_len":2.0,"footprint_gib":33.40}'
                 else:
-                    worker.store = dict(enabled=True, written_bytes=5500, restored_tokens=202, errors=1)
+                    yield 'STORE {"enabled":true,"written_bytes":5500,"restored_tokens":202,"errors":1}'
                     yield "SLOT 0"
                     yield "TOK 4"
                     yield "TOK 5"
                     yield "TOK 6"
-                    yield "PERF1 1 1 5 2 0 0 4.0 2.0 11.0 0.4 0.0"
-                    yield "DONE 6 12.0 20.0 2.0 32.80"
+                    yield (
+                        'PERF {"prefill_tokens":1,"steps":1,"draft_proposed":5,"draft_accepted":2,'
+                        '"lookup_proposed":0,"lookup_accepted":0,"prefill_gpu_ms":4.0,'
+                        '"draft_gpu_ms":2.0,"verify_gpu_ms":11.0,"rollback_gpu_ms":0.4,'
+                        '"vision_ms":0.0}'
+                    )
+                    yield 'DONE {"cached_tokens":6,"prefill_ms":12.0,"decode_ms":20.0,"avg_accept_len":2.0,"footprint_gib":32.80}'
 
             worker.lines = lines
             ticks = iter([10.0, 11.5, 11.55, 11.6, 11.7, 11.75, 11.8, 11.9, 12.0, 12.1])
@@ -220,12 +234,12 @@ def test_streaming_visible_ttft_and_retry_cache_rate():
             ssd_errors=0,
         ),
     ]
-    s = il.summary(rows)
+    s = pr.summary(rows)
     assert s["visible_p95"] == 85.0
     assert s["model_p50"] == 80.0
     assert s["model_p95"] == 150.0
     assert s["cache_pct"] == 0.0
-    res = il.resource_summary(rows)
+    res = pr.resource_summary(rows)
     assert res["cold_starts"] == 1 and res["max_load_ms"] == 2000.0
     assert res["peak_memory_gib"] == 32.5
     assert res["lookup_pct"] == 80.0
@@ -297,9 +311,9 @@ def test_reverse_tail_retention_and_offline_status_cli():
 
             assert not (root / f"inference-{old_day}.jsonl").exists()
             assert (root / f"inference-{today}.jsonl").exists()
-            tail = il.recent_tail(720, 2)
+            tail = pr.recent_tail(720, 2)
             assert [r["context_tokens"] for r in tail] == [101, 102]
-            tail4 = il.recent_tail(720, 4)
+            tail4 = pr.recent_tail(720, 4)
             assert [r["context_tokens"] for r in tail4] == [512, 100, 101, 102]
 
         # Run status.py --perf and --last with NO ~/.hermes/qwen-turbo.key
@@ -391,8 +405,8 @@ def test_request_clocks_and_speculation():
         assert r["decode_tokens"] == 9 and r["decode_tps"] == 150
         assert r["tokens_per_step"] == 3 and r["draft_acceptance"] == 0.4
         assert r["lookup_acceptance"] == round(2/7, 4)
-        assert r["prefill_tps"] == 500 and il.summary([r])["prefill"] == 500
-        assert il.summary([r])["ttft_p95"] == 1500
+        assert r["prefill_tps"] == 500 and pr.summary([r])["prefill"] == 500
+        assert pr.summary([r])["ttft_p95"] == 1500
 
 
 def test_missing_counters_and_tail_boundaries():
@@ -405,7 +419,7 @@ def test_missing_counters_and_tail_boundaries():
             assert row["perf_complete"] is False
             assert row["draft_acceptance"] is None and row["decode_tps"] == 40
         data = [b"first", b"a"*65539, b"last"]
-        assert list(il._reverse_lines(BytesIO(b"\n".join(data)))) == data[::-1]
+        assert list(pr._reverse_lines(BytesIO(b"\n".join(data)))) == data[::-1]
         path, = Path(tmp).glob("*.jsonl")
         assert path.stat().st_mode & 0o077 == 0
 
@@ -449,8 +463,8 @@ def test_ssd_restore_timing_separation():
         assert r_ssd["ssd_restore_ms"] == 4000.0
         assert r_ssd["prefill_active_ms"] == 200.0
         assert r_ssd["prefill_tps"] == 5000.0
-        assert il.summary([r_ssd])["prefill"] == 5000.0
-        res = il.resource_summary([r_ssd, r_old])
+        assert pr.summary([r_ssd])["prefill"] == 5000.0
+        res = pr.resource_summary([r_ssd, r_old])
         assert res["ssd_restored_tokens"] == 700000
         assert res["ssd_restore_ms"] == 4000.0
         assert res["ssd_restore_tps"] == 50000.0
@@ -462,7 +476,7 @@ def test_ssd_restore_timing_separation():
 
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            il.report(24)
+            pr.report(24)
         out = buf.getvalue()
         assert "SSD恢复 700,000 tok (4000.0 ms, 50,000 tok/s)" in out
 
@@ -507,6 +521,122 @@ def test_vision_perf1_counters():
         assert r_bad["perf_complete"] is False
 
 
+def test_json_control_frames_and_worker_config():
+    assert parse_store_frame('{"enabled":true,"written_bytes":128,"restored_tokens":64,"errors":0}') == {
+        "enabled": True,
+        "written_bytes": 128,
+        "restored_tokens": 64,
+        "errors": 0,
+    }
+    assert parse_idle_frame('{"footprint_gib":31.25,"ok":false}') == (31.25, False)
+    done = parse_done_frame('{"cached_tokens":10,"prefill_ms":12.5,"decode_ms":20.0,"avg_accept_len":2.5,"footprint_gib":31.2}')
+    assert done["cached_tokens"] == 10 and done["footprint_gib"] == 31.2
+
+    with tempfile.TemporaryDirectory() as tmp:
+        with patch.dict(
+            os.environ,
+            {
+                "Q4_CACHE_DIR": tmp,
+                "Q4_CACHE_MIN": "512",
+                "Q4_CACHE_STRIDE": "1024",
+                "Q4_IDLE_STRIDE": "256",
+                "Q4_IDLE_INT8": "1",
+                "Q4_PERF_DIR": tmp,
+            },
+            clear=False,
+        ):
+            cfg = WorkerConfig.from_env()
+            assert cfg.cache_dir == Path(tmp)
+            assert cfg.cold_int8 is True
+            assert cfg.cache_min == 512 and cfg.cache_stride == 1024 and cfg.idle_stride == 256
+            env = cfg.subprocess_env(262144, cfg.state_dir)
+            assert env["Q4_PERF_STATS"] == "1" and env["Q4_SLOT_METRICS"] == "1"
+            assert env["Q4_SECONDARY_LIMIT"] == "262144"
+
+            il._cleaned = None
+            t = il.Trace("Qwen4-test")
+            t.segment(
+                dict(
+                    prefill_tokens=100,
+                    steps=2,
+                    draft_proposed=10,
+                    draft_accepted=8,
+                    lookup_proposed=4,
+                    lookup_accepted=3,
+                    prefill_gpu_ms=10.0,
+                    draft_gpu_ms=2.0,
+                    verify_gpu_ms=12.0,
+                    rollback_gpu_ms=0.5,
+                    vision_ms=30.0,
+                    ssd_restore_ms=20.0,
+                    images_total=2,
+                    images_skipped_by_kv=1,
+                    vision_encoder_calls=1,
+                    vision_lru_hits=0,
+                    vision_gpu_encodes=1,
+                ),
+                100.0,
+                50.0,
+                5,
+                32.5,
+            )
+            t.finish()
+
+            t_null = il.Trace("Qwen4-test")
+            t_null.segment(
+                dict(
+                    prefill_tokens=10,
+                    steps=1,
+                    draft_proposed=4,
+                    draft_accepted=2,
+                    lookup_proposed=0,
+                    lookup_accepted=0,
+                    prefill_gpu_ms=None,
+                    draft_gpu_ms=1.0,
+                    verify_gpu_ms=2.0,
+                    rollback_gpu_ms=0.1,
+                ),
+                10.0,
+                20.0,
+                2,
+                31.0,
+            )
+            t_null.finish()
+
+            rows = read_rows(tmp)
+            assert rows[0]["perf_complete"] is True and rows[0]["prefill_tps"] == 2000.0
+            assert rows[1]["perf_complete"] is False and rows[1]["prefill_gpu_ms"] == 0.0
+
+            # Explicit MEMORY/STORE handling in _run_slice updates slot_memory and trace without lines() side effects.
+            w = Worker.__new__(Worker)
+            w.client = NativeClient()
+            w.client.proc = Mock(stdin=BytesIO(), poll=lambda: None)
+            w.start = Mock()
+            w.store = {}
+            w.slot_memory = SlotMemory()
+            w.queue = Mock(cv=Condition())
+            w.completed = w.stops = w.cancels = w.errors = 0
+            w.recent = []
+            tr = il.Trace("Qwen4-test")
+            job = Job([1, 2, 3], 4, False, 0.0)
+            job.trace = tr
+            tr.jobs.append(job)
+            mem_json = '{"active_slot":0,"score_bytes":1024,"pool_bytes":0,"slots":[{"slot":0,"tokens":3,"capacity_tokens":16,"kv_bytes":64,"packed_bytes":0,"snapshots":1,"snapshot_bytes":16,"transient":false}]}'
+            w.lines = lambda heartbeat, check: iter([
+                "SLOT 0",
+                "TOK 7",
+                "MEMORY " + mem_json,
+                'STORE {"enabled":true,"written_bytes":2048,"restored_tokens":0,"errors":0}',
+                'PERF {"prefill_tokens":3,"steps":1,"draft_proposed":2,"draft_accepted":1,"lookup_proposed":0,"lookup_accepted":0,"prefill_gpu_ms":4.0,"draft_gpu_ms":1.0,"verify_gpu_ms":2.0,"rollback_gpu_ms":0.2,"vision_ms":0.0,"ssd_restore_ms":0.0,"images_total":0,"images_skipped_by_kv":0,"vision_encoder_calls":0,"vision_lru_hits":0,"vision_gpu_encodes":0}',
+                'DONE {"cached_tokens":0,"prefill_ms":5.0,"decode_ms":2.0,"avg_accept_len":1.0,"footprint_gib":31.50}',
+            ])
+            assert list(w.generate(job, [1, 2, 3], 4, lambda: None)) == [7]
+            assert w.store["written_bytes"] == 2048
+            assert w.mem == 31.50
+            assert 0 in w.slot_memory.used
+            assert tr.row["slot_memory"]["active_slot"] == 0
+
+
 if __name__ == "__main__":
     test_request_clocks_and_speculation()
     test_missing_counters_and_tail_boundaries()
@@ -517,4 +647,5 @@ if __name__ == "__main__":
     test_agent_api_handler_tracing()
     test_ssd_restore_timing_separation()
     test_vision_perf1_counters()
+    test_json_control_frames_and_worker_config()
     print("All inference_log and status CLI tests passed")

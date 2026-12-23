@@ -198,7 +198,7 @@ def test_direct_worker_protocol_and_vision_lru():
             out2 = cmd(f"S 1 0 0 1 0 -1 {prompt} 101")
             assert any(l == "SLOT 0" for l in out2), out2
             done2 = next(l for l in out2 if l.startswith("DONE "))
-            cached2 = int(done2.split()[1])
+            cached2 = json.loads(done2[5:])["cached_tokens"]
             assert cached2 >= 1200, (cached2, out2)
 
             # Vision LRU grid-key checks + 0-byte metadata-only skip & MISSING_IMAGE_DATA isolation
@@ -213,14 +213,13 @@ def test_direct_worker_protocol_and_vision_lru():
                     assert any(expect_err in l for l in out), (expect_err, out)
                     return None
                 assert not any(l.startswith("ERR ") for l in out), out
-                perf = next(l for l in out if l.startswith("PERF1 ")).split()
-                assert len(perf) == 18, perf  # "PERF1" + 17 fields
+                perf = json.loads(next(l for l in out if l.startswith("PERF "))[5:])
                 return {
-                    "images_total": int(perf[13]),
-                    "images_skipped": int(perf[14]),
-                    "calls": int(perf[15]),
-                    "lru_hits": int(perf[16]),
-                    "gpu_encodes": int(perf[17]),
+                    "images_total": perf["images_total"],
+                    "images_skipped": perf["images_skipped_by_kv"],
+                    "calls": perf["vision_encoder_calls"],
+                    "lru_hits": perf["vision_lru_hits"],
+                    "gpu_encodes": perf["vision_gpu_encodes"],
                 }
 
             h = 0xCAFEBABE12345678

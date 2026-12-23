@@ -405,24 +405,20 @@ kernel void df_ctx_kv_rope_store(
     uint pos = kv_offset + s;
     uint slot = pos & (window - 1u); // window == 2048 (power of 2!)
 
-    threadgroup float buf[128];
     device const float* ksrc = ctx_kv + s * 512u + h * 128u;
     float v0 = ksrc[tid], v1 = ksrc[tid + 64u];
-    buf[tid] = v0; buf[tid + 64u] = v1;
     float sq = simd_sum(v0 * v0 + v1 * v1);
     threadgroup float sg_s[2];
     if ((tid & 31u) == 0u) sg_s[tid >> 5] = sq;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float inv = rsqrt((sg_s[0] + sg_s[1]) * (1.0f / 128.0f) + eps);
-    buf[tid]       = v0 * inv * float(k_norm[tid]);
-    buf[tid + 64u] = v1 * inv * float(k_norm[tid + 64u]);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float x0 = v0 * inv * float(k_norm[tid]);
+    float x1 = v1 * inv * float(k_norm[tid + 64u]);
 
     // Full 128-dim NeoX RoPE (split-half: tid pairs with tid + 64!)
     float freq = pow(10000000.0f, -float(2u * tid) / 128.0f);
     float ang = float(pos) * freq;
     float c = cos(ang), sn = sin(ang);
-    float x0 = buf[tid], x1 = buf[tid + 64u];
     device bfloat* kdst = K_cache + (h * window + slot) * 128u;
     kdst[tid]       = bfloat(x0 * c - x1 * sn);
     kdst[tid + 64u] = bfloat(x1 * c + x0 * sn);
@@ -485,95 +481,7 @@ kernel void df_prop_qkv_rope(
 }
 
 // ============================================================================
-// 7. DFlash2 Sliding-Window GQA Attention (16 Q, 2 KV, head_dim=128)
-//    Attends over C cached context tokens + L proposal tokens (non-causal or causal)
-//    Grid: (16, L, 1), TG: (256, 1, 1) (8 simdgroups cooperatively reduce KV!)
-// ============================================================================
-kernel void df_gqa_attention(
-    device const float* Q [[buffer(0)]],           // [L, 16, 128]
-    device const bfloat* K_cache [[buffer(1)]],    // [2, 2048, 128]
-    device const bfloat* V_cache [[buffer(2)]],    // [2, 2048, 128]
-    device const bfloat* PK [[buffer(3)]],         // [2, L, 128]
-    device const bfloat* PV [[buffer(4)]],         // [2, L, 128]
-    device float* attn_out [[buffer(5)]],          // [L, 2048]
-    constant uint& new_offset [[buffer(6)]],       // total ctx tokens ever stored
-    constant uint& L [[buffer(7)]],                // 8
-    constant uint& window [[buffer(8)]],           // 2048
-    constant uint& is_causal [[buffer(9)]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint2 tg [[threadgroup_position_in_grid]]      // x: qh(0..15), y: t(0..L-1)
-) {
-    uint qh = tg.x, t = tg.y, kvh = qh >> 3;
-    constexpr float scale = 1.0f / 11.313708498984761f; // 1 / sqrt(128)
-    uint d_off = lane * 4u;
-    device const float* qp = Q + (t * 16u + qh) * 128u + d_off;
-    float4 qv = *(device const float4*)(qp) * scale;
-
-    float4 ov = float4(0.0f);
-    float max_s = -3.4028234e38f;
-    float sum_e = 0.0f;
-
-    uint ctx_len = min(new_offset, window - 1u);
-    uint ctx_start = new_offset - ctx_len;
-    uint prop_lim = is_causal ? (t + 1u) : L;
-    // Sliding window check if causal: query at pos (new_offset + t) attends to >= (new_offset + t + 1 - window)
-    uint min_ctx_idx = 0u;
-    if (is_causal && (ctx_len + t + 1u) > window) min_ctx_idx = (ctx_len + t + 1u) - window;
-
-    device const bfloat* Kbase = K_cache + kvh * window * 128u;
-    device const bfloat* Vbase = V_cache + kvh * window * 128u;
-    device const bfloat* PKbase = PK + kvh * L * 128u;
-    device const bfloat* PVbase = PV + kvh * L * 128u;
-
-    uint total_kv = (ctx_len - min_ctx_idx) + prop_lim;
-    for (uint i = sg; i < total_kv; i += 8u) {
-        device const bfloat* kp;
-        device const bfloat* vp;
-        uint c_avail = ctx_len - min_ctx_idx;
-        if (i < c_avail) {
-            uint slot = (ctx_start + min_ctx_idx + i) & (window - 1u);
-            kp = Kbase + slot * 128u + d_off;
-            vp = Vbase + slot * 128u + d_off;
-        } else {
-            uint pi = i - c_avail;
-            kp = PKbase + pi * 128u + d_off;
-            vp = PVbase + pi * 128u + d_off;
-        }
-        float4 kv = float4(float(kp[0]), float(kp[1]), float(kp[2]), float(kp[3]));
-        float sc = simd_sum(dot(qv, kv));
-        float nmax = max(max_s, sc);
-        float fac = fast::exp(max_s - nmax);
-        float es = fast::exp(sc - nmax);
-        max_s = nmax;
-        sum_e = sum_e * fac + es;
-        float4 vv = float4(float(vp[0]), float(vp[1]), float(vp[2]), float(vp[3]));
-        ov = ov * fac + vv * es;
-    }
-
-    threadgroup float tg_max[8];
-    threadgroup float tg_sum[8];
-    threadgroup float tg_out[8][128];
-    if (lane == 0u) { tg_max[sg] = max_s; tg_sum[sg] = sum_e; }
-    *(threadgroup float4*)(&tg_out[sg][d_off]) = ov;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    uint tid = sg * 32u + lane;
-    if (tid < 128u) {
-        float gmax = tg_max[0];
-        for (uint s = 1u; s < 8u; ++s) gmax = max(gmax, tg_max[s]);
-        float gsum = 0.0f, gval = 0.0f;
-        for (uint s = 0u; s < 8u; ++s) {
-            float f = fast::exp(tg_max[s] - gmax);
-            gsum += tg_sum[s] * f;
-            gval += tg_out[s][tid] * f;
-        }
-        attn_out[t * 2048u + qh * 128u + tid] = (gsum > 0.0f) ? (gval / gsum) : 0.0f;
-    }
-}
-
-// ============================================================================
-// 8. Project 32 vocabulary rows per group, then select 16 candidates per
+// 7. Project 32 vocabulary rows per group, then select 16 candidates per
 // partition. Separate dispatches keep the SIMD groups doing matrix work
 // from waiting on a serial selection after every tile.
 // ============================================================================
@@ -642,7 +550,7 @@ kernel void df_lm_head_top16_stage1(
     constant uint& use_rows [[buffer(5)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
-    uint tg_x = gid.x, tid = gid.y;
+    uint part = gid.x, tok = gid.y;
     float tv[16];
     int   ti[16];
     for (uint k = 0; k < 16u; ++k) { tv[k] = -3.4028234e38f; ti[k] = 0; }
@@ -650,11 +558,11 @@ kernel void df_lm_head_top16_stage1(
     uint  min_p = 0u;
 
     uint total_blks = (V + 31u) / 32u;
-    uint b_start = (tg_x * total_blks) / 1024u;
-    uint b_end   = ((tg_x + 1u) * total_blks) / 1024u;
+    uint b_start = (part * total_blks) / 1024u;
+    uint b_end   = ((part + 1u) * total_blks) / 1024u;
 
     for (uint vid = b_start * 32u; vid < min(V, b_end * 32u); ++vid) {
-        float val = logits[tid * V + vid];
+        float val = logits[tok * V + vid];
         if (val > min_v) {
             tv[min_p] = val;
             ti[min_p] = int(use_rows ? rows[vid] : vid);
@@ -665,8 +573,8 @@ kernel void df_lm_head_top16_stage1(
             min_v = nm; min_p = np;
         }
     }
-    device float* pv = part_val + (tid * 1024u + tg_x) * 16u;
-    device int*   pi = part_idx + (tid * 1024u + tg_x) * 16u;
+    device float* pv = part_val + (tok * 1024u + part) * 16u;
+    device int*   pi = part_idx + (tok * 1024u + part) * 16u;
     for (uint k = 0; k < 16u; ++k) { pv[k] = tv[k]; pi[k] = ti[k]; }
 }
 
@@ -741,7 +649,7 @@ kernel void df_candidate_selector(
     device const int* cands [[buffer(2)]],          // [7, 16]
     device const bfloat* pred_cb [[buffer(3)]],     // [248320, 256]
     device const bfloat* succ_cb [[buffer(4)]],     // [248320, 256]
-    device int* out_draft [[buffer(5)]],            // [7]
+    device int* out_draft [[buffer(5)]],            // DraftOutput: [0..7]=int32 tokens, [8..15]=as_type<int>(float cost)
     constant int& anchor_tok [[buffer(6)]],
     constant uint& prop_len [[buffer(7)]],          // 7
     uint tid [[thread_index_in_threadgroup]]        // 0..255

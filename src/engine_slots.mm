@@ -1,0 +1,484 @@
+#include "engine_impl.hpp"
+
+namespace q4t {
+
+void Qwen4Engine::Impl::ensure_kv_pages(int needed_tokens) {
+    for (auto& lc : current().kv) {
+        const uint32_t new_pages = kv::pages(lc.cap_pages, needed_tokens, policy.limit(active));
+        if (new_pages == lc.cap_pages) continue;
+        // Drain temporary Metal references before growing the next layer.
+        @autoreleasepool {
+            id<MTLBuffer> nk    = alloc_buf(size_t(new_pages) * K_PAGE_BYTES);
+            id<MTLBuffer> nv    = alloc_buf(size_t(new_pages) * K_PAGE_BYTES);
+            id<MTLBuffer> nik   = alloc_buf(size_t(new_pages) * IK_PAGE_BYTES);
+            id<MTLBuffer> niblk = alloc_buf(size_t(new_pages) * IBLK_PAGE_BYTES);
+            const size_t copy_pages = std::min(
+                uint32_t((cur_pos + int(QSA_PAGE_TOKENS) - 1) / int(QSA_PAGE_TOKENS) + 1), lc.cap_pages);
+            if (copy_pages > 0 && lc.k_cache) {
+                parallel_copy(nk.contents,    lc.k_cache.contents,    copy_pages * K_PAGE_BYTES);
+                parallel_copy(nv.contents,    lc.v_cache.contents,    copy_pages * K_PAGE_BYTES);
+                parallel_copy(nik.contents,   lc.ik_cache.contents,   copy_pages * IK_PAGE_BYTES);
+                parallel_copy(niblk.contents, lc.iblk_cache.contents, copy_pages * IBLK_PAGE_BYTES);
+            }
+            lc.k_cache = nk; lc.v_cache = nv; lc.ik_cache = nik; lc.iblk_cache = niblk;
+            lc.cap_pages = new_pages;
+        }
+    }
+    const uint32_t new_blocks = kv::score_blocks(qsa_scores_cap_blocks, needed_tokens, policy.limit(active));
+    if (new_blocks > qsa_scores_cap_blocks) {
+        scratch.qsa_scores = alloc_buf(max_rows * size_t(new_blocks) * sizeof(uint16_t));
+        qsa_scores_cap_blocks = new_blocks;
+    }
+}
+
+void Qwen4Engine::Impl::invalidate_current_branch() {
+    auto& branch = current();
+    // A failed restore can fall back to prefill within this same request.
+    const bool transient = branch.transient;
+    const int anchor = branch.prompt_anchor;
+    discard(branch);
+    branch.transient = transient;
+    branch.prompt_anchor = anchor;
+    branch.kv.resize(qsa_count());
+    pending.clear();
+    cur_pos = 0;
+    dflash_cap_end_pos = -1;
+}
+
+// Ensure K/V buffers are allocated and writable before SSD overwrite,
+// clearing any INT8 cold-packed state left by pack_idle().
+// Callers performing a destructive restore must hold a rollback/invalidation guard.
+void Qwen4Engine::Impl::ensure_writable_kv_pages(int needed_tokens) {
+    const uint32_t new_blocks = kv::score_blocks(qsa_scores_cap_blocks, needed_tokens, policy.limit(active));
+    if (new_blocks > qsa_scores_cap_blocks) {
+        scratch.qsa_scores = alloc_buf(max_rows * size_t(new_blocks) * sizeof(uint16_t));
+        qsa_scores_cap_blocks = new_blocks;
+    }
+    for (auto& lc : current().kv) {
+        const uint32_t new_pages = kv::pages(lc.cap_pages, needed_tokens, policy.limit(active));
+        if (new_pages == lc.cap_pages && lc.k_cache && lc.v_cache && lc.ik_cache && lc.iblk_cache) {
+            lc.cold_k = ColdKV{};
+            lc.cold_v = ColdKV{};
+            continue;
+        }
+        @autoreleasepool {
+            id<MTLBuffer> nk    = alloc_buf(size_t(new_pages) * K_PAGE_BYTES);
+            id<MTLBuffer> nv    = alloc_buf(size_t(new_pages) * K_PAGE_BYTES);
+            id<MTLBuffer> nik   = alloc_buf(size_t(new_pages) * IK_PAGE_BYTES);
+            id<MTLBuffer> niblk = alloc_buf(size_t(new_pages) * IBLK_PAGE_BYTES);
+            lc.cold_k = ColdKV{};
+            lc.cold_v = ColdKV{};
+            lc.k_cache    = nk;
+            lc.v_cache    = nv;
+            lc.ik_cache   = nik;
+            lc.iblk_cache = niblk;
+            lc.cap_pages  = new_pages;
+            lc.built_blocks = 0;
+        }
+    }
+    current().approximate = false;
+}
+
+void Qwen4Engine::Impl::discard(Branch& branch) {
+    store.abandon(branch.lease);
+    branch = Branch{};
+}
+
+void Qwen4Engine::Impl::switch_to(int index) {
+    if (active == index) return;
+    branches[index].kv.resize(qsa_count());
+    active = index;
+    cur_pos = 0; // the shared recurrent buffers still belong to the previous slot
+    dflash_cap_end_pos = -1;
+    pending.clear();
+}
+
+void Qwen4Engine::Impl::apply_plan(const slot::Policy::Selection& sel) {
+    switch_to(sel.source);
+    if (sel.source != sel.destination) {
+        // Only promotion moves ownership. The recurrent state stays valid.
+        discard(branches[sel.destination]);
+        std::swap(branches[sel.source], branches[sel.destination]);
+        active = sel.destination;
+    }
+}
+
+// Invalidate descendants before any writes to the shared prefix.
+int Qwen4Engine::Impl::rewind_branch(const std::vector<int>& tokens, const std::vector<ImageSpan>& req_spans) {
+    auto& branch = current();
+    const int common = slot::common_multimodal_prefix(branch.prefix, branch.images, tokens, req_spans);
+    auto& points = branch.points;
+    while (!points.empty() && points.back().pos > common) {
+        release_snap(std::move(points.back()));
+        points.pop_back();
+    }
+    const int pos = points.empty() ? 0 : points.back().pos;
+    branch.prefix.resize(pos);
+    branch.images = slot::spans_before(branch.images, pos);
+    auto& groups = branch.disk_groups;
+    groups.resize(std::min(groups.size(), size_t(pos / PageStore::group)));
+    if (pos < branch.saved_pos) branch.saved_pos = 0;
+    return pos;
+}
+
+void Qwen4Engine::Impl::pack_idle(Branch& branch) {
+    if (branch.points.empty() || branch.approximate) return;
+    const int pos = branch.points.back().pos;
+    if (pos < 16384) return;
+    // Round only at complete page boundaries. Each page contains two heads.
+    const size_t old = size_t((pos - 8192) / 256) * 256u * 512u;
+    const size_t total = size_t((pos + 255) / 256) * 256u * 512u;
+    for (auto& lc : branch.kv) {
+        if (!lc.k_cache || !lc.v_cache) continue;
+        lc.cold_k.pack(static_cast<const uint16_t*>(lc.k_cache.contents), old, total);
+        lc.k_cache = nil;
+        lc.cold_v.pack(static_cast<const uint16_t*>(lc.v_cache.contents), old, total);
+        lc.v_cache = nil;
+    }
+    branch.approximate = true; // never publish packed data as exact
+}
+
+void Qwen4Engine::Impl::unpack_kv() {
+    for (auto& lc : current().kv) {
+        if (lc.cold_k.codes.empty()) continue;
+        const size_t bytes = size_t(lc.cap_pages) * K_PAGE_BYTES;
+        id<MTLBuffer> nk = alloc_buf(bytes);
+        id<MTLBuffer> nv = alloc_buf(bytes);
+        lc.cold_k.unpack_and_clear(static_cast<uint16_t*>(nk.contents), bytes / 2u);
+        lc.cold_v.unpack_and_clear(static_cast<uint16_t*>(nv.contents), bytes / 2u);
+        lc.k_cache = nk;
+        lc.v_cache = nv;
+    }
+}
+
+void Qwen4Engine::Impl::transfer(Snapshot& point, bool save) {
+    wait_pending_rollback();
+    constexpr size_t ple_floats  = arch::ple_conv_hist_rows * arch::ple_conv_channels;
+    constexpr size_t conv_floats = arch::lin_conv_hist * arch::lin_conv_channels;
+    constexpr size_t ssm_floats  = arch::lin_v_heads * arch::lin_head_dim * arch::lin_head_dim;
+    constexpr size_t lin_stride  = conv_floats + ssm_floats;
+    const size_t nlin = linear.size();
+    const size_t total_floats = ple_floats + nlin * lin_stride;
+    if (save) point.states.resize_uninit(total_floats);
+    float* base = point.states.data();
+    if (save) std::memcpy(base, ple_conv_state.contents, ple_floats * sizeof(float));
+    else      std::memcpy(ple_conv_state.contents, base, ple_floats * sizeof(float));
+
+    LinearCache* caches_ptr = linear.data();
+    dispatch_apply(nlin, DISPATCH_APPLY_AUTO, ^(size_t k) {
+        auto& lc = caches_ptr[k];
+        float* dst = base + ple_floats + k * lin_stride;
+        void* conv_p = lc.conv_state[lc.conv_ping].contents;
+        void* ssm_p  = lc.ssm_state[lc.ssm_ping].contents;
+        if (save) {
+            std::memcpy(dst, conv_p, conv_floats * sizeof(float));
+            std::memcpy(dst + conv_floats, ssm_p, ssm_floats * sizeof(float));
+        } else {
+            std::memcpy(conv_p, dst, conv_floats * sizeof(float));
+            std::memcpy(ssm_p, dst + conv_floats, ssm_floats * sizeof(float));
+        }
+    });
+    if (!save) {
+        for (auto& lc : current().kv) lc.built_blocks = uint32_t(point.pos / 4);
+    }
+    if (save) std::copy_n(ple_tok_hist, 2, point.hist);
+    else      std::copy_n(point.hist, 2, ple_tok_hist);
+}
+
+// Keep the newest completed turn boundaries in the existing budget.
+// Never evict this frame's anchor/input. When a short slot runs out of
+// space, sacrifice the oldest boundary first. A mismatch still invalidates
+// every descendant before any KV rows are overwritten.
+std::deque<Qwen4Engine::Impl::Snapshot>::iterator Qwen4Engine::Impl::eviction_candidate() {
+    auto& points = current().points;
+    auto oldest = points.end();
+    for (auto it = points.begin(); it != points.end(); ++it) {
+        if (it->pos == current().prompt_anchor || it->pos == input_end) continue;
+        if (!it->turn_boundary) return it;
+        if (oldest == points.end()) oldest = it;
+    }
+    return oldest;
+}
+
+void Qwen4Engine::Impl::checkpoint_capture() {
+    const auto* data = static_cast<const float*>(scratch.dflash_cap.contents);
+    const int keep = std::min(2047, last_dflash_cap_len);
+    checkpoint_from(data + size_t(last_dflash_cap_len - keep) * row, size_t(keep) * row);
+}
+
+void Qwen4Engine::Impl::checkpoint_from(const float* recent_data, size_t recent_total_floats) {
+    wait_pending_rollback();
+    auto& points = current().points;
+    if (cur_pos != int(current().prefix.size())) throw std::logic_error("Prefix state mismatch");
+    const size_t wanted = size_t(std::min(2047, cur_pos)) * row;
+    const size_t recent = std::min(wanted, recent_total_floats);
+    // Recycle the victim immediately unless we still need its draft tail.
+    auto drop = points.size() >= slot::snapshot_limits[active] ? eviction_candidate() : points.end();
+    Snapshot s;
+    if (drop != points.end() && drop + 1 != points.end() && snap_pool.empty()) {
+        s = std::move(*drop);
+        points.erase(drop);
+        drop = points.end();
+    } else {
+        s = acquire_snap();
+    }
+
+    s.turn_boundary = false; // recycled storage
+    s.pos = cur_pos;
+    s.next = next_id;
+    std::memcpy(s.hidden, static_cast<const float*>(scratch.mixed.contents) + arch::hidden_size * hidden_index,
+                sizeof(s.hidden));
+    s.tail.resize_uninit(wanted);
+    const size_t old_n = wanted - recent;
+    if (old_n > 0) {
+        const auto& old = points.back().tail;
+        parallel_memcpy_floats(s.tail.data(), old.data() + (old.size() - old_n), old_n);
+    }
+    if (recent > 0) {
+        parallel_memcpy_floats(s.tail.data() + old_n, recent_data + (recent_total_floats - recent), recent);
+    }
+    transfer(s, true);
+
+    if (drop != points.end()) {
+        release_snap(std::move(*drop));
+        points.erase(drop);
+    }
+    points.push_back(std::move(s));
+}
+
+// Check the committed manifest and component sizes without re-reading
+// several GiB of KV. The normal restore path still verifies each digest.
+bool Qwen4Engine::Impl::recovery_available(const Branch& branch, int target) {
+    const int pos = branch.saved_pos;
+    if (!pos || target - pos >= int(store.idle_stride)) return false;
+    const auto& prefix = branch.prefix;
+    if (!can_read_ssd(pos) || pos > int(prefix.size()) || slot::in_any_span(branch.images, pos)) return false;
+    const auto spans = slot::spans_before(branch.images, pos);
+    PageStore::ReadSession session(store);
+    PageStore::Manifest m;
+    if (!session.manifest(session.index(prefix.data(), pos, spans), pos, m, prefix.data(), &spans))
+        return false;
+    return verify_ssd_checkpoint_files(session, m, pos);
+}
+
+// Never publish a read-only fork or a partial prefill during reclamation.
+bool Qwen4Engine::Impl::prepare_reclaim(int index) {
+    auto& branch = branches[index];
+    if (branch.lease || !settle_save(branch)) return false;
+    const auto& points = branch.points;
+    if (branch.transient) {
+        // Scratch work can be dropped unless it protects a live parent.
+        for (auto it = points.rbegin(); it != points.rend(); ++it)
+            if (it->turn_boundary) return recovery_available(branch, it->pos);
+        return true;
+    }
+    if (points.empty()) return branch.prefix.empty();
+    if (index == slot::short_chat && points.back().pos < int(store.minimum)) return true;
+
+    const int target = branch.save_position(store);
+    if (!can_write_ssd(branch, target) || target > int(branch.prefix.size())) return false;
+    if (!branch.saved_pos || target - branch.saved_pos >= int(store.idle_stride)) {
+        auto* point = branch.point_at(target);
+        if (branch.approximate || !point || !point->turn_boundary) return false;
+        if (!save_idle(branch, store.idle_stride)) return false;
+    }
+    return recovery_available(branch, target);
+}
+
+size_t Qwen4Engine::Impl::snapshot_bytes(const std::deque<Snapshot>& snapshots) {
+    size_t bytes = 0;
+    for (const auto& s : snapshots)
+        bytes += sizeof(s) + (s.states.capacity() + s.tail.capacity()) * sizeof(float);
+    return bytes;
+}
+
+size_t Qwen4Engine::Impl::snapshot_bytes(const std::vector<Snapshot>& snapshots) {
+    size_t bytes = 0;
+    for (const auto& s : snapshots)
+        bytes += sizeof(s) + (s.states.capacity() + s.tail.capacity()) * sizeof(float);
+    return bytes;
+}
+
+void Qwen4Engine::Impl::report_memory() const {
+    printf("MEMORY {\"active_slot\":%d,\"score_bytes\":%zu,\"pool_bytes\":%zu,\"slots\":[", active,
+           size_t(scratch.qsa_scores.length), snapshot_bytes(snap_pool));
+    for (int i = 0; i < slot::count; ++i) {
+        const auto& branch = branches[i];
+        size_t bytes = 0, packed = 0, capacity = 0;
+        for (const auto& lc : branch.kv) {
+            capacity = size_t(lc.cap_pages) * QSA_PAGE_TOKENS;
+            bytes += lc.k_cache.length + lc.v_cache.length + lc.ik_cache.length + lc.iblk_cache.length;
+            for (const auto* cold : {&lc.cold_k, &lc.cold_v})
+                packed += cold->codes.capacity() + cold->scales.capacity() * sizeof(float) +
+                          cold->tail.capacity() * sizeof(uint16_t);
+        }
+        printf("%s{\"slot\":%d,\"tokens\":%zu,\"capacity_tokens\":%zu,"
+               "\"kv_bytes\":%zu,\"packed_bytes\":%zu,\"snapshots\":%zu,"
+               "\"snapshot_bytes\":%zu,\"transient\":%s}",
+               i ? "," : "", i, branch.prefix.size(), capacity, bytes + packed, packed,
+               branch.points.size(), snapshot_bytes(branch.points), branch.transient ? "true" : "false");
+    }
+    puts("]}");
+}
+
+void Qwen4Engine::reset_cache() {
+    auto& x = *impl_;
+    x.wait_pending_rollback();
+    auto& branch = x.current();
+    x.store.abandon(branch.lease);
+    for (auto& point : branch.points) x.release_snap(std::move(point));
+    branch.points.clear();
+    branch.saved_pos = 0;
+    branch.ticket.reset();
+    branch.approximate = false;
+    branch.uid = ++x.next_branch_uid;
+    branch.dflash_valid_pos = 0;
+    branch.disk_groups.clear();
+    branch.prefix.clear();
+    branch.images.clear();
+    for (auto& lc : branch.kv) {
+        if (!lc.cold_k.codes.empty()) lc = QsaCache{};
+        lc.built_blocks = 0;
+    }
+
+    x.dflash_cap_end_pos = -1;
+    x.pending.clear();
+    x.cur_pos = 0;
+    x.ple_tok_hist[0] = x.ple_tok_hist[1] = cfg_.eos_token_id;
+    std::memset(x.ple_conv_state.contents, 0, arch::ple_conv_hist_rows * arch::ple_conv_channels * sizeof(float));
+    for (auto& lc : x.linear) {
+        lc.conv_ping = lc.ssm_ping = 0;
+        std::memset(lc.conv_state[0].contents, 0, arch::lin_conv_hist * arch::lin_conv_channels * sizeof(float));
+        std::memset(lc.ssm_state[0].contents, 0, arch::lin_v_heads * arch::lin_head_dim * arch::lin_head_dim * sizeof(float));
+    }
+}
+
+void Qwen4Engine::discard_staging() {
+    auto& branch = impl_->current();
+    branch.prompt_anchor = -1;
+    impl_->store.abandon(branch.lease);
+}
+
+void Qwen4Engine::persist_cache() {
+    auto& x = *impl_;
+    x.wait_pending_rollback();
+    auto& branch = x.current();
+    if (branch.points.empty() || branch.transient) return;
+    // Protect the input and committed suffix even when SSD caching is off.
+    branch.points.back().turn_boundary = true;
+    if (auto* anchor = branch.point_at(branch.prompt_anchor)) anchor->turn_boundary = true;
+    if (x.store.enabled) x.save_ssd_checkpoint(branch);
+}
+
+void Qwen4Engine::pack_idle() {
+    auto& x = *impl_;
+    x.wait_pending_rollback();
+    for (int i = 0; i < slot::count; ++i) x.pack_idle(x.branches[i]);
+    report_store();
+}
+
+bool Qwen4Engine::maintenance(bool trim, int spacing) {
+    auto& x = *impl_;
+    x.wait_pending_rollback();
+    if (spacing < 0) spacing = x.store.idle_stride;
+    bool ok = true;
+    if (x.store.enabled && spacing > 0) {
+        // Prioritize the active conversation under a tight SSD quota.
+        ok = x.save_idle(x.current(), spacing);
+        for (int i = 0; i < slot::count; ++i) {
+            if (i == x.active || x.branches[i].points.empty()) continue;
+            if (!x.save_idle(x.branches[i], spacing)) ok = false;
+        }
+    }
+    x.store.flush();
+    if (trim) {
+        for (auto& branch : x.branches) x.discard(branch);
+        x.switch_to(slot::primary);
+        reset_cache();
+        x.rebuild_positions({}, 0);
+        x.snap_pool.clear();
+        x.current().kv.resize(x.qsa_count());
+        for (auto& lc : x.current().kv) x.init_qsa_layer_pages(lc, 4);
+        x.qsa_scores_cap_blocks = 2048;
+        x.scratch.qsa_scores = x.alloc_buf(x.max_rows * 2048u * sizeof(uint16_t));
+    }
+    report_store();
+    return ok;
+}
+
+bool Qwen4Engine::reclaim_slot(int index) {
+    auto& x = *impl_;
+    if (!slot::is_valid(index) || index == x.active)
+        return false;
+    auto& branch = x.branches[index];
+    if (branch.kv.empty()) return false;
+    x.wait_pending_rollback();
+    if (!x.prepare_reclaim(index)) return false;
+    x.discard(branch);
+    return true;
+}
+
+void Qwen4Engine::report_store() {
+    if (std::getenv("Q4_SLOT_METRICS")) impl_->report_memory();
+    printf("SLOT %d\n", impl_->active);
+    auto& s = impl_->store;
+    printf("STORE {\"enabled\":%s,\"written_bytes\":%llu,\"restored_tokens\":%llu,\"errors\":%llu}\n",
+           s.enabled ? "true" : "false",
+           (unsigned long long)s.written.load(),
+           (unsigned long long)s.restored.load(),
+           (unsigned long long)s.faults.load());
+}
+
+void Qwen4Engine::checkpoint() {
+    auto& x = *impl_;
+    if (x.pending.empty()) {
+        x.wait_pending_rollback();
+        return;
+    }
+    x.checkpoint_from(x.pending.data(), x.pending.size());
+    x.pending.clear();
+}
+
+void Qwen4Engine::record_commit(const std::vector<int>& tokens, int count, int next_token) {
+    auto& x = *impl_;
+    auto& prefix = x.current().prefix;
+    prefix.insert(prefix.end(), tokens.begin(), tokens.begin() + count);
+    x.next_id = next_token;
+    x.hidden_index = uint32_t(count - 1);
+    const auto* data = static_cast<const float*>(x.scratch.dflash_cap.contents);
+    x.pending.insert(x.pending.end(), data, data + size_t(count) * Impl::row);
+    if (x.pending.size() >= 384 * Impl::row) checkpoint();
+}
+
+int Qwen4Engine::load_dflash_tail(int max_rows, int& out_row_offset) {
+    auto& x = *impl_;
+    out_row_offset = 0;
+    if (max_rows <= 0 || x.current().points.empty()) {
+        x.last_dflash_cap_len = 0;
+        return 0;
+    }
+    const auto& tail = x.current().points.back().tail;
+    // A verified tool prefix can precede the first neural draft. Include
+    // these accepted rows without forcing a full snapshot of recurrent state.
+    const int avail = int((tail.size() + x.pending.size()) / Impl::row);
+    const int want = std::min(max_rows, avail);
+    if (want <= 0) {
+        x.last_dflash_cap_len = 0;
+        return 0;
+    }
+    if (x.dflash_cap_end_pos == x.cur_pos && x.last_dflash_cap_len >= want) {
+        out_row_offset = x.last_dflash_cap_len - want;
+        return want;
+    }
+    const size_t n_floats = size_t(want) * Impl::row;
+    const size_t recent = std::min(n_floats, x.pending.size());
+    const size_t prior = n_floats - recent;
+    float* dst = static_cast<float*>(x.scratch.dflash_cap.contents);
+    if (prior)  parallel_memcpy_floats(dst, tail.data() + (tail.size() - prior), prior);
+    if (recent) parallel_memcpy_floats(dst + prior, x.pending.data() + (x.pending.size() - recent), recent);
+    x.last_dflash_cap_len = want;
+    x.dflash_cap_end_pos = x.cur_pos;
+    return want;
+}
+
+} // namespace q4t

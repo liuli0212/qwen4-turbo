@@ -6,11 +6,13 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import runtime
+from native_client import NativeClient
 
 
 def run(elapsed, gib, level=1, cold=False, trimmed=False, busy=False, saved=False, slots=None, waiting=False):
     worker = runtime.Worker.__new__(runtime.Worker)
-    worker.proc = object()
+    worker.client = NativeClient()
+    worker.client.proc = object()
     worker.slot_memory = slots or runtime.SlotMemory()
     worker.mem = gib
     worker.used = 1000
@@ -90,10 +92,15 @@ def test_slot_policy():
     slots.update(dict(report, active_slot=1), False)
     worker = runtime.Worker.__new__(runtime.Worker)
     worker.queue, worker.slot_memory = runtime.Queue(), slots
-    worker.proc, worker.used = Mock(), 1000
-    worker.proc.poll.return_value = None
-    worker.lines = Mock(side_effect=[["IDLE 33 0"], ["IDLE 33 1"],
-                                    ["IDLE 32 1"], ["IDLE 31 1"]])
+    worker.client = NativeClient()
+    worker.client.proc, worker.used = Mock(), 1000
+    worker.client.proc.poll.return_value = None
+    worker.lines = Mock(side_effect=[
+        ['IDLE {"footprint_gib":33,"ok":false}'],
+        ['IDLE {"footprint_gib":33,"ok":true}'],
+        ['IDLE {"footprint_gib":32,"ok":true}'],
+        ['IDLE {"footprint_gib":31,"ok":true}'],
+    ])
     with patch.object(runtime, "CLOCK", return_value=1801):
         assert not worker.maintenance("RECLAIM 1")
         assert not worker.maintenance("RECLAIM 0")

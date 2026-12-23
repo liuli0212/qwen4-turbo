@@ -21,7 +21,7 @@ public:
           rng(sp.has_seed ? sp.seed : std::chrono::high_resolution_clock::now().time_since_epoch().count()) {}
 
     bool sampling() const { return sp.temperature > 0.0f; }
-    bool is_stop(int token) const { return stop && (token == eos || token == 248046); }
+    bool is_stop(int token) const { return stop && (token == eos || token == tok::im_end); }
 
     int next(int greedy, const float* logits) {
         if (!sampling() || !logits) return greedy;
@@ -41,6 +41,9 @@ public:
             while (i < last && !is_stop(predictions[i]) && predictions[i] == candidates[i + 1]) ++i;
             return {i, predictions[i]};
         }
+        // Deterministic draft proposal has q(proposal)=1, so standard speculative
+        // rejection sampling reduces to accepting with probability p(proposal) and,
+        // on rejection, sampling from the residual distribution p \ {proposal}.
         std::uniform_real_distribution<float> uniform(0, 1);
         for (int i = 0; i < last; ++i) {
             build_probs(logits + size_t(i) * vocab);
@@ -52,11 +55,16 @@ public:
     }
 
 private:
+    struct Candidate {
+        int token;
+        float value; // holds raw logit during collection/sort, then normalized probability
+    };
+
     SamplingParams sp;
     int vocab, eos;
     bool stop;
     std::mt19937_64 rng;
-    std::vector<std::pair<int, float>> probs;
+    std::vector<Candidate> probs;
 
     float peak_logit(const float* logits) const {
         float max_l = -std::numeric_limits<float>::infinity();
@@ -82,7 +90,7 @@ private:
         probs.clear();
         auto include = [&](int i) {
             if (std::isfinite(logits[i]) && logits[i] >= cutoff)
-                probs.emplace_back(i, logits[i]);
+                probs.push_back(Candidate{i, logits[i]});
         };
         int i = 0;
 #if defined(__aarch64__)
@@ -111,59 +119,59 @@ private:
         // Nucleus sampling needs sorted logits. Top-k alone only needs a partition.
         const bool top_k = sp.top_k > 0 && int(probs.size()) > sp.top_k;
         const bool top_p = sp.top_p > 0.0f && sp.top_p < 1.0f && probs.size() > 1;
-        auto higher = [](const auto& a, const auto& b) { return a.second > b.second; };
+        auto higher = [](const Candidate& a, const Candidate& b) { return a.value > b.value; };
         if (top_p) std::sort(probs.begin(), probs.end(), higher);
         else if (top_k) std::nth_element(probs.begin(), probs.begin() + sp.top_k, probs.end(), higher);
         if (top_k) probs.resize(sp.top_k);
 
         const float inv_t = 1.0f / temp;
         double sum = 0.0;
-        for (auto& kv : probs) {
-            kv.second = std::exp((kv.second - peak) * inv_t);
-            sum += kv.second;
+        for (auto& c : probs) {
+            c.value = std::exp((c.value - peak) * inv_t);
+            sum += c.value;
         }
         if (sum <= 0.0 || !std::isfinite(sum)) {
-            probs.assign(1, {0, 1.0f});
+            probs.assign(1, Candidate{0, 1.0f});
             return;
         }
         float inv_sum = float(1.0 / sum);
-        for (auto& kv : probs) kv.second *= inv_sum;
+        for (auto& c : probs) c.value *= inv_sum;
         if (top_p) {
             float cum = 0.0f;
             size_t keep = 0;
             for (size_t i = 0; i < probs.size(); ++i) {
-                cum += probs[i].second;
+                cum += probs[i].value;
                 keep = i + 1;
                 if (cum >= sp.top_p) break;
             }
             probs.resize(keep);
             float renorm = 1.0f / cum;
-            for (auto& kv : probs) kv.second *= renorm;
+            for (auto& c : probs) c.value *= renorm;
         }
     }
 
     int draw(int exclude_tok = -1) {
         float total = 0.0f;
-        for (const auto& kv : probs) {
-            if (kv.first != exclude_tok) total += kv.second;
+        for (const auto& c : probs) {
+            if (c.token != exclude_tok) total += c.value;
         }
-        if (total <= 0.0f) return probs[0].first;
+        if (total <= 0.0f) return probs[0].token;
         std::uniform_real_distribution<float> dist(0.0f, total);
         float r = dist(rng);
         float cum = 0.0f;
-        int last = probs[0].first;
-        for (const auto& kv : probs) {
-            if (kv.first == exclude_tok) continue;
-            last = kv.first;
-            cum += kv.second;
-            if (r <= cum) return kv.first;
+        int last = probs[0].token;
+        for (const auto& c : probs) {
+            if (c.token == exclude_tok) continue;
+            last = c.token;
+            cum += c.value;
+            if (r <= cum) return c.token;
         }
         return last;
     }
 
     float probability(int tok) const {
-        for (const auto& kv : probs) {
-            if (kv.first == tok) return kv.second;
+        for (const auto& c : probs) {
+            if (c.token == tok) return c.value;
         }
         return 0.0f;
     }

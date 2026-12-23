@@ -21,12 +21,22 @@ struct MappedFile {
     uint8_t* base = nullptr;
     size_t size = 0;
     std::string path;
+
+    MappedFile() = default;
+    MappedFile(int fd_, uint8_t* base_, size_t size_, std::string path_)
+        : fd(fd_), base(base_), size(size_), path(std::move(path_)) {}
+    ~MappedFile();
+    MappedFile(const MappedFile&) = delete;
+    MappedFile& operator=(const MappedFile&) = delete;
+    MappedFile(MappedFile&& other) noexcept;
+    MappedFile& operator=(MappedFile&& other) noexcept;
+    void reset() noexcept;
 };
 
 class SafetensorsLoader {
 public:
     SafetensorsLoader() = default;
-    ~SafetensorsLoader();
+    ~SafetensorsLoader() = default;
     SafetensorsLoader(const SafetensorsLoader&) = delete;
     SafetensorsLoader& operator=(const SafetensorsLoader&) = delete;
 

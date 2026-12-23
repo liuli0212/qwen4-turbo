@@ -61,7 +61,12 @@ def request(proc, ids, count):
         if line.startswith(b"TOK "):
             tokens.append(int(line.split()[1]))
         if line.startswith(b"DONE "):
-            _, hit, prefill, decode, accepted, mem = line.split()
+            done = json.loads(line[5:])
+            hit = done["cached_tokens"]
+            prefill = done["prefill_ms"]
+            decode = done["decode_ms"]
+            accepted = done["avg_accept_len"]
+            mem = done["footprint_gib"]
             if len(tokens) != count or float(decode) <= 0:
                 raise RuntimeError(f"incomplete generation: {len(tokens)}/{count}")
             return dict(prompt=len(ids), cached=int(hit), generated=count,

@@ -1,5 +1,6 @@
 """Recreate the same small prefix extension in independent Metal workers."""
 
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -27,7 +28,7 @@ def replay():
         if line.startswith("TOK "):
             tokens.append(int(line.split()[1]))
         if line.startswith("DONE "):
-            hits.append(int(line.split()[1]))
+            hits.append(json.loads(line[5:])["cached_tokens"])
             outputs.append(tokens)
             tokens = []
     assert hits == [0, 177, 256, 256], hits

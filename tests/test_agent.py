@@ -68,7 +68,7 @@ def metal():
                     if line.startswith('TOK '):
                         out.append(int(line.split()[1]))
                     if line.startswith('DONE '):
-                        assert int(line.split()[1])==expected,(line,len(ids),expected)
+                        assert json.loads(line[5:])['cached_tokens']==expected,(line,len(ids),expected)
                         assert len(out)==n
                         return out
                 raise RuntimeError(proc.wait())
@@ -106,7 +106,7 @@ def metal():
             for line in p2.stdout:
                 if line.startswith('TOK '): out2.append(int(line.split()[1]))
                 if line.startswith('DONE '):
-                    cached2 = int(line.split()[1])
+                    cached2 = json.loads(line[5:])['cached_tokens']
                     break
             assert cached2 == len(src) + 15, (cached2, len(src) + 15)
             assert out2[0] == out1[15], (out2[0], out1[15])

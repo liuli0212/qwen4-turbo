@@ -155,7 +155,7 @@ def interfaces():
         queue=Queue(),
         admit=threading.BoundedSemaphore(16),
         background=threading.BoundedSemaphore(14),
-        invalid_calls=0,
+        record_invalid_call=lambda: None,
         generate=generate,
     )
 

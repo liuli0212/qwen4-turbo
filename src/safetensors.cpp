@@ -11,45 +11,67 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <utility>
 
 namespace q4t {
 
-SafetensorsLoader::~SafetensorsLoader() {
-    for (auto& f : files_) {
-        if (f.base && f.base != MAP_FAILED) munmap(f.base, f.size);
-        if (f.fd >= 0) close(f.fd);
+MappedFile::~MappedFile() { reset(); }
+
+MappedFile::MappedFile(MappedFile&& other) noexcept
+    : fd(std::exchange(other.fd, -1)),
+      base(std::exchange(other.base, nullptr)),
+      size(std::exchange(other.size, 0)),
+      path(std::move(other.path)) {}
+
+MappedFile& MappedFile::operator=(MappedFile&& other) noexcept {
+    if (this != &other) {
+        reset();
+        fd = std::exchange(other.fd, -1);
+        base = std::exchange(other.base, nullptr);
+        size = std::exchange(other.size, 0);
+        path = std::move(other.path);
     }
+    return *this;
+}
+
+void MappedFile::reset() noexcept {
+    if (base && base != MAP_FAILED) munmap(base, size);
+    base = nullptr;
+    size = 0;
+    if (fd >= 0) close(fd);
+    fd = -1;
 }
 
 void SafetensorsLoader::map_file(const std::string& path, const std::string& required_prefix) {
-    int fd = open(path.c_str(), O_RDONLY);
-    if (fd < 0) throw std::runtime_error("Failed to open " + path);
+    struct ScopedFd {
+        int fd = -1;
+        ~ScopedFd() { if (fd >= 0) close(fd); }
+        int release() noexcept { return std::exchange(fd, -1); }
+    } sfd{open(path.c_str(), O_RDONLY)};
+    if (sfd.fd < 0) throw std::runtime_error("Failed to open " + path);
+
     struct stat st{};
-    if (fstat(fd, &st) != 0) {
-        close(fd);
-        throw std::runtime_error("fstat failed on " + path);
-    }
-    size_t sz = (size_t)st.st_size;
-    // Use MAP_PRIVATE | PROT_READ (or PROT_READ|PROT_WRITE for zero-copy Metal if needed)
-    void* ptr = mmap(nullptr, sz, PROT_READ, MAP_PRIVATE, fd, 0);
-    if (ptr == MAP_FAILED) {
-        close(fd);
-        throw std::runtime_error("mmap failed on " + path);
-    }
+    if (fstat(sfd.fd, &st) != 0) throw std::runtime_error("fstat failed on " + path);
+    if (st.st_size < 8) throw std::runtime_error("Safetensors file too small: " + path);
+    const size_t sz = static_cast<size_t>(st.st_size);
+
+    void* ptr = mmap(nullptr, sz, PROT_READ, MAP_PRIVATE, sfd.fd, 0);
+    if (ptr == MAP_FAILED) throw std::runtime_error("mmap failed on " + path);
     madvise(ptr, sz, MADV_RANDOM);
 
-    int fidx = (int)files_.size();
-    files_.push_back(MappedFile{fd, static_cast<uint8_t*>(ptr), sz, path});
-    const uint8_t* base = static_cast<const uint8_t*>(ptr);
+    MappedFile mapped(sfd.release(), static_cast<uint8_t*>(ptr), sz, path);
+    const uint8_t* base = mapped.base;
 
-    if (sz < 8) throw std::runtime_error("Safetensors file too small: " + path);
     uint64_t hlen = 0;
     std::memcpy(&hlen, base, 8);
     if (hlen > sz - 8 || hlen > (64ULL << 20)) throw std::runtime_error("Bad header length in " + path);
 
-    JsonValue header = JsonParser::parse(reinterpret_cast<const char*>(base + 8), (size_t)hlen);
-    size_t data_base = 8 + (size_t)hlen;
-    size_t data_len = sz - data_base;
+    JsonValue header = JsonParser::parse(reinterpret_cast<const char*>(base + 8), static_cast<size_t>(hlen));
+    const size_t data_base = 8 + static_cast<size_t>(hlen);
+    const size_t data_len = sz - data_base;
+
+    const int fidx = static_cast<int>(files_.size());
+    files_.push_back(std::move(mapped));
 
     for (const auto& [k, v] : header.as_obj()) {
         if (k == "__metadata__") continue;
@@ -60,12 +82,12 @@ void SafetensorsLoader::map_file(const std::string& path, const std::string& req
         for (const auto& s : v.at("shape").as_arr()) info.shape.push_back(s.as_i64());
         const auto& offs = v.at("data_offsets").as_arr();
         if (offs.size() != 2) throw std::runtime_error("Bad data_offsets in " + path);
-        int64_t s0 = offs[0].as_i64();
-        int64_t s1 = offs[1].as_i64();
-        if (s0 < 0 || s1 < s0 || (uint64_t)s1 > data_len)
+        const int64_t s0 = offs[0].as_i64();
+        const int64_t s1 = offs[1].as_i64();
+        if (s0 < 0 || s1 < s0 || static_cast<uint64_t>(s1) > data_len)
             throw std::runtime_error("Tensor data_offsets out of bounds in " + path + ": " + k);
-        size_t o0 = (size_t)s0;
-        size_t o1 = (size_t)s1;
+        const size_t o0 = static_cast<size_t>(s0);
+        const size_t o1 = static_cast<size_t>(s1);
         info.file_idx = fidx;
         info.file_offset = data_base + o0;
         info.data = base + data_base + o0;
@@ -79,10 +101,9 @@ void SafetensorsLoader::load_single_file(const std::string& path) {
 }
 
 void SafetensorsLoader::load_dir(const std::string& dir, const std::string& required_prefix) {
-    std::string idx_path = dir + "/model.safetensors.index.json";
+    const std::string idx_path = dir + "/model.safetensors.index.json";
     std::ifstream ifs(idx_path);
     if (!ifs) {
-        // Fallback to single model.safetensors
         map_file(dir + "/model.safetensors", required_prefix);
         return;
     }

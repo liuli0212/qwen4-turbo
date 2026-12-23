@@ -3,6 +3,7 @@
 Run in the Hermes Python environment on a Mac with local weights. No SSD
 checkpoints or external actions. A first pass takes roughly 40 seconds.
 """
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -37,8 +38,9 @@ for line in proc.stdout.splitlines():
     if line.startswith("DONE "):
         slots.append(active)
         active = None
-        hits.append(int(line.split()[1]))
-        timing.append(float(line.split()[2]))
+        info = json.loads(line[5:])
+        hits.append(info["cached_tokens"])
+        timing.append(info["prefill_ms"])
         outputs.append(current)
         current = []
 print("slots", slots, "hits", hits, "first token ms", timing)

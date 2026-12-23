@@ -68,7 +68,7 @@ class WriteMonitor:
             time.sleep(60)
 
     def summary(self, now=None):
-        day = (now or datetime.now()).date().isoformat()
+        day = (now or datetime.now().astimezone()).date().isoformat()
         today = month = count = 0
         failed = self.failed
         try:

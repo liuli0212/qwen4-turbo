@@ -1,5 +1,6 @@
 #pragma once
 
+#include "special_tokens.hpp"
 #include "vision.hpp"
 #include <algorithm>
 #include <array>
@@ -20,13 +21,13 @@ struct CacheRequest {
     int prompt_anchor(const std::vector<int>& tokens) const {
         const int length = int(tokens.size());
         // Repairs and resumes share the same tool boundary.
-        if (boundary > 0 && boundary < length && tokens[boundary - 1] == 248045)
+        if (boundary > 0 && boundary < length && tokens[boundary - 1] == tok::im_start)
             return boundary;
 
         // Exclude replayed output and the closing think token that Hermes
         // may replace when it renders the next turn.
         const int base = original_length > 0 && original_length <= length ? original_length : length;
-        if (base >= 2048 && tokens[base - 2] == 248068 && tokens[base - 1] == 248069)
+        if (base >= 2048 && tokens[base - 2] == tok::think_open && tokens[base - 1] == tok::think_close)
             return base - 1;
         return base;
     }
@@ -82,7 +83,7 @@ inline int common_multimodal_prefix(
     if (i < img_b.size() && int(img_b[i].start) < common)
         common = std::min(common, int(img_b[i].start));
 
-    if (common > 0 && tok_a[common - 1] == 248053 &&
+    if (common > 0 && tok_a[common - 1] == tok::vision_start &&
         ((i < img_a.size() && int(img_a[i].start) == common) ||
          (i < img_b.size() && int(img_b[i].start) == common))) {
         --common;

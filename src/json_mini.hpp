@@ -1,7 +1,9 @@
 #pragma once
 #include <cctype>
+#include <charconv>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -25,14 +27,18 @@ struct JsonValue {
     bool is_arr() const { return std::holds_alternative<Array>(v); }
     bool is_obj() const { return std::holds_alternative<Object>(v); }
 
+    bool as_bool() const {
+        if (is_bool()) return std::get<bool>(v);
+        throw std::runtime_error("JsonValue not bool");
+    }
     int64_t as_i64() const {
         if (is_int()) return std::get<int64_t>(v);
-        if (is_double()) return (int64_t)std::get<double>(v);
+        if (is_double()) return static_cast<int64_t>(std::get<double>(v));
         throw std::runtime_error("JsonValue not int");
     }
     double as_f64() const {
         if (is_double()) return std::get<double>(v);
-        if (is_int()) return (double)std::get<int64_t>(v);
+        if (is_int()) return static_cast<double>(std::get<int64_t>(v));
         throw std::runtime_error("JsonValue not number");
     }
     const std::string& as_str() const { return std::get<std::string>(v); }
@@ -48,6 +54,15 @@ class JsonParser {
     const char* p_;
     const char* end_;
     int depth_ = 0;
+
+    struct DepthGuard {
+        int& depth;
+        explicit DepthGuard(int& d) : depth(d) {
+            if (++depth > MAX_DEPTH) throw std::runtime_error("JSON nesting depth exceeded");
+        }
+        ~DepthGuard() { --depth; }
+    };
+
     JsonParser(const char* p, const char* end) : p_(p), end_(end) {}
 
     void skip_ws() {
@@ -82,14 +97,14 @@ class JsonParser {
                             else if (c >= 'A' && c <= 'F') cp |= (c - 'A' + 10);
                             else throw std::runtime_error("Invalid hex digit in \\u escape");
                         }
-                        if (cp < 0x80) out.push_back((char)cp);
+                        if (cp < 0x80) out.push_back(static_cast<char>(cp));
                         else if (cp < 0x800) {
-                            out.push_back((char)(0xC0 | (cp >> 6)));
-                            out.push_back((char)(0x80 | (cp & 0x3F)));
+                            out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+                            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
                         } else {
-                            out.push_back((char)(0xE0 | (cp >> 12)));
-                            out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
-                            out.push_back((char)(0x80 | (cp & 0x3F)));
+                            out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+                            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+                            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
                         }
                         p_ += 4;
                         break;
@@ -112,14 +127,14 @@ class JsonParser {
         const char* start = p_;
         if (*p_ == '-') ++p_;
         const char* int_start = p_;
-        while (p_ < end_ && std::isdigit((unsigned char)*p_)) ++p_;
+        while (p_ < end_ && std::isdigit(static_cast<unsigned char>(*p_))) ++p_;
         if (p_ == int_start) throw std::runtime_error("Invalid JSON number");
         bool is_float = false;
         if (p_ < end_ && *p_ == '.') {
             is_float = true;
             ++p_;
             const char* frac_start = p_;
-            while (p_ < end_ && std::isdigit((unsigned char)*p_)) ++p_;
+            while (p_ < end_ && std::isdigit(static_cast<unsigned char>(*p_))) ++p_;
             if (p_ == frac_start) throw std::runtime_error("Invalid JSON fraction");
         }
         if (p_ < end_ && (*p_ == 'e' || *p_ == 'E')) {
@@ -127,70 +142,94 @@ class JsonParser {
             ++p_;
             if (p_ < end_ && (*p_ == '+' || *p_ == '-')) ++p_;
             const char* exp_start = p_;
-            while (p_ < end_ && std::isdigit((unsigned char)*p_)) ++p_;
+            while (p_ < end_ && std::isdigit(static_cast<unsigned char>(*p_))) ++p_;
             if (p_ == exp_start) throw std::runtime_error("Invalid JSON exponent");
         }
-        std::string s(start, p_ - start);
         JsonValue val;
-        if (is_float) val.v = std::strtod(s.c_str(), nullptr);
-        else val.v = (int64_t)std::strtoll(s.c_str(), nullptr, 10);
+        if (!is_float) {
+            int64_t n = 0;
+            auto res = std::from_chars(start, p_, n);
+            if (res.ec == std::errc{} && res.ptr == p_) {
+                val.v = n;
+                return val;
+            }
+        }
+        const size_t len = static_cast<size_t>(p_ - start);
+        if (len < 64) {
+            char buf[64];
+            std::memcpy(buf, start, len);
+            buf[len] = '\0';
+            val.v = std::strtod(buf, nullptr);
+        } else {
+            std::string s(start, len);
+            val.v = std::strtod(s.c_str(), nullptr);
+        }
         return val;
+    }
+
+    JsonValue parse_object() {
+        DepthGuard guard(depth_);
+        ++p_;
+        JsonValue::Object obj;
+        skip_ws();
+        if (p_ < end_ && *p_ == '}') {
+            ++p_;
+            return JsonValue{std::move(obj)};
+        }
+        while (true) {
+            skip_ws();
+            std::string k = parse_string();
+            skip_ws();
+            if (p_ >= end_ || *p_ != ':') throw std::runtime_error("Expected ':'");
+            ++p_;
+            obj.emplace(std::move(k), parse_val());
+            skip_ws();
+            if (p_ < end_ && *p_ == ',') { ++p_; continue; }
+            if (p_ < end_ && *p_ == '}') { ++p_; break; }
+            throw std::runtime_error("Expected ',' or '}'");
+        }
+        return JsonValue{std::move(obj)};
+    }
+
+    JsonValue parse_array() {
+        DepthGuard guard(depth_);
+        ++p_;
+        JsonValue::Array arr;
+        skip_ws();
+        if (p_ < end_ && *p_ == ']') {
+            ++p_;
+            return JsonValue{std::move(arr)};
+        }
+        while (true) {
+            arr.push_back(parse_val());
+            skip_ws();
+            if (p_ < end_ && *p_ == ',') { ++p_; continue; }
+            if (p_ < end_ && *p_ == ']') { ++p_; break; }
+            throw std::runtime_error("Expected ',' or ']'");
+        }
+        return JsonValue{std::move(arr)};
     }
 
     JsonValue parse_val() {
         skip_ws();
         if (p_ >= end_) throw std::runtime_error("Unexpected EOF");
-        char c = *p_;
-        if (c == '"') {
-            JsonValue j; j.v = parse_string(); return j;
-        }
-        if (c == '{') {
-            if (++depth_ > MAX_DEPTH) throw std::runtime_error("JSON nesting depth exceeded");
-            ++p_;
-            JsonValue::Object obj;
-            skip_ws();
-            if (p_ < end_ && *p_ == '}') { ++p_; --depth_; JsonValue j; j.v = std::move(obj); return j; }
-            while (true) {
-                skip_ws();
-                std::string k = parse_string();
-                skip_ws();
-                if (p_ >= end_ || *p_ != ':') throw std::runtime_error("Expected ':'");
-                ++p_;
-                obj.emplace(std::move(k), parse_val());
-                skip_ws();
-                if (p_ < end_ && *p_ == ',') { ++p_; continue; }
-                if (p_ < end_ && *p_ == '}') { ++p_; break; }
-                throw std::runtime_error("Expected ',' or '}'");
-            }
-            --depth_;
-            JsonValue j; j.v = std::move(obj); return j;
-        }
-        if (c == '[') {
-            if (++depth_ > MAX_DEPTH) throw std::runtime_error("JSON nesting depth exceeded");
-            ++p_;
-            JsonValue::Array arr;
-            skip_ws();
-            if (p_ < end_ && *p_ == ']') { ++p_; --depth_; JsonValue j; j.v = std::move(arr); return j; }
-            while (true) {
-                arr.push_back(parse_val());
-                skip_ws();
-                if (p_ < end_ && *p_ == ',') { ++p_; continue; }
-                if (p_ < end_ && *p_ == ']') { ++p_; break; }
-                throw std::runtime_error("Expected ',' or ']'");
-            }
-            --depth_;
-            JsonValue j; j.v = std::move(arr); return j;
-        }
+        const char c = *p_;
+        if (c == '"') return JsonValue{parse_string()};
+        if (c == '{') return parse_object();
+        if (c == '[') return parse_array();
         if (c == 't' && end_ - p_ >= 4 && std::string_view(p_, 4) == "true") {
-            p_ += 4; JsonValue j; j.v = true; return j;
+            p_ += 4;
+            return JsonValue{true};
         }
         if (c == 'f' && end_ - p_ >= 5 && std::string_view(p_, 5) == "false") {
-            p_ += 5; JsonValue j; j.v = false; return j;
+            p_ += 5;
+            return JsonValue{false};
         }
         if (c == 'n' && end_ - p_ >= 4 && std::string_view(p_, 4) == "null") {
-            p_ += 4; JsonValue j; j.v = nullptr; return j;
+            p_ += 4;
+            return JsonValue{nullptr};
         }
-        if (c == '-' || std::isdigit((unsigned char)c)) return parse_number();
+        if (c == '-' || std::isdigit(static_cast<unsigned char>(c))) return parse_number();
         throw std::runtime_error(std::string("Unexpected char in JSON: ") + c);
     }
 

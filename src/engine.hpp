@@ -1,9 +1,11 @@
 #pragma once
+#include "special_tokens.hpp"
 #include "vision.hpp"
 #include "slot_policy.hpp"
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -14,8 +16,8 @@ struct Qwen4Config {
     int hidden_size = 2048;
     int hc_count = 4;
     int hc_lowrank = 256;
-    int vocab_size = 248320;
-    int eos_token_id = 248044;
+    int vocab_size = tok::vocab_size;
+    int eos_token_id = tok::eos;
     int num_experts = 256;
     int top_k = 8;
     int moe_inter = 512;
@@ -62,6 +64,39 @@ struct ProfileBreakdown {
     double lm_head_ms = 0.0;
     double embed_ms = 0.0;
     double final_hc_ms = 0.0;
+
+    ProfileBreakdown& operator+=(const ProfileBreakdown& o) noexcept {
+        total_ms += o.total_ms;
+        hc_norm_ms += o.hc_norm_ms;
+        hc_down_inj_ms += o.hc_down_inj_ms;
+        hc_up_mix_ms += o.hc_up_mix_ms;
+        linear_proj_ms += o.linear_proj_ms;
+        linear_conv_recur_ms += o.linear_conv_recur_ms;
+        linear_out_ms += o.linear_out_ms;
+        full_proj_ms += o.full_proj_ms;
+        full_attn_ms += o.full_attn_ms;
+        full_out_ms += o.full_out_ms;
+        moe_router_ms += o.moe_router_ms;
+        moe_gate_up_ms += o.moe_gate_up_ms;
+        moe_down_sh_ms += o.moe_down_sh_ms;
+        ple_ms += o.ple_ms;
+        lm_head_ms += o.lm_head_ms;
+        embed_ms += o.embed_ms;
+        final_hc_ms += o.final_hc_ms;
+        return *this;
+    }
+};
+
+struct SharedMetalHandles {
+    void* device = nullptr;
+    void* queue = nullptr;
+    void* embed_w = nullptr;
+    void* embed_s = nullptr;
+    void* embed_b = nullptr;
+    void* lm_head_w = nullptr;
+    void* lm_head_s = nullptr;
+    void* lm_head_b = nullptr;
+    void* dflash_cap = nullptr;
 };
 
 struct SamplingParams {
@@ -135,16 +170,8 @@ public:
     // Profile any batch size T (e.g. T=8 verify or T=512 prefill) per stage!
     ProfileBreakdown profile_batch(const std::vector<int>& tokens, bool run_all_lm_head = false);
 
-    // Raw Metal handles & shared weight buffers for DFlash2Engine (zero-copy sharing!)
-    void* metal_device() const;
-    void* metal_queue() const;
-    void* embed_w_buf() const;
-    void* embed_s_buf() const;
-    void* embed_b_buf() const;
-    void* lm_head_w_buf() const;
-    void* lm_head_s_buf() const;
-    void* lm_head_b_buf() const;
-    void* dflash_cap_buf() const;
+    // Shared Metal device, queue and weight buffers for DFlash2Engine (zero-copy sharing!)
+    SharedMetalHandles shared_metal_handles() const;
     int   dflash_cap_len() const;
     int   active_slot() const;
     uint64_t branch_uid() const;
@@ -160,7 +187,7 @@ public:
 private:
     void validate_tokens(const std::vector<int>& tokens) const;
     struct Impl;
-    Impl* impl_ = nullptr;
+    std::unique_ptr<Impl> impl_;
     Qwen4Config cfg_;
 };
 

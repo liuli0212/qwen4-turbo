@@ -1,4 +1,5 @@
 """Private Metal test for read-only SSD restore and in-RAM rewind."""
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -16,7 +17,7 @@ def generate(p, slot, ids, n, temporary=False):
             output.append(int(line.split()[1]))
         if line.startswith("DONE "):
             assert len(output) == n
-            return output, int(line.split()[1])
+            return output, json.loads(line[5:])["cached_tokens"]
     raise RuntimeError("worker exited")
 
 

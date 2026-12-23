@@ -18,8 +18,17 @@ double ms(Clock::duration duration) {
 
 // A fixed budget overrides adaptive sizing. Always score the first proposal.
 class DraftBudget {
-    float limit = 1.4f;
-    float hit_rate = 0.66f;
+    static constexpr float kDefaultLimit = 1.4f;
+    static constexpr float kDefaultHitRate = 0.66f;
+    static constexpr float kEmaAlpha = 0.12f;
+    static constexpr float kAdaptiveBase = 0.9f;
+    static constexpr float kAdaptiveSlope = 2.4f;
+    static constexpr float kAdaptiveCenter = 0.52f;
+    static constexpr float kMinLimit = 0.65f;
+    static constexpr float kMaxLimit = 1.9f;
+
+    float limit = kDefaultLimit;
+    float hit_rate = kDefaultHitRate;
     bool adaptive = false;
 
 public:
@@ -39,8 +48,9 @@ public:
 
     void observe(int matched, int proposals) {
         if (!adaptive || proposals == 0) return;
-        hit_rate += 0.12f * (float(matched) / float(proposals) - hit_rate);
-        limit = std::clamp(0.9f + 2.4f * (hit_rate - 0.52f), 0.65f, 1.9f);
+        hit_rate += kEmaAlpha * (float(matched) / float(proposals) - hit_rate);
+        limit = std::clamp(kAdaptiveBase + kAdaptiveSlope * (hit_rate - kAdaptiveCenter),
+                           kMinLimit, kMaxLimit);
     }
 };
 
@@ -187,7 +197,8 @@ SpeculativeStats DFlash2Engine::generate(Qwen4Engine& target,
     else target.wait_pending_rollback();
     st.total_rollback_gpu_ms += target.take_rollback_gpu_ms();
     st.total_wall_ms = ms(Clock::now() - decode_start);
-    st.total_generated = int(out_tokens.size()) - 1; // excludes prefill
+    // Decode-phase token count only (out_tokens[0] is the prefill bonus token).
+    st.total_generated = int(out_tokens.size()) - 1;
     if (st.total_steps) st.avg_accept_len = double(st.total_generated) / st.total_steps;
     if (st.total_wall_ms > 0) st.tok_per_sec = st.total_generated * 1000.0 / st.total_wall_ms;
     return st;

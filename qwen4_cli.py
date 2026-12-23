@@ -5,19 +5,15 @@ import os
 import subprocess
 import sys
 
+from config import DRAFT_DIR, HERETIC_MODEL_DIR, MODEL_DIR
+from tokens import END_TOKENS
+
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 BINARY = os.path.join(SCRIPT_DIR, "qwen4_turbo")
-HOME = os.path.expanduser("~")
 
-DEFAULT_MODEL = os.getenv("Q4_MODEL_DIR") or os.path.join(
-    HOME, ".omlx/models/mlx-community/Qwen4-35B-A3B-oQ6e-mtp"
-)
-HERETIC_MODEL = os.path.join(
-    HOME, ".omlx/models/dsif2012/Qwen4-35B-A3B-Heretic-oQ6e-mtp"
-)
-DEFAULT_DRAFT = os.getenv("Q4_DRAFT_DIR") or os.path.join(
-    HOME, ".omlx/models/RadixArk/Qwen4-35B-A3B-Dflash2"
-)
+DEFAULT_MODEL = str(MODEL_DIR)
+HERETIC_MODEL = str(HERETIC_MODEL_DIR)
+DEFAULT_DRAFT = str(DRAFT_DIR)
 
 
 def load_tokenizer(model_dir):
@@ -104,7 +100,7 @@ def main():
                     break
                 if line.startswith("TOK "):
                     tid = int(line[4:])
-                    if tid not in (248044, 248046):
+                    if tid not in END_TOKENS:
                         delta = stream.step(tok, tid)
                         if delta:
                             print(delta, end="", flush=True)

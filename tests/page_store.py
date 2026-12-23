@@ -1,7 +1,7 @@
 """Real Metal worker, isolated cache. Exercise idle trim, restart and bit rot."""
 
 from pathlib import Path
-import os, subprocess, tempfile, time
+import json, os, subprocess, tempfile, time
 
 root = Path(__file__).resolve().parents[1]
 tokens = list(
@@ -39,23 +39,25 @@ def call(p, ids, *, transient=False):
         print(1, 1, *ids, file=p.stdin, flush=True)
     token = None
     for line in p.stdout:
-        fields = line.split()
-        if fields[0] == "STORE":
-            stats = list(map(int, fields[1:]))
-        if fields[0] == "TOK":
-            token = int(fields[1])
-        if fields[0] in ("DONE", "IDLE"):
+        if line.startswith("STORE "):
+            s = json.loads(line[6:])
+            stats = [int(s["enabled"]), s["written_bytes"], s["restored_tokens"], s["errors"]]
+        elif line.startswith("TOK "):
+            token = int(line[4:])
+        elif line.startswith(("DONE ", "IDLE ")):
+            tag, payload = line.split(" ", 1)
+            info = json.loads(payload)
             print(
-                fields[0],
+                tag,
                 str(ids) if isinstance(ids, str) else len(ids),
-                fields[1:],
+                info,
                 "store",
                 stats,
                 "seconds",
                 round(time.monotonic() - t, 3),
                 flush=True,
             )
-            return token, int(fields[1]) if fields[0] == "DONE" else stats[1], stats
+            return token, info["cached_tokens"] if tag == "DONE" else stats[1], stats
     raise RuntimeError(p.wait())
 
 
