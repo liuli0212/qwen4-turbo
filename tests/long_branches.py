@@ -29,21 +29,15 @@ proc = subprocess.run(
     text=True, capture_output=True, check=True, timeout=450,
 )
 hits, outputs, current, slots, timing = [], [], [], [], []
-active = None
 memory = []
 for line in proc.stdout.splitlines():
-    if line.startswith("SLOT "):
-        # Native selection and the final store report both emit SLOT.
-        slot = int(line.split()[1])
-        assert active is None or active == slot
-        active = slot
     if line.startswith("MEMORY "):
-        memory.append(json.loads(line[7:])["slots"])
+        payload = json.loads(line[7:])
+        slots.append(payload["active_slot"])
+        memory.append(payload["slots"])
     if line.startswith("TOK "):
         current.append(int(line.split()[1]))
     if line.startswith("DONE "):
-        slots.append(active)
-        active = None
         info = json.loads(line[5:])
         hits.append(info["cached_tokens"])
         timing.append(info["prefill_ms"])

@@ -353,6 +353,9 @@ struct Qwen4Engine::Impl {
         std::deque<Snapshot> points;
         uint64_t uid = 0;
         uint64_t last_used = 0;
+        uint64_t owner_id = 0;
+        double last_used_sec = -1.0;
+        double reclaim_retry_sec = 0.0;
         int dflash_valid_pos = 0;
         int prompt_anchor = -1;
         bool transient = false;
@@ -363,6 +366,16 @@ struct Qwen4Engine::Impl {
         PageStore::Lease lease;
         PageStore::Ticket ticket;
         std::vector<PageStore::Digest> disk_groups;
+
+        bool has_resident_memory() const {
+            if (!prefix.empty() || !points.empty()) return true;
+            for (const auto& lc : kv) {
+                if (lc.k_cache || lc.v_cache || lc.iblk_cache ||
+                    !lc.cold_k.codes.empty() || !lc.cold_v.codes.empty())
+                    return true;
+            }
+            return false;
+        }
 
         Snapshot* point_at(int pos) {
             for (auto& point : points)
@@ -387,6 +400,12 @@ struct Qwen4Engine::Impl {
     int slot_limit = 0;
     uint64_t use_counter = 0;
     uint64_t next_branch_uid = 0;
+    uint64_t reclaim_count = 0;
+    uint64_t reclaim_deferred = 0;
+    uint64_t reclaim_released_bytes = 0;
+    static double monotonic_seconds() {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
     Branch& current() { return branches[active]; }
     size_t qsa_count() const { return weights.layers.size() - linear.size(); }
 

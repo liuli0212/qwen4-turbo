@@ -5,6 +5,7 @@
 #include "diagnostics.hpp"
 
 #include <atomic>
+#include <charconv>
 #include <cmath>
 #include <csignal>
 #include <cstdio>
@@ -49,13 +50,23 @@ static void json_num_field(const char* prefix, double v, int precision = 3) {
     else printf("%snull", prefix);
 }
 
+static bool parse_nonneg_int(const std::string& s, int& out) noexcept {
+    if (s.empty()) return false;
+    const char* end = s.data() + s.size();
+    auto res = std::from_chars(s.data(), end, out, 10);
+    return res.ec == std::errc{} && res.ptr == end && out >= 0;
+}
+
 static bool handle_maintenance(Qwen4Engine& eng, const std::string& command, std::istream& input) {
     bool ok;
     if (command == "RECLAIM") {
-        int index;
-        if (!(input >> index) || !(input >> std::ws).eof() || !slot::is_valid(index))
-            throw std::invalid_argument("Invalid reclaim slot");
-        ok = eng.reclaim_slot(index);
+        std::string arg;
+        int min_idle_seconds = -1;
+        if (!(input >> arg) || !(input >> std::ws).eof() || !parse_nonneg_int(arg, min_idle_seconds))
+            throw std::invalid_argument("Invalid reclaim timeout");
+        @autoreleasepool {
+            ok = eng.reclaim_idle(min_idle_seconds);
+        }
         eng.report_store();
     } else if (command == "FLUSH" || command == "DROP") {
         // Urgent pressure can drop memory without starting new SSD writes.
@@ -77,6 +88,7 @@ static void finish_request(Qwen4Engine& eng, const SpeculativeStats& st) {
     const int reason = g_cancel.load() ? g_reason.load() : 0;
     if (!reason || reason == SIGURG) eng.persist_cache();
     else if (reason != SIGUSR2) eng.discard_staging();
+    eng.complete_request(reason == SIGUSR2);
     eng.report_store();
     if (std::getenv("Q4_PERF_STATS")) {
         printf("PERF {\"prefill_tokens\":%d,\"steps\":%d,\"draft_proposed\":%d,"

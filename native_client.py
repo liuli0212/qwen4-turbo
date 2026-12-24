@@ -20,8 +20,8 @@ def write_agent_frame(
     transient,
     base_length,
     anchor,
-    slot,
-    pin_mask,
+    job_id,
+    held_ids,
     remaining,
     sampling,
     prompt,
@@ -31,6 +31,8 @@ def write_agent_frame(
     """Write one binary request header, token payload and 2Q4V vision bundle."""
     # Mirror the native header order. BASE excludes replayed output,
     # while ANCHOR identifies a checkpoint shared across tool repairs.
+    # JOB identifies this request for in-place resume; HOLD lists other
+    # suspended requests whose native cache state must not be evicted.
     fields = []
     if transient:
         fields.append("TRANSIENT")
@@ -38,10 +40,10 @@ def write_agent_frame(
         fields.append(f"BASE {base_length}")
     if anchor:
         fields.append(f"ANCHOR {anchor}")
-    if slot is not None:
-        fields.append(f"R {slot}")
-    elif pin_mask:
-        fields.append(f"PIN {pin_mask}")
+    if job_id:
+        fields.append(f"JOB {job_id}")
+    if held_ids:
+        fields.append("HOLD " + ",".join(str(i) for i in held_ids))
     count = len(prompt) + len(output)
     fields.append(f"S {remaining} 1 {sampling} @{count}\n")
     pipe.write(" ".join(fields).encode())

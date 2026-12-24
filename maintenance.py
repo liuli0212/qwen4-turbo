@@ -1,4 +1,4 @@
-"""Memory pressure, model idle policy and parked KV slot accounting."""
+"""Memory pressure and global model idle policy."""
 
 import ctypes
 from dataclasses import dataclass
@@ -59,8 +59,10 @@ class IdlePolicy:
             and self.last_save < used and now >= self.retry_save
         ):
             return "IDLESAVE"
-        # Give the active turn five seconds before considering a parked slot.
-        return "RECLAIM" if elapsed >= 5 else None
+        # Give the active turn five seconds before asking the engine to reclaim idle memory.
+        if self.config.slot_idle_seconds > 0 and elapsed >= 5:
+            return "RECLAIM"
+        return None
 
     def record(self, command, ok, now):
         if ok and command in ("SAVE", "IDLESAVE", "TRIM", "PACK"):
@@ -70,72 +72,3 @@ class IdlePolicy:
         if command in TRIMMING:
             self.last_trim = now
             self.trims += 1
-
-
-class SlotMemory:
-    """Monotonic ages for residency, independent of global model idle time.
-
-    Updates and snapshots are serialized by the worker queue condition.
-    """
-
-    def __init__(self, timeout, slot_count):
-        self.timeout = timeout
-        self.slot_count = slot_count
-        self.reclaimed = self.deferred = self.released_bytes = 0
-        self.reset()
-
-    def reset(self):
-        self.report = {}
-        self.used = {}
-        self.retry = {}
-
-    def update(self, report, *, used_at=None):
-        self.report = report
-        occupied = {s["slot"] for s in report["slots"] if s["tokens"] or s["snapshots"]}
-        self.used = {i: t for i, t in self.used.items() if i in occupied}
-        selected = report["active_slot"]
-        if used_at is not None and selected in occupied:
-            self.used[selected] = used_at
-            self.retry.pop(selected, None)
-
-    def candidate(self, now):
-        selected = self.report.get("active_slot")
-        if not self.timeout or selected not in range(self.slot_count):
-            return None
-        eligible = (
-            i
-            for i, last in self.used.items()
-            if i < self.slot_count
-            and i != selected
-            and now - last >= self.timeout
-            and now >= self.retry.get(i, 0)
-        )
-        return min(eligible, key=self.used.get, default=None)
-
-    def record_reclaim(self, slot, released, ok, now):
-        if ok:
-            self.reclaimed += 1
-            self.released_bytes += released
-        else:
-            self.deferred += 1
-            self.retry[slot] = now + 300
-
-    def snapshot(self, now):
-        slots = [
-            dict(
-                s,
-                idle_seconds=int(now - self.used[s["slot"]])
-                if s["slot"] in self.used
-                else None,
-            )
-            for s in self.report.get("slots", [])
-        ]
-        return dict(
-            self.report,
-            slots=slots,
-            kv_bytes=sum(s["kv_bytes"] for s in slots),
-            snapshot_bytes=sum(s["snapshot_bytes"] for s in slots),
-            reclaimed=self.reclaimed,
-            deferred=self.deferred,
-            released_bytes=self.released_bytes,
-        )

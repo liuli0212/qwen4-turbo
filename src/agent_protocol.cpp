@@ -1,4 +1,5 @@
 #include "agent_protocol.hpp"
+#include <algorithm>
 #include <charconv>
 #include <string_view>
 
@@ -12,6 +13,25 @@ bool parse_strict_int(std::string_view s, Int& out) noexcept {
     const char* end = s.data() + s.size();
     auto res = std::from_chars(s.data(), end, out, 10);
     return res.ec == std::errc{} && res.ptr == end;
+}
+
+bool parse_hold_list(std::string_view s, std::vector<uint64_t>& out) {
+    out.clear();
+    if (s.empty()) return false;
+    size_t start = 0;
+    while (true) {
+        const size_t comma = s.find(',', start);
+        const std::string_view item = (comma == std::string_view::npos)
+            ? s.substr(start)
+            : s.substr(start, comma - start);
+        uint64_t id = 0;
+        if (!parse_strict_int(item, id) || id == 0) return false;
+        if (out.size() >= slot::count) return false;
+        if (std::find(out.begin(), out.end(), id) != out.end()) return false;
+        out.push_back(id);
+        if (comma == std::string_view::npos) return true;
+        start = comma + 1;
+    }
 }
 
 } // namespace
@@ -74,17 +94,23 @@ static void read_options(std::string tok, std::istream& input, int max_seq, Gene
     read_boundary("BASE", cache.original_length, "Invalid original prompt length");
     read_boundary("ANCHOR", cache.boundary, "Invalid prompt boundary");
 
-    if (tok == "R") {
-        if (!(input >> cache.reserved_slot) || !(input >> tok) || tok != "S" ||
-            !slot::is_valid(cache.reserved_slot))
-            throw std::invalid_argument("Invalid slot request");
-    } else if (tok == "PIN") {
-        int mask = -1;
-        if (!(input >> mask) || !(input >> tok) || tok != "S" ||
-            mask < 0 || mask > int(slot::all_slots_mask))
-            throw std::invalid_argument("Invalid pin mask");
-        cache.pinned_mask = uint32_t(mask);
+    bool expect_sampling = false;
+    if (tok == "JOB") {
+        std::string id_str;
+        if (!(input >> id_str) || !parse_strict_int(id_str, cache.job_id) || cache.job_id == 0 ||
+            !(input >> tok))
+            throw std::invalid_argument("Invalid job id");
+        expect_sampling = true;
     }
+    if (tok == "HOLD") {
+        std::string list_str;
+        if (!(input >> list_str) || !parse_hold_list(list_str, cache.held_job_ids) ||
+            (cache.job_id != 0 && cache.holds(cache.job_id)) || !(input >> tok))
+            throw std::invalid_argument("Invalid hold list");
+        expect_sampling = true;
+    }
+    if (expect_sampling && tok != "S")
+        throw std::invalid_argument("Expected sampling params");
 
     if (tok != "S") {
         if (!parse_strict_int(tok, req.max_tokens))

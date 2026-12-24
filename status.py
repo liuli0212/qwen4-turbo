@@ -52,9 +52,8 @@ def console(s):
     print(
         f"完成 {s['completed']}（含停止词 {s['stopped']}）    取消 {s['cancelled']}    排队 {s['queued']}    让出 GPU {s['yields']}    异常 {s['errors']}    无效工具组 {s['invalid_calls']}"
     )
-    if s.get("slot_limits"):
-        limits = " / ".join(f"{n:,}" for n in s["slot_limits"])
-        print(f"会话上限    槽位 0 / 1 / 2    {limits} token（含输出预算）")
+    if s.get("max_concurrent") and s.get("max_seq_len"):
+        print(f"并发上限    {s['max_concurrent']} 会话 × {s['max_seq_len']:,} token（含输出预算）")
     mem = s.get("memory", {})
     if mem.get("slots"):
         print(f"会话 KV {mem['kv_bytes']/2**30:.2f} GiB    快照 {mem['snapshot_bytes']/2**30:.2f} GiB"

@@ -67,7 +67,7 @@ with (
             "Generate a short title.",
         ]
         lengths = [post(prompt)[0] for prompt in prompts]
-        assert [r["slot"] for r in stats()["recent"][-3:]] == [0, 1, 2]
+        assert stats()["memory"]["active_slot"] == 2
         for color in ("red", "blue", "red"):
             pic = io.BytesIO()
             Image.new("RGB", (288, 256), color).save(pic, "PNG")
@@ -85,7 +85,7 @@ with (
             assert color in answer, answer
         # The title in slot 2 is cheaper to replace than either text session
         # and do NOT evict long text sessions in slots 0 and 1.
-        assert all(r["slot"] == 2 for r in stats()["recent"][-3:])
+        assert stats()["memory"]["active_slot"] == 2
         cached = [post(prompt)[1] for prompt in prompts[:2]]
         print("after images", lengths[:2], cached)
         assert lengths[:2] == cached

@@ -1,4 +1,4 @@
-// Pure routing, multimodal prefix and PIN/R matrix tests. No Metal device or model required.
+// Pure routing, multimodal prefix, JOB/HOLD and reclaim candidate tests. No Metal device or model required.
 #include "../src/slot_policy.hpp"
 #include <cassert>
 #include <cstdio>
@@ -12,6 +12,13 @@ struct Branch {
     std::vector<Point> points;
     bool transient = false;
     uint64_t last_used = 0;
+    uint64_t owner_id = 0;
+    double last_used_sec = -1.0;
+    double reclaim_retry_sec = 0.0;
+
+    bool has_resident_memory() const {
+        return !prefix.empty() || !points.empty();
+    }
 };
 
 static void test_multimodal_prefix() {
@@ -78,29 +85,76 @@ static void test_routing() {
     assert(select().index == 1); // oldest of three long conversations
 
     // Compare checkpoint depths, not just raw prefix lengths.
-    branches[0] = {input, {}, {{1}}};
-    branches[1] = {{1, 2, 3, 9}, {}, {{2}, {4}}};
-    branches[2] = {input, {}, {{3}}};
+    branches[0] = {input, {}, {{1}}, false, 0, 10};
+    branches[1] = {{1, 2, 3, 9}, {}, {{2}, {4}}, false, 0, 20};
+    branches[2] = {input, {}, {{3}}, false, 0, 30};
+    const std::array<uint64_t, slot::count> ids{10, 20, 30};
     for (uint32_t mask = 0; mask < 7; ++mask) {
-        auto sel = select({.pinned_mask = mask});
+        std::vector<uint64_t> holds;
+        for (int i = 0; i < slot::count; ++i)
+            if (mask & (1u << i)) holds.push_back(ids[i]);
+        auto sel = select({.held_job_ids = holds});
         int expected = !(mask & 4) ? 2 : !(mask & 2) ? 1 : 0;
         assert(sel.index == expected && sel.mem_pos == expected + 1);
         for (int i = 0; i < slot::count; ++i) branches[i].prefix[0] = 8;
-        auto miss = select({.pinned_mask = mask});
+        auto miss = select({.held_job_ids = holds});
         assert(!(mask & (1u << miss.index)) && !miss.mem_pos);
         for (auto& b : branches) b.prefix[0] = 1;
     }
+
+    // Resume an existing job in place, ignoring deeper matches in other slots.
     for (int i = 0; i < slot::count; ++i) {
-        auto res = select({.reserved_slot = i});
+        auto res = select({.job_id = ids[i]});
         assert(res.index == i && res.mem_pos == i + 1);
     }
-    for (auto req : {CacheRequest{.reserved_slot = 3}, CacheRequest{.pinned_mask = 7},
-                     CacheRequest{.pinned_mask = 8}, CacheRequest{.reserved_slot = 1, .pinned_mask = 2}}) {
+    // After a process restart (all owner_id == 0), a known job_id falls back cleanly.
+    for (auto& b : branches) b.owner_id = 0;
+    auto restarted = select({.job_id = 20});
+    assert(restarted.index == 2 && restarted.mem_pos == 3);
+
+    branches[0].owner_id = 10;
+    branches[1].owner_id = 20;
+    branches[2].owner_id = 30;
+    for (auto req : {
+             CacheRequest{.held_job_ids = {10, 20, 30}},
+             CacheRequest{.held_job_ids = {0}},
+             CacheRequest{.held_job_ids = {10, 10}},
+             CacheRequest{.held_job_ids = {10, 20, 30, 40}},
+             CacheRequest{.job_id = 10, .held_job_ids = {10}},
+         }) {
         try {
             select(req);
             assert(false);
         } catch (const std::invalid_argument&) {}
     }
+}
+
+static void test_reclaim_candidate() {
+    std::array<Branch, slot::count> branches;
+    const std::vector<int> data{1, 2, 3};
+    branches[0] = {data, {}, {{3}}, false, 0, 0, 100.0, 0.0};
+    branches[1] = {data, {}, {{3}}, false, 0, 0, 200.0, 0.0};
+    // Slot 2 has no resident memory even though its timestamp is old.
+    branches[2] = {{}, {}, {}, false, 0, 0, 10.0, 0.0};
+
+    // Active slot 1; oldest eligible is slot 0 (idle 1800s at now=1900).
+    assert(slot::pick_reclaim_candidate(branches, 1, 1899.0, 1800.0) == -1);
+    assert(slot::pick_reclaim_candidate(branches, 1, 1900.0, 1800.0) == 0);
+    // Active slot 0 cannot reclaim itself; slot 1 is only idle for 1700s at now=1900.
+    assert(slot::pick_reclaim_candidate(branches, 0, 1900.0, 1800.0) == -1);
+    assert(slot::pick_reclaim_candidate(branches, 0, 2000.0, 1800.0) == 1);
+    // Cooldown after a deferred reclaim attempt skips slot 0 until retry deadline.
+    branches[0].reclaim_retry_sec = 2200.0;
+    assert(slot::pick_reclaim_candidate(branches, 1, 2199.0, 1800.0) == -1);
+    assert(slot::pick_reclaim_candidate(branches, 1, 2200.0, 1800.0) == 0);
+    // Immediate reclaim (min_idle_sec == 0) works; negative disables.
+    branches[0].reclaim_retry_sec = 0.0;
+    assert(slot::pick_reclaim_candidate(branches, 1, 100.0, 0.0) == 0);
+    assert(slot::pick_reclaim_candidate(branches, 1, 10000.0, -1.0) == -1);
+    assert(slot::pick_reclaim_candidate(branches, 3, 10000.0, 0.0) == -1);
+    // Both resident: picks the oldest inactive slot.
+    branches[2] = {data, {}, {{3}}, false, 0, 0, 50.0, 0.0};
+    assert(slot::pick_reclaim_candidate(branches, 1, 1900.0, 1800.0) == 2);
 }
 
 int main() {
@@ -117,13 +171,14 @@ int main() {
     const std::vector<int> prompt{1, 2, tok::vision_start, tok::image_pad, tok::vision_end};
     const ImageSpan image{1, 3, 2, 2, 0}, changed{2, 3, 2, 2, 0};
     std::array<Branch, slot::count> branches;
-    branches[2] = {prompt, {image}, {{2}, {5}}};
+    branches[2] = {prompt, {image}, {{2}, {5}}, false, 0, 77};
     const auto partial = slot::plan(branches, prompt, {changed}, {});
     assert(partial.index == 2 && partial.mem_pos == 2);
-    const auto resumed_hit = slot::plan(branches, prompt, {image}, {.reserved_slot = 2});
+    const auto resumed_hit = slot::plan(branches, prompt, {image}, {.job_id = 77});
     assert(resumed_hit.mem_pos == 5);
 
     test_multimodal_prefix();
     test_routing();
-    std::puts("Slot routing, multimodal prefix, eviction, PIN/R matrix and prompt anchors passed");
+    test_reclaim_candidate();
+    std::puts("Slot routing, multimodal prefix, eviction, JOB/HOLD matrix, reclaim and prompt anchors passed");
 }

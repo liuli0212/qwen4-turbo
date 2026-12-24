@@ -72,7 +72,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 break
         # Cancel during the first chunk, before it becomes eligible for I/O.
         print(1, 1, *tokens[:14000], file=p.stdin, flush=True)
-        assert next(p.stdout).startswith("SLOT ")
+        assert next(p.stdout) == "STARTED\n"
         p.send_signal(signal.SIGUSR1)
         for line in p.stdout:
             if line.startswith("DONE "):

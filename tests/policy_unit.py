@@ -139,19 +139,18 @@ def decisions():
     q = Queue()
     fg = Job(range(200000), 200, False)
     fg.priority = "foreground"
-    fg.slot = 0
     hot = Job(range(500), 200, False)
     hot.priority = "foreground"
     bg = Job(range(65000), 200, False)
     bg.priority = "background"
     q.active = bg
     q.waiting = [hot]
-    assert q.yield_to_waiter(bg, 1, 0.25)
+    assert q.yield_to_waiter(bg, 0.25)
     q.next = None
     q.active = fg
     q.waiting = [bg]
-    assert not q.yield_to_waiter(fg, 0, 4.99)
-    assert q.yield_to_waiter(fg, 0, 5)
+    assert not q.yield_to_waiter(fg, 4.99)
+    assert q.yield_to_waiter(fg, 5)
     q.waiting = [bg, hot]
     bg.queued = hot.queued
     assert q.choose() is hot

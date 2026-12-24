@@ -37,9 +37,9 @@ large = background(size + 10 - len(enc.encode(background(10))))
 assert len(enc.encode(large)) == size
 small = [dict(role="user", content="Reply with only the number 13.")]
 with tempfile.TemporaryDirectory() as tmp, service(tmp), ThreadPoolExecutor(1) as pool:
-    assert stats()["slot_limits"] == [524288] * 3
+    assert stats()["max_concurrent"] == 3 and stats()["max_seq_len"] == 524288
     first, _ = request(small)
-    assert "13" in first and stats()["recent"][-1]["slot"] == 0
+    assert "13" in first and stats()["memory"]["active_slot"] == 0
     long_job = pool.submit(request, large, q4_priority="background")
     for _ in range(200):
         if stats()["active_priority"] == "background":
@@ -54,7 +54,7 @@ with tempfile.TemporaryDirectory() as tmp, service(tmp), ThreadPoolExecutor(1) a
     answer, usage = long_job.result()
     state = stats()
     print("first pass", state["recent"][-1], "answer", answer[:30], flush=True)
-    assert state["yields"] > 0 and state["recent"][-1]["slot"] == 1
+    assert state["yields"] > 0 and state["memory"]["active_slot"] == 1
     capacity = state["memory"]["slots"][1]["capacity_tokens"]
     assert size <= capacity < size + budget, capacity
     print("Input, output budget, allocated KV capacity", size, budget, capacity)

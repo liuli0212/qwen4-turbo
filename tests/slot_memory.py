@@ -32,9 +32,9 @@ def send(command):
     raise RuntimeError("worker exited")
 
 
-def request(slot, ids, transient=False):
+def request(ids, transient=False):
     mode = "TRANSIENT " if transient else ""
-    return send(f"{mode}R {slot} S 4 0 0 1 0 -1 " + " ".join(map(str, ids)))
+    return send(f"{mode}S 4 0 0 1 0 -1 " + " ".join(map(str, ids)))
 
 
 with tempfile.TemporaryDirectory() as tmp, subprocess.Popen(
@@ -46,8 +46,8 @@ with tempfile.TemporaryDirectory() as tmp, subprocess.Popen(
     try:
         a, b = tokens[:8192], [42] + tokens[1:6144]
         assert send("FLUSH")[2]["score_bytes"] > 0
-        assert request(0, a[:6144])[0] == 0
-        hit, expected, memory, _ = request(0, a)
+        assert request(a[:6144])[0] == 0
+        hit, expected, memory, _ = request(a)
         assert 6144 <= hit <= 6147
         slot = memory["slots"][0]
         assert slot["tokens"] >= len(a) and slot["capacity_tokens"] >= slot["tokens"]
@@ -55,36 +55,40 @@ with tempfile.TemporaryDirectory() as tmp, subprocess.Popen(
         chunk = min(8192, max(2048, int(os.getenv("Q4_CHUNK", "4096"))))
         assert memory["ik_ring_bytes"] == ((chunk + 6) & ~3) * 256 * 10
         assert slot["snapshot_bytes"] > 0 and slot["snapshots"] > 0
-        _, answer, state, _ = request(1, b)
-        assert send("RECLAIM 1")[0] == 0  # selected slot
+        _, answer, state, _ = request(b)
+        assert send("RECLAIM 999999")[0] == 0  # not yet idle
         before = send("FLUSH")[3]
         ok, _, after, written = send("RECLAIM 0")
         assert ok and written[1] > before[1]  # idle top-up
+        assert after["reclaimed"] == 1
         assert after["slots"][0]["kv_bytes"] == after["slots"][0]["snapshot_bytes"] == 0
         assert after["slots"][1] == state["slots"][1]
-        assert request(1, b)[:2] == (len(b), answer)
-        hit, restored, _, counters = request(0, a)
+        assert request(b)[:2] == (len(b), answer)
+        hit, restored, _, counters = request(a)
         assert (hit, restored) == (len(a), expected)
         assert counters[2] == len(a) and not counters[3]
-        request(2, [11] * 128, True)
-        request(0, a)
+        # Place transient scratch in slot 2, refresh b (slot 1) then a (slot 0)
+        # so slot 2 is the oldest inactive slot when RECLAIM 0 runs.
+        request([11] * 128, True)
+        request(b)
+        request(a)
         before = send("FLUSH")[3]
-        ok, _, _, counters = send("RECLAIM 2")
-        assert ok and counters == before
+        ok, _, after, counters = send("RECLAIM 0")
+        assert ok and counters == before and after["slots"][2]["kv_bytes"] == 0
         # An SSD index can disappear due to quota eviction. Keep the only
         # remaining RAM copy without invalidating the other slot.
-        request(1, b)
+        request(b)
         index = next(Path(tmp).rglob("8192-*.idx"))
         index.unlink()
         assert send("RECLAIM 0")[0] == 0
-        assert request(0, a)[:2] == (len(a), expected)
+        assert request(a)[:2] == (len(a), expected)
         # A read-only fork must not replace a missing parent checkpoint.
-        request(0, a + [555] * 1400, True)
-        request(1, b)
+        request(a + [555] * 1400, True)
+        request(b)
         before = send("FLUSH")[3]
         ok, _, _, counters = send("RECLAIM 0")
         assert not ok and counters == before
-        assert request(0, a)[:2] == (len(a), expected)
+        assert request(a)[:2] == (len(a), expected)
         print("Targeted release, top-up, hot hit, SSD replay and protected parent passed")
     finally:
         p.stdin.close()

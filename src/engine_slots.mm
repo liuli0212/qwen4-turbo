@@ -265,24 +265,60 @@ static size_t snapshot_bytes(const auto& snapshots) {
     return bytes;
 }
 
+struct BranchMemory {
+    size_t capacity_tokens = 0;
+    size_t kv_bytes = 0;
+    size_t packed_bytes = 0;
+    size_t snap_bytes = 0;
+};
+
+static BranchMemory measure_branch_memory(const auto& branch) {
+    BranchMemory m;
+    for (const auto& lc : branch.kv) {
+        m.capacity_tokens = size_t(lc.cap_pages) * kv::page_tokens;
+        m.kv_bytes += lc.k_cache.length + lc.v_cache.length + lc.iblk_cache.length;
+        for (const auto* cold : {&lc.cold_k, &lc.cold_v})
+            m.packed_bytes += cold->codes.capacity() + cold->scales.capacity() * sizeof(float) +
+                              cold->tail.capacity() * sizeof(uint16_t);
+    }
+    m.kv_bytes += m.packed_bytes;
+    m.snap_bytes = snapshot_bytes(branch.points);
+    return m;
+}
+
 void Qwen4Engine::Impl::report_memory() const {
-    printf("MEMORY {\"active_slot\":%d,\"score_bytes\":%zu,\"ik_ring_bytes\":%zu,\"pool_bytes\":%zu,\"slots\":[", active,
-           size_t(scratch.qsa_scores.length), ik_rows * ik_row_bytes * scratch.ik_ring.size(), snapshot_bytes(snap_pool));
+    const double now = monotonic_seconds();
+    std::array<BranchMemory, slot::count> stats;
+    size_t total_kv = 0, total_snap = 0;
+    for (int i = 0; i < slot::count; ++i) {
+        stats[i] = measure_branch_memory(branches[i]);
+        total_kv += stats[i].kv_bytes;
+        total_snap += stats[i].snap_bytes;
+    }
+    printf("MEMORY {\"active_slot\":%d,\"kv_bytes\":%zu,\"snapshot_bytes\":%zu,"
+           "\"score_bytes\":%zu,\"ik_ring_bytes\":%zu,\"pool_bytes\":%zu,"
+           "\"reclaimed\":%llu,\"deferred\":%llu,\"released_bytes\":%llu,\"slots\":[",
+           active, total_kv, total_snap,
+           size_t(scratch.qsa_scores.length),
+           ik_rows * ik_row_bytes * scratch.ik_ring.size(),
+           snapshot_bytes(snap_pool),
+           (unsigned long long)reclaim_count,
+           (unsigned long long)reclaim_deferred,
+           (unsigned long long)reclaim_released_bytes);
     for (int i = 0; i < slot::count; ++i) {
         const auto& branch = branches[i];
-        size_t bytes = 0, packed = 0, capacity = 0;
-        for (const auto& lc : branch.kv) {
-            capacity = size_t(lc.cap_pages) * QSA_PAGE_TOKENS;
-            bytes += lc.k_cache.length + lc.v_cache.length + lc.iblk_cache.length;
-            for (const auto* cold : {&lc.cold_k, &lc.cold_v})
-                packed += cold->codes.capacity() + cold->scales.capacity() * sizeof(float) +
-                          cold->tail.capacity() * sizeof(uint16_t);
-        }
+        const auto& m = stats[i];
+        const bool occupied = !branch.prefix.empty() || !branch.points.empty();
         printf("%s{\"slot\":%d,\"tokens\":%zu,\"capacity_tokens\":%zu,"
                "\"kv_bytes\":%zu,\"packed_bytes\":%zu,\"snapshots\":%zu,"
-               "\"snapshot_bytes\":%zu,\"transient\":%s}",
-               i ? "," : "", i, branch.prefix.size(), capacity, bytes + packed, packed,
-               branch.points.size(), snapshot_bytes(branch.points), branch.transient ? "true" : "false");
+               "\"snapshot_bytes\":%zu,\"transient\":%s,\"idle_seconds\":",
+               i ? "," : "", i, branch.prefix.size(), m.capacity_tokens,
+               m.kv_bytes, m.packed_bytes, branch.points.size(), m.snap_bytes,
+               branch.transient ? "true" : "false");
+        if (occupied && branch.last_used_sec >= 0.0)
+            printf("%lld}", (long long)std::max(0.0, now - branch.last_used_sec));
+        else
+            printf("null}");
     }
     puts("]}");
 }
@@ -295,6 +331,8 @@ void Qwen4Engine::reset_cache() {
     for (auto& point : branch.points) x.release_snap(std::move(point));
     branch.points.clear();
     branch.reused_pos = branch.saved_pos = 0;
+    branch.last_used_sec = -1.0;
+    branch.reclaim_retry_sec = 0.0;
     branch.ticket.reset();
     branch.approximate = false;
     branch.uid = ++x.next_branch_uid;
@@ -372,21 +410,39 @@ bool Qwen4Engine::maintenance(bool trim, int spacing) {
     return ok;
 }
 
-bool Qwen4Engine::reclaim_slot(int index) {
+void Qwen4Engine::complete_request(bool suspended) {
+    auto& branch = impl_->current();
+    if (!branch.prefix.empty() || !branch.points.empty()) {
+        branch.last_used_sec = Impl::monotonic_seconds();
+        branch.reclaim_retry_sec = 0.0;
+    }
+    if (!suspended) branch.owner_id = 0;
+}
+
+bool Qwen4Engine::reclaim_idle(int min_idle_seconds) {
     auto& x = *impl_;
-    if (!slot::is_valid(index) || index == x.active)
-        return false;
+    for (auto& b : x.branches) b.owner_id = 0;
+    const double now = Impl::monotonic_seconds();
+    const int index = slot::pick_reclaim_candidate(
+        x.branches, x.active, now, double(min_idle_seconds));
+    if (index < 0) return false;
     auto& branch = x.branches[index];
-    if (branch.kv.empty()) return false;
+    const auto mem = measure_branch_memory(branch);
+    const size_t released = mem.kv_bytes + mem.snap_bytes;
     x.wait_pending_rollback();
-    if (!x.prepare_reclaim(index)) return false;
+    if (!x.prepare_reclaim(index)) {
+        ++x.reclaim_deferred;
+        branch.reclaim_retry_sec = now + slot::reclaim_retry_delay_sec;
+        return false;
+    }
     x.discard(branch);
+    ++x.reclaim_count;
+    x.reclaim_released_bytes += released;
     return true;
 }
 
 void Qwen4Engine::report_store() {
     if (std::getenv("Q4_SLOT_METRICS")) impl_->report_memory();
-    printf("SLOT %d\n", impl_->active);
     auto& s = impl_->store;
     printf("STORE {\"enabled\":%s,\"written_bytes\":%llu,\"restored_tokens\":%llu,\"errors\":%llu}\n",
            s.enabled ? "true" : "false",

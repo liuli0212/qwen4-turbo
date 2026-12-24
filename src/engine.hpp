@@ -121,7 +121,8 @@ public:
     bool maintenance(bool trim, int spacing);
     void pack_idle();
     void report_store();
-    bool reclaim_slot(int slot);
+    bool reclaim_idle(int min_idle_seconds);
+    void complete_request(bool suspended);
     void record_commit(const std::vector<int>& tokens, int count, int next_token);
     void checkpoint();
 

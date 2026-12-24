@@ -286,7 +286,6 @@ class Trace:
                 prompt_tokens=sum(j.length for j in self.jobs),
                 cached_tokens=sum(j.cached or 0 for j in self.jobs),
                 completion_tokens=sum(j.generated for j in self.jobs),
-                slots=[j.slot for j in self.jobs],
                 stopped=any(j.stopped for j in self.jobs),
                 host_peak_rss_gib=_host_peak_rss_gib(),
             )

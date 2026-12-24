@@ -13,11 +13,15 @@ namespace q4t {
 
 // These hints belong to a single input frame, including a resumed generation.
 struct CacheRequest {
-    int reserved_slot = -1;
-    uint32_t pinned_mask = 0;
+    uint64_t job_id = 0;
+    std::vector<uint64_t> held_job_ids;
     int original_length = 0;
     int boundary = 0;
     bool transient = false;
+
+    bool holds(uint64_t id) const noexcept {
+        return id != 0 && std::find(held_job_ids.begin(), held_job_ids.end(), id) != held_job_ids.end();
+    }
 
     int prompt_anchor(const std::vector<int>& tokens) const {
         const int length = int(tokens.size());
@@ -36,10 +40,10 @@ struct CacheRequest {
 
 namespace slot {
 constexpr int count = 3;
-constexpr uint32_t all_slots_mask = (1u << count) - 1u;
 constexpr bool is_valid(int index) { return index >= 0 && index < count; }
 constexpr size_t snapshot_limit = 7;
 constexpr int prefix_interval = 16384;
+constexpr double reclaim_retry_delay_sec = 300.0;
 
 inline bool in_any_span(const std::vector<ImageSpan>& spans, int pos) {
     for (const auto& s : spans) {
@@ -122,28 +126,62 @@ struct Selection {
     int mem_pos = 0;
 };
 
-// All slots have the same capacity. Resume in place, otherwise prefer the
-// deepest usable checkpoint and consult eviction cost only on a miss.
+inline void validate_holds(const CacheRequest& request) {
+    if (request.held_job_ids.size() > size_t(count))
+        throw std::invalid_argument("Invalid hold list");
+    for (size_t i = 0; i < request.held_job_ids.size(); ++i) {
+        const uint64_t id = request.held_job_ids[i];
+        if (id == 0 || (request.job_id != 0 && id == request.job_id))
+            throw std::invalid_argument("Invalid hold list");
+        for (size_t j = 0; j < i; ++j)
+            if (request.held_job_ids[j] == id)
+                throw std::invalid_argument("Invalid hold list");
+    }
+}
+
+// All slots have the same capacity. Resume an existing job in place when it
+// still owns a slot; otherwise prefer the deepest usable checkpoint while
+// preserving slots held by other suspended jobs, consulting eviction cost on a miss.
 inline Selection plan(const auto& branches, const std::vector<int>& tokens,
                       const std::vector<ImageSpan>& images, const CacheRequest& request) {
-    if (request.pinned_mask & ~all_slots_mask)
-        throw std::invalid_argument("Invalid pin mask");
-    if (request.reserved_slot >= 0) {
-        const int i = request.reserved_slot;
-        if (!is_valid(i) || request.pinned_mask)
-            throw std::invalid_argument("Invalid reserved slot");
-        return {i, reusable_checkpoint(branches[i], tokens, images)};
+    validate_holds(request);
+    if (request.job_id != 0) {
+        for (int i = 0; i < count; ++i) {
+            if (branches[i].owner_id == request.job_id)
+                return {i, reusable_checkpoint(branches[i], tokens, images)};
+        }
     }
 
     Selection best;
     for (int i = 0; i < count; ++i) {
-        if (request.pinned_mask & (1u << i)) continue;
+        if (request.holds(branches[i].owner_id)) continue;
         const int pos = reusable_checkpoint(branches[i], tokens, images);
         if (pos > best.mem_pos || best.index < 0 ||
             (!best.mem_pos && eviction_rank(branches[i]) < eviction_rank(branches[best.index])))
             best = {i, pos};
     }
-    if (best.index < 0) throw std::invalid_argument("No unpinned slot");
+    if (best.index < 0) throw std::invalid_argument("No available slot");
+    return best;
+}
+
+// Pick the oldest inactive slot that holds memory, has stayed idle for at
+// least min_idle_sec, and is not cooling down after a deferred reclaim attempt.
+inline int pick_reclaim_candidate(const auto& branches, int active,
+                                  double now_sec, double min_idle_sec) {
+    if (min_idle_sec < 0.0 || !is_valid(active)) return -1;
+    int best = -1;
+    double oldest = 0.0;
+    for (int i = 0; i < count; ++i) {
+        if (i == active) continue;
+        const auto& b = branches[i];
+        if (!b.has_resident_memory() || b.last_used_sec < 0.0) continue;
+        if (now_sec - b.last_used_sec < min_idle_sec) continue;
+        if (now_sec < b.reclaim_retry_sec) continue;
+        if (best < 0 || b.last_used_sec < oldest) {
+            best = i;
+            oldest = b.last_used_sec;
+        }
+    }
     return best;
 }
 } // namespace slot

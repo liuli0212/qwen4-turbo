@@ -3,24 +3,28 @@
 from pathlib import Path
 import os
 import sys
+import threading
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import runtime
 from native_client import NativeClient
 from config import WorkerConfig
-from maintenance import IdlePolicy, SlotMemory
+from maintenance import IdlePolicy
 
 
-def run(elapsed, gib, level=1, cold=False, trimmed=False, busy=False, saved=False, slots=None, waiting=False):
+def run(elapsed, gib, level=1, cold=False, trimmed=False, busy=False, saved=False,
+        slot_idle="1800", waiting=False):
     worker = runtime.Worker.__new__(runtime.Worker)
     worker.client = NativeClient()
     worker.client.proc = object()
-    worker.slot_memory = slots or SlotMemory(timeout=1800, slot_count=3)
+    worker.memory = {}
     worker.mem = gib
     worker.used = 1000
-    with patch.dict(os.environ, {"Q4_IDLE_INT8": str(int(cold))}, clear=True):
+    env = {"Q4_IDLE_INT8": str(int(cold)), "Q4_SLOT_IDLE_SECONDS": str(slot_idle)}
+    with patch.dict(os.environ, env, clear=True):
         cfg = WorkerConfig.from_env()
+    worker.config = cfg
     worker.idle = IdlePolicy(cfg, last_trim=1010 if trimmed else 0, last_save=1010 if saved else 0)
     worker.store = {"enabled": True}
     worker.queue = runtime.Queue()
@@ -30,7 +34,7 @@ def run(elapsed, gib, level=1, cold=False, trimmed=False, busy=False, saved=Fals
     if busy:
         worker.queue.active = object()
 
-    def execute(cmd, slot):
+    def execute(cmd):
         assert worker.queue.active == "maintenance"
         calls.append(cmd)
         return True
@@ -46,71 +50,74 @@ def run(elapsed, gib, level=1, cold=False, trimmed=False, busy=False, saved=Fals
 
 
 def test_policy():
-    assert run(299, 45) == []
+    assert run(4, 45) == []
+    assert run(5, 45) == ["RECLAIM"]
+    assert run(5, 45, slot_idle="0") == []
+    assert run(299, 45, slot_idle="0") == []
     assert run(300, 34) == ["IDLESAVE"]
-    assert run(301, 45, saved=True) == []
-    assert run(1801, 64, saved=True) == []
+    assert run(301, 45, saved=True, slot_idle="0") == []
+    assert run(301, 45, saved=True) == ["RECLAIM"]
+    assert run(1801, 64, saved=True, slot_idle="0") == []
     assert run(1801, 65, saved=True) == ["TRIM"]
     assert run(1801, 65, cold=True) == ["PACK"]
-    assert run(1801, 65, trimmed=True, saved=True) == []
+    assert run(1801, 65, trimmed=True, saved=True, slot_idle="0") == []
     assert run(7200, 31, trimmed=True) == ["UNLOAD"]
     assert run(11, 31, level=2, cold=True) == ["DROP"]
     assert run(16, 31, level=4) == ["EVICT"]
     assert run(1801, 48, level=4, busy=True) == []
     assert run(301, 45, busy=True) == []
-    print("Idle save, trim, compression, pressure, unload and busy guard passed")
+    assert run(5, 45, waiting=True) == []
+    print("Idle save, trim, compression, pressure, unload, reclaim and busy guard passed")
 
 
-def test_slot_policy():
-    slots = SlotMemory(timeout=1800, slot_count=3)
-    report = dict(active_slot=0, slots=[
-        dict(slot=i, kv_bytes=128, snapshot_bytes=16, tokens=10, snapshots=1)
-        for i in range(3)])
-    slots.update(report, used_at=0)
-    slots.update(dict(report, active_slot=1), used_at=1000)
-    slots.update(dict(report, active_slot=1))
-    assert slots.candidate(1799) is None and slots.candidate(1800) == 0
-    assert run(801, 45, saved=True, slots=slots) == ["RECLAIM 0"]
-    slots.timeout = 1000
-    assert run(4, 45, saved=True, slots=slots) == []
-    assert run(5, 45, saved=True, slots=slots) == ["RECLAIM 0"]
-    slots.timeout = 1800
-    assert run(801, 45, saved=True, slots=slots, waiting=True) == []
-    assert run(801, 45, saved=True, slots=slots, busy=True) == []
-    assert run(801, 45, saved=True, slots=slots, level=2) == ["DROP"]
-    assert run(7201, 45, saved=True, slots=slots) == ["UNLOAD"]
-    slots.timeout = 0
-    assert slots.candidate(10000) is None
-    slots.timeout = 1800
-    slots.update(dict(report, active_slot=3))
-    assert slots.candidate(10000) is None
-    slots.update(dict(report, active_slot=1))
+def test_reclaim_and_stop():
+    with patch.dict(os.environ, {"Q4_SLOT_IDLE_SECONDS": "1800"}, clear=True):
+        cfg = WorkerConfig.from_env()
     worker = runtime.Worker.__new__(runtime.Worker)
-    worker.queue, worker.slot_memory = runtime.Queue(), slots
+    worker.config = cfg
+    worker.queue = runtime.Queue()
+    worker.idle = IdlePolicy(cfg)
+    worker.encoding = threading.Lock()
+    worker.encoder = Mock()
+    worker.memory = {"active_slot": 1, "reclaimed": 0, "released_bytes": 0}
+    worker.mem = 33
+    worker.used = 1000
     worker.client = NativeClient()
-    worker.client.proc, worker.used = Mock(), 1000
-    worker.client.proc.poll.return_value = None
+    worker.client.proc = Mock(poll=lambda: None)
+    sent = []
     worker.lines = Mock(side_effect=[
         ['IDLE {"footprint_gib":33,"ok":false}'],
-        ['IDLE {"footprint_gib":33,"ok":true}'],
-        ['IDLE {"footprint_gib":32,"ok":true}'],
-        ['IDLE {"footprint_gib":31,"ok":true}'],
+        [
+            'MEMORY {"active_slot":1,"reclaimed":1,"released_bytes":144,"slots":[]}',
+            'IDLE {"footprint_gib":32,"ok":true}',
+        ],
+        [
+            'MEMORY {"active_slot":1,"reclaimed":1,"released_bytes":144,"slots":[]}',
+            'IDLE {"footprint_gib":31,"ok":true}',
+        ],
     ])
-    with patch.object(runtime, "CLOCK", return_value=1801):
-        assert not worker.maintenance("RECLAIM 1")
-        assert not worker.maintenance("RECLAIM 0")
-        assert slots.deferred == 1 and slots.candidate(2100) is None
-    with patch.object(runtime, "CLOCK", return_value=2101):
-        # A newly active request blocks even a previously eligible slot.
-        worker.queue.active = object()
-        assert not worker.maintenance("RECLAIM 0")
-        worker.queue.active = None
-        assert worker.maintenance("RECLAIM 0")
-        assert slots.reclaimed == 1 and slots.released_bytes == 144
+
+    with patch.object(NativeClient, "send_command", side_effect=sent.append):
+        # Declined reclaim must not call FLUSH or poison IdlePolicy.retry_save.
+        assert not worker.maintenance("RECLAIM")
+        assert sent == ["RECLAIM 1800"]
+        assert worker.idle.retry_save == 0
+
+        # Successful reclaim flushes afterward and mirrors the engine's report.
+        assert worker.maintenance("RECLAIM")
+        assert sent == ["RECLAIM 1800", "RECLAIM 1800", "FLUSH"]
         assert worker.mem == 31
-    slots.reset()
-    assert slots.candidate(10000) is None and not slots.snapshot(2101)["slots"]
-    print("Independent slot ages, stale selection, queue protection, retry and release passed")
+        assert worker.memory["reclaimed"] == 1 and worker.memory["released_bytes"] == 144
+
+    # Stopping the native worker clears cached memory and resets suspended jobs.
+    waiting = runtime.Job([1, 2, 3], 4, False)
+    waiting.suspended = True
+    worker.queue.waiting.append(waiting)
+    with patch.object(NativeClient, "stop"):
+        worker.stop()
+    assert worker.mem == 0 and worker.memory == {}
+    assert not waiting.suspended
+    print("Native RECLAIM delegation, non-polluting failure and stop() state reset passed")
 
 
 def test_maintenance_failure():
@@ -140,5 +147,5 @@ def test_maintenance_failure():
 
 if __name__ == "__main__":
     test_policy()
-    test_slot_policy()
+    test_reclaim_and_stop()
     test_maintenance_failure()

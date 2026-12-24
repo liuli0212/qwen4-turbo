@@ -222,6 +222,7 @@ def test_uint8_bundle_meta_cache_and_retry():
     w.client = NativeClient()
     w.client.proc = Mock(stdin=io.BytesIO(), poll=lambda: None)
     w.start = Mock()
+    w.memory = {}
     w.store = {}
     w.mem = 0
     w.queue = Mock(cv=Condition())
@@ -244,7 +245,7 @@ def test_uint8_bundle_meta_cache_and_retry():
             yield "ERR MISSING_IMAGE_DATA"
             return
         assert len(bundle) - 32 == gh * gw * 768
-        yield "SLOT 0"
+        yield "STARTED"
         yield "TOK 42"
         yield 'DONE {"cached_tokens":0,"prefill_ms":10,"decode_ms":5,"avg_accept_len":1.0,"footprint_gib":30.0}'
 

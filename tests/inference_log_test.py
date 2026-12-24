@@ -15,19 +15,19 @@ from config import WorkerConfig
 import inference_log as il
 from native_client import NativeClient, parse_done_frame, parse_idle_frame, parse_store_frame
 import perf_report as pr
-from maintenance import SlotMemory
 from runtime import Job, Worker
 
 
 def stub_worker():
     worker = Worker.__new__(Worker)
+    worker.config = WorkerConfig.from_env()
     worker.client = NativeClient()
     worker.client.proc = Mock(stdin=BytesIO())
     worker.client.proc.poll.return_value = None
     worker.start = Mock()
     worker.stop = Mock()
     worker.interrupt = Mock()
-    worker.slot_memory = SlotMemory(timeout=1800, slot_count=3)
+    worker.memory = {}
     worker.store = {}
     worker.queue = Mock(cv=Condition())
     worker.completed = worker.stops = worker.cancels = worker.errors = 0
@@ -109,7 +109,7 @@ def test_multislice_resume_store_deltas_and_vision():
                 slice_idx += 1
                 if slice_idx == 1:
                     yield 'STORE {"enabled":true,"written_bytes":5000,"restored_tokens":202,"errors":0}'
-                    yield "SLOT 0"
+                    yield "STARTED"
                     yield "TOK 1"
                     yield "TOK 2"
                     yield "TOK 3"
@@ -122,7 +122,7 @@ def test_multislice_resume_store_deltas_and_vision():
                     yield 'DONE {"cached_tokens":2,"prefill_ms":25.0,"decode_ms":30.0,"avg_accept_len":2.0,"footprint_gib":33.40}'
                 else:
                     yield 'STORE {"enabled":true,"written_bytes":5500,"restored_tokens":202,"errors":1}'
-                    yield "SLOT 0"
+                    yield "STARTED"
                     yield "TOK 4"
                     yield "TOK 5"
                     yield "TOK 6"
@@ -662,15 +662,15 @@ def test_json_control_frames_and_worker_config():
             assert rows[0]["perf_complete"] is True and rows[0]["prefill_tps"] == 2000.0
             assert rows[1]["perf_complete"] is False and rows[1]["prefill_gpu_ms"] == 0.0
 
-            # Explicit MEMORY/STORE handling in _run_slice updates slot_memory and trace without lines() side effects.
+            # Explicit MEMORY/STORE handling in _run_slice updates memory and trace without lines() side effects.
             w = stub_worker()
             tr = il.Trace("Qwen4-test")
             job = Job([1, 2, 3], 4, False)
             job.trace = tr
             tr.jobs.append(job)
-            mem_json = '{"active_slot":0,"score_bytes":1024,"pool_bytes":0,"slots":[{"slot":0,"tokens":3,"capacity_tokens":16,"kv_bytes":64,"packed_bytes":0,"snapshots":1,"snapshot_bytes":16,"transient":false}]}'
+            mem_json = '{"active_slot":0,"kv_bytes":64,"snapshot_bytes":16,"score_bytes":1024,"pool_bytes":0,"reclaimed":0,"deferred":0,"released_bytes":0,"slots":[{"slot":0,"tokens":3,"capacity_tokens":16,"kv_bytes":64,"packed_bytes":0,"snapshots":1,"snapshot_bytes":16,"transient":false,"idle_seconds":0}]}'
             w.lines = lambda heartbeat, check: iter([
-                "SLOT 0",
+                "STARTED",
                 "TOK 7",
                 "MEMORY " + mem_json,
                 'STORE {"enabled":true,"written_bytes":2048,"restored_tokens":0,"errors":0}',
@@ -680,8 +680,8 @@ def test_json_control_frames_and_worker_config():
             assert list(w.generate(job, [1, 2, 3], 4, lambda: None)) == [7]
             assert w.store["written_bytes"] == 2048
             assert w.mem == 31.50
-            assert 0 in w.slot_memory.used
-            assert tr.row["slot_memory"]["active_slot"] == 0
+            assert w.memory["active_slot"] == 0
+            assert tr.row["memory"]["active_slot"] == 0
 
 
 if __name__ == "__main__":

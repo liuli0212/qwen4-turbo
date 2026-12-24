@@ -117,8 +117,7 @@ class ApiServer:
         text = r["choices"][0]["message"]["content"]
         usage = r["usage"]
         row = self.last_row()
-        recent = self.metrics()["recent"][-1]
-        row["slot"] = recent["slot"]
+        row["slot"] = self.metrics()["memory"]["active_slot"]
         row["cached_tokens"] = usage["prompt_tokens_details"]["cached_tokens"]
         assert row["initial_cached_tokens"] == row["cached_tokens"]
         return text, usage, row
@@ -150,7 +149,7 @@ def make_vision_bundle(img_hash, gh, gw, fill_u8=160, meta_only=False):
 
 
 def test_direct_worker_protocol_and_vision_lru():
-    """Verify invalid PIN/R errors do not disturb cached slots, and vision LRU keys on full grid."""
+    """Verify invalid JOB/HOLD errors do not disturb cached slots, and vision LRU keys on full grid."""
     with tempfile.TemporaryDirectory() as cache_dir:
         proc = subprocess.Popen(
             [str(ROOT / "qwen4_turbo"), "--agent", "--max-seq", "4096"],
@@ -187,16 +186,21 @@ def test_direct_worker_protocol_and_vision_lru():
             # Seed the first free slot
             prompt = " ".join(["100"] * 1200)
             out1 = cmd(f"S 1 0 0 1 0 -1 {prompt}")
-            assert any(l == "SLOT 0" for l in out1), out1
+            assert any(l == "STARTED" for l in out1), out1
 
-            # Invalid PIN masks & conflicting PIN + R must error cleanly
-            for bad in ("PIN 9 S 1 0 0 1 0 -1 1 2 3", "PIN 1 R 0 S 1 0 0 1 0 -1 1 2 3", "R 3 S 1 0 0 1 0 -1 1 2 3"):
+            # Invalid JOB/HOLD headers and legacy R/PIN must error cleanly
+            for bad in (
+                "HOLD 1,2,3,4 S 1 0 0 1 0 -1 1 2 3",
+                "JOB 5 HOLD 5 S 1 0 0 1 0 -1 1 2 3",
+                "PIN 1 R 0 S 1 0 0 1 0 -1 1 2 3",
+                "R 3 S 1 0 0 1 0 -1 1 2 3",
+            ):
                 out_err = cmd(bad)
                 assert any(l.startswith("ERR ") for l in out_err), (bad, out_err)
 
-            # Slot 0 must remain completely intact and reusable
+            # Cached prefix must remain completely intact and reusable
             out2 = cmd(f"S 1 0 0 1 0 -1 {prompt} 101")
-            assert any(l == "SLOT 0" for l in out2), out2
+            assert any(l == "STARTED" for l in out2), out2
             done2 = next(l for l in out2 if l.startswith("DONE "))
             cached2 = json.loads(done2[5:])["cached_tokens"]
             assert cached2 >= 1200, (cached2, out2)

@@ -165,11 +165,17 @@ StepResult Qwen4Engine::prefill_cached(const std::vector<int>& tokens, int& reus
     // --- Phase 2: Commit slot switch, restore, and run span-safe chunked prefill ---
     x.pending.clear();
     x.switch_to(plan.index);
+    for (int i = 0; i < slot::count; ++i) {
+        if (i != plan.index && !request.holds(x.branches[i].owner_id))
+            x.branches[i].owner_id = 0;
+    }
     auto& branch = x.current();
+    branch.owner_id = request.job_id;
+    branch.reclaim_retry_sec = 0.0;
     branch.transient = request.transient;
     if (branch.transient) x.store.abandon(branch.lease);
     x.settle_save(branch);
-    if (cancel) printf("SLOT %d\n", x.active);
+    if (cancel) puts("STARTED");
     x.input_end = length;
     branch.prompt_anchor = request.prompt_anchor(tokens);
     for (const auto& s : req_spans) {
@@ -268,9 +274,13 @@ StepResult Qwen4Engine::prefill_cached(const std::vector<int>& tokens, int& reus
             x.save_ssd_checkpoint(branch, 0, end);
         if (cancelled()) {
             if (!checkpoint) x.checkpoint_capture();
+            if (!branch.prefix.empty() || !branch.points.empty())
+                branch.last_used_sec = Impl::monotonic_seconds();
             return result;
         }
     }
+    if (!branch.prefix.empty() || !branch.points.empty())
+        branch.last_used_sec = Impl::monotonic_seconds();
     if (want_logits && reused == length) {
         auto& snap = branch.points.back();
         std::memcpy(x.scratch.mixed.contents, snap.hidden, sizeof(snap.hidden));

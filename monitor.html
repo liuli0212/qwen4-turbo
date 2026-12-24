@@ -177,8 +177,8 @@ async function refresh() {
     const s = await res.json(), data = s.recent;
     el('state').textContent = s.active ? '● 正在推理' : s.loaded ? '● 模型就绪' : '○ 已释放模型';
     renderWrites(s.writes);
-    el('limits').textContent = s.slot_limits
-      ? '槽位 0 / 1 / 2 上限　' + s.slot_limits.map(n => fmt(n)).join(' / ') + ' token（含输出预算）'
+    el('limits').textContent = (s.max_concurrent && s.max_seq_len)
+      ? '并发上限　' + s.max_concurrent + ' 会话 × ' + fmt(s.max_seq_len) + ' token（含输出预算）'
       : '';
     const p = s.policy;
     renderSlots(s.memory, p.slot_idle_seconds);

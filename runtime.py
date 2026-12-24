@@ -2,6 +2,7 @@
 
 from array import array
 from collections import deque
+import itertools
 import json
 import signal
 import subprocess
@@ -10,7 +11,7 @@ import threading
 import time
 
 from config import DEFAULT_SAMPLING, LIMIT, WorkerConfig
-from maintenance import IdlePolicy, SlotMemory, TRIMMING, pressure
+from maintenance import IdlePolicy, TRIMMING, pressure
 from native_client import (
     NativeClient,
     parse_done_frame,
@@ -24,12 +25,14 @@ from vision import materialize_missing_images
 from write_monitor import WriteMonitor
 
 
-SLOT_COUNT = 3
+MAX_CONCURRENT = 3
 CLOCK = time.monotonic
+_JOB_IDS = itertools.count(1)
 
 
 class Job:
     __slots__ = (
+        "id",
         "length",
         "priority",
         "task",
@@ -39,8 +42,8 @@ class Job:
         "can_pause",
         "start",
         "queued",
-        "slot",
-        "pin_mask",
+        "suspended",
+        "held_ids",
         "cached",
         "cancelled",
         "stopped",
@@ -55,6 +58,7 @@ class Job:
     )
 
     def __init__(self, ids, budget, visual, sampling=DEFAULT_SAMPLING):
+        self.id = next(_JOB_IDS)
         self.length = len(ids)
         self.priority = "normal"
         self.task = "chat"
@@ -65,8 +69,8 @@ class Job:
         # Only unseeded sampling can do this without breaking reproducibility.
         self.can_pause = not visual and (sampling.temperature == 0 or sampling.seed is None)
         self.start = self.queued = CLOCK()
-        self.slot = None
-        self.pin_mask = 0
+        self.suspended = False
+        self.held_ids = ()
         self.cached = None
         self.cancelled = self.stopped = False
         self.anchor = 0
@@ -85,8 +89,8 @@ class Job:
             transient=self.transient,
             base_length=self.length,
             anchor=self.anchor,
-            slot=self.slot,
-            pin_mask=self.pin_mask,
+            job_id=self.id,
+            held_ids=self.held_ids,
             remaining=remaining,
             sampling=f"{s.temperature:.9g} {s.top_p:.9g} {s.top_k} {-1 if s.seed is None else s.seed}",
             prompt=prompt,
@@ -133,7 +137,7 @@ class Job:
                 self.trace.row["cache_result"] = self.cache_result(restored, errors)
         print(
             f"prompt={input_count} cached={cached} ttft_ms={ttft} decode_ms={decode} "
-            f"accepted={accepted} GB={mem} slot={self.slot}",
+            f"accepted={accepted} GB={mem} job={self.id}",
             flush=True,
         )
         return 0.0 if mem is None else float(mem)
@@ -147,7 +151,6 @@ class Job:
             decode_tokens=self.decode_tokens,
             decode_ms=round(self.decode_ms, 3),
             decode_tps=round(self.decode_tokens * 1000 / self.decode_ms, 2) if self.decode_ms > 0 else None,
-            slot=self.slot,
             slices=self.slices,
             queue_ms=round(self.wait * 1000),
             first_ms=round((self.first - self.start) * 1000) if self.first else None,
@@ -158,7 +161,7 @@ class Job:
 
 
 class Queue:
-    """A suspended continuation reserves its slot. Pin held slots for new requests."""
+    """Suspended continuations reserve concurrency capacity and are sent as HOLD IDs."""
 
     MAINTENANCE = "maintenance"
     PRIORITY_DELAY = {"foreground": 0, "normal": 2, "background": 7}
@@ -170,27 +173,30 @@ class Queue:
         self.next = None
         self.yields = 0
 
-    def held_slots(self):
-        return {job.slot for job in self.waiting if job.slot is not None}
+    def suspended_ids(self):
+        return tuple(job.id for job in self.waiting if job.suspended)
+
+    def reset_suspended(self):
+        for job in self.waiting:
+            job.suspended = False
 
     def rank(self, job):
         # The fixed delays let older jobs outlive both priority and size boosts.
         cost = 0 if job.generated else min(4, job.length / 2048)
         return job.queued + cost + self.PRIORITY_DELAY[job.priority]
 
-    def choose(self, extra=None):
-        held = self.held_slots()
-        if extra is not None:
-            held.add(extra)
-        # Resumes own their slot. A new job needs any free slot.
-        limit = LIMIT if len(held) < SLOT_COUNT else 0
-        ready = [j for j in self.waiting if j.slot is not None or j.need <= limit]
+    def choose(self, suspending=False):
+        reserved = sum(1 for job in self.waiting if job.suspended) + int(suspending)
+        # Suspended jobs can always resume; a new job needs spare concurrency capacity.
+        limit = LIMIT if reserved < MAX_CONCURRENT else 0
+        ready = [j for j in self.waiting if j.suspended or j.need <= limit]
         return min(ready, key=self.rank, default=None)
 
     def acquire(self, job, pulse, resume=False):
         with self.cv:
             if resume:
                 assert self.active is job
+                job.suspended = True
                 self.active = None
                 self.yields += 1
                 self.cv.notify_all()
@@ -207,11 +213,13 @@ class Queue:
                         self.cv.acquire()
                 self.next = None
                 self.waiting.remove(job)
-                job.pin_mask = 0 if job.slot is not None else sum(1 << s for s in self.held_slots())
+                job.suspended = False
+                job.held_ids = self.suspended_ids()
                 self.active = job
                 job.wait += CLOCK() - job.queued
                 job.slices += 1
             except BaseException:
+                job.suspended = False
                 if self.next is job:
                     self.next = None
                 if job in self.waiting:
@@ -219,11 +227,11 @@ class Queue:
                 self.cv.notify_all()
                 raise
 
-    def yield_to_waiter(self, job, slot, elapsed=1.0):
+    def yield_to_waiter(self, job, elapsed=1.0):
         with self.cv:
             if not self.waiting or self.active is not job:
                 return False
-            other = self.choose(slot)
+            other = self.choose(suspending=True)
             if other is None:
                 return False
             # Bound the time a foreground turn yields to a background
@@ -266,7 +274,7 @@ class Worker:
         self.admit = threading.BoundedSemaphore(16)
         self.background = threading.BoundedSemaphore(14)
         self.used = CLOCK()
-        self.slot_memory = SlotMemory(self.config.slot_idle_seconds, SLOT_COUNT)
+        self.memory = {}
         self.idle = IdlePolicy(self.config)
         self.mem = 0
         self.store = {}
@@ -305,7 +313,8 @@ class Worker:
                     k: sum(job.priority == k for job in self.queue.waiting)
                     for k in Queue.PRIORITY_DELAY
                 },
-                slot_limits=[LIMIT] * SLOT_COUNT,
+                max_concurrent=MAX_CONCURRENT,
+                max_seq_len=LIMIT,
                 yields=self.queue.yields,
                 completed=self.completed,
                 stopped=self.stops,
@@ -315,7 +324,7 @@ class Worker:
                 invalid_calls=self.invalid_calls,
                 trims=self.idle.trims,
                 footprint_gib=self.mem,
-                memory=self.slot_memory.snapshot(CLOCK()),
+                memory=dict(self.memory),
                 store=dict(self.store),
                 writes=writes,
                 policy=self.config.policy_dict(),
@@ -326,7 +335,9 @@ class Worker:
         self.client.stop()
         with self.queue.cv:
             self.mem = 0
-            self.slot_memory.reset()
+            self.memory = {}
+            self.queue.reset_suspended()
+            self.queue.cv.notify_all()
         with self.encoding:
             self.encoder.clear()
 
@@ -364,6 +375,7 @@ class Worker:
             self.client.proc.stdin, prompt, output, n - len(output), images,
         )
         paused = False
+        started_exec = False
         started = CLOCK()
 
         def check():
@@ -371,9 +383,9 @@ class Worker:
             if job.cancelled or job.stopped or paused or not job.can_pause:
                 return
             elapsed = CLOCK() - started
-            if job.slot is None or elapsed < 0.10:
+            if not started_exec or elapsed < 0.10:
                 return
-            if self.queue.yield_to_waiter(job, job.slot, elapsed):
+            if self.queue.yield_to_waiter(job, elapsed):
                 paused = True
                 self.interrupt(pause=True)
 
@@ -405,9 +417,9 @@ class Worker:
                 with self.queue.cv:
                     cur_store = dict(self.store)
                     if memory is not None:
-                        self.slot_memory.update(memory, used_at=CLOCK())
+                        self.memory = memory
                         if job.trace:
-                            job.trace.row["slot_memory"] = memory
+                            job.trace.row["memory"] = memory
                 mem = job.record_slice(
                     done, slice_tokens, perf, input_count, prev_store, cur_store
                 )
@@ -416,8 +428,8 @@ class Worker:
                 return paused
             elif line.startswith("PERF "):
                 perf = parse_perf_frame(line[5:])
-            elif line.startswith("SLOT "):
-                job.slot = int(line[5:])
+            elif line == "STARTED":
+                started_exec = True
             elif line.startswith("STORE "):
                 self._update_store(line[6:])
             elif line.startswith("MEMORY "):
@@ -441,7 +453,6 @@ class Worker:
             # one contiguous token stream, with the emitted suffix after it.
             prompt = array("i", ids)
             while True:
-                prev_slot = job.slot
                 try:
                     paused = yield from self._run_slice(
                         job, prompt, output, n, pulse, images,
@@ -452,7 +463,6 @@ class Worker:
                         and not output
                         and any(isinstance(p, (bytes, bytearray)) for _, _, _, p in images)
                     ):
-                        job.slot = prev_slot
                         # All payloads become arrays, so a second miss cannot retry.
                         images = materialize_missing_images(images)
                         continue
@@ -517,18 +527,9 @@ class Worker:
                 cmd = self.idle.choose(now, self.used, pressure(), self.mem, self.store.get("enabled"))
                 if cmd is None:
                     return False
-            slot = None
-            if cmd == "RECLAIM" or cmd.startswith("RECLAIM "):
-                slot = self.slot_memory.candidate(now)
-                if slot is None:
-                    return False
-                # Explicit requests may name a slot that became active meanwhile.
-                if cmd != "RECLAIM" and cmd != f"RECLAIM {slot}":
-                    return False
-                cmd = f"RECLAIM {slot}"
             self.queue.active = Queue.MAINTENANCE
         try:
-            return self._perform_maintenance(cmd, slot)
+            return self._perform_maintenance(cmd)
         except AgentRequestError:
             return False
         except Exception as exc:
@@ -540,7 +541,7 @@ class Worker:
         finally:
             self.queue.release(Queue.MAINTENANCE)
 
-    def _perform_maintenance(self, cmd, slot):
+    def _perform_maintenance(self, cmd):
         if not self.client.proc:
             return cmd != "SAVE"
         if self.client.proc.poll() is not None:
@@ -549,22 +550,26 @@ class Worker:
         if cmd == "SAVE" and not self.store.get("enabled"):
             return False
 
-        if slot is not None:
-            prior = self.slot_memory.report["slots"][slot]
-            released = prior["kv_bytes"] + prior["snapshot_bytes"]
+        if cmd == "RECLAIM":
+            timeout = self.config.slot_idle_seconds
+            if timeout <= 0:
+                return False
+            before = self.memory.get("released_bytes", 0)
+            ok = self._maintenance_step(f"RECLAIM {timeout}")
+            if ok:
+                # Re-measure after Metal drains the reclaim command's autorelease pool.
+                ok = self._maintenance_step("FLUSH") and ok
+                released = max(0, self.memory.get("released_bytes", 0) - before)
+                print(f"reclaim=True released_bytes={released}", flush=True)
+            return ok
+
         first = {"UNLOAD": "IDLESAVE", "EVICT": "FLUSH"}.get(cmd, cmd)
         trimming = cmd in TRIMMING
         ok = self._maintenance_step(first)
-        if trimming or slot is not None:
-            # Measure after Metal drains the first command's autorelease pool,
-            # even if the native worker declined a slot reclamation.
+        if trimming:
+            # Measure after Metal drains the first command's autorelease pool.
             flushed = self._maintenance_step("FLUSH")
             ok = ok and flushed
-        if slot is not None:
-            with self.queue.cv:
-                self.slot_memory.record_reclaim(slot, released, ok, CLOCK())
-            print(f"slot={slot} reclaim={ok} released_bytes={released if ok else 0}", flush=True)
-            return ok
         with self.queue.cv:
             self.idle.record(first, ok, CLOCK())
         if trimming:
@@ -589,7 +594,7 @@ class Worker:
                 with self.queue.cv:
                     self.mem = footprint
                     if memory is not None:
-                        self.slot_memory.update(memory)
+                        self.memory = memory
                 return ok
         raise RuntimeError("Missing IDLE response")
 
