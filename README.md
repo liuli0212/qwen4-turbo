@@ -237,6 +237,9 @@ Cross-process v7 SSD checkpoint persistence (`524,224` tokens, synthetic transcr
 | `Q4_PORT` | `8317` | Loopback HTTP port / 本机 HTTP 端口 |
 | `Q4_API_KEY_FILE` | `~/.hermes/qwen-turbo.key` | Bearer key file path / Bearer 密钥文件路径 |
 | `Q4_DEFAULT_MAX_TOKENS` | `32768` | Default `max_tokens` reservation / 默认输出预留长度 |
+| `Q4_TEMPERATURE` | `0.6` | Sampling temperature, 0–2. Zero selects greedy decoding / 采样温度，0 为贪心解码 |
+| `Q4_TOP_P` | `0.95` | Nucleus threshold in (0, 1] / 累计概率阈值，1 关闭 |
+| `Q4_TOP_K` | `20` | Candidate count, 0–248320 / 候选数，0 关闭 |
 | `Q4_AUTO_EFFORT` | `0` | Enable automatic reasoning effort (`1` to enable) / 自动思考档位 |
 | `Q4_PERSIST` | `1` | Enable v8 SSD KV persistence (`0` to disable) / 磁盘缓存开关 |
 | `Q4_SLOT_IDLE_SECONDS` | `1800` | Check parked slots for eviction after this many idle seconds, 0 disables / 单会话闲置回收秒数，0 关闭 |
@@ -245,6 +248,8 @@ Cross-process v7 SSD checkpoint persistence (`524,224` tokens, synthetic transcr
 | `Q4_CACHE_GC_SECONDS` | `600` | API background scan interval, 0 disables the timer / 后台扫描间隔秒数，0 仅关闭定时扫描 |
 | `Q4_CACHE_STALE_DAYS` | `7` | Expire idle directories, 0 disables age-based cleanup / 整目录过期天数，0 仅关闭过期清理 |
 | `Q4_PERF_DIR` | `~/.local/state/qwen4-turbo/performance` | Daily inference JSONL log directory / 推理日志目录 |
+
+The API reads sampling defaults at startup. Each request can override `temperature`, `top_p`, and `top_k` independently. Omitted or null fields inherit the server defaults. See `/v1/metrics` → `policy` for configured values and the inference JSONL for effective values. Sampling retains DFlash2 verification. Tool history lookup runs only with greedy decoding. Unseeded text requests can yield the GPU to waiting requests. Seeded sampling runs uninterrupted to preserve the random stream.
 
 The writer checks its own cache on commit. Global GC scans at open, when writes may exceed the last measured headroom, and on the API timer even with the model unloaded. It expires stale directories first and reclaims unreferenced files and least recently used idle checkpoints under pressure. Locked directories count toward the budget but are protected from external GC, so usage can temporarily exceed the target. Inspect `SSD_GC` on stderr for actual deletions and remaining excess. Preview with the same root and budget as the service (example for 64 GiB).
 

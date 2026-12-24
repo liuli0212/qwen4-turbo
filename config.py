@@ -1,8 +1,10 @@
 """Shared configuration constants, worker policy parsing and display helpers."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import os
 from pathlib import Path
+
+from tokens import VOCAB_SIZE
 
 MODEL = "Qwen4-35B-A3B-oQ6e-mtp"
 MODEL_DIR = Path(
@@ -21,6 +23,49 @@ KEY_FILE = Path(
 LIMIT = 524288
 TITLE_MAX_TOKENS = 256
 DEFAULT_MAX_TOKENS = max(1, int(os.getenv("Q4_DEFAULT_MAX_TOKENS", "32768")))
+
+
+@dataclass(frozen=True, slots=True)
+class Sampling:
+    temperature: float = 0.6
+    top_p: float = 0.95
+    top_k: int = 20
+    seed: int | None = None
+
+    def __post_init__(self):
+        if type(self.temperature) not in (int, float) or not 0 <= self.temperature <= 2:
+            raise ValueError("temperature must be in [0, 2]")
+        if type(self.top_p) not in (int, float) or not 0 < self.top_p <= 1:
+            raise ValueError("top_p must be in (0, 1]")
+        if type(self.top_k) is not int or not 0 <= self.top_k <= VOCAB_SIZE:
+            raise ValueError(f"top_k must be an integer in [0, {VOCAB_SIZE}]")
+        if self.seed is not None and (type(self.seed) is not int or not 0 <= self.seed < 2**64):
+            raise ValueError("seed must be an unsigned 64-bit integer")
+
+    @classmethod
+    def from_env(cls):
+        values = {}
+        for field, parse in (("temperature", float), ("top_p", float), ("top_k", int)):
+            key = "Q4_" + field.upper()
+            if key in os.environ:
+                try:
+                    values[field] = parse(os.environ[key])
+                except ValueError:
+                    raise ValueError(f"Invalid {key}") from None
+        return cls(**values)
+
+    def for_request(self, req):
+        # An explicit zero is meaningful for temperature, top_k and seed.
+        return replace(self, **{
+            k: req[k] for k in ("temperature", "top_p", "top_k", "seed")
+            if req.get(k) is not None
+        })
+
+    def public_params(self):
+        return dict(temperature=self.temperature, top_p=self.top_p, top_k=self.top_k)
+
+
+DEFAULT_SAMPLING = Sampling.from_env()
 
 
 def format_bytes(n, *, include_tb=True):
@@ -108,6 +153,7 @@ class WorkerConfig:
     def policy_dict(self):
         return dict(
             persist=self.persist,
+            **DEFAULT_SAMPLING.public_params(),
             minimum=self.cache_min,
             stride=self.cache_stride,
             idle_stride=self.idle_stride,

@@ -206,8 +206,8 @@ def test_uint8_bundle_meta_cache_and_retry():
     # 3. Job.write_frame writes flags=0 (0 payload bytes) for lazy bytes, flags=1 for uint8 ndarray
     from array import array
     pipe_meta = io.BytesIO()
-    job = Job([1, 2, 3], 4, False, 0)
-    job.write_frame(pipe_meta, array("i", [1, 2, 3]), array("i"), 4, "0 1 0 -1", b2)
+    job = Job([1, 2, 3], 4, False)
+    job.write_frame(pipe_meta, array("i", [1, 2, 3]), array("i"), 4, b2)
     raw_meta = pipe_meta.getvalue()
     nl = raw_meta.index(b"\n") + 1
     body_meta = raw_meta[nl + 12:]
@@ -249,13 +249,13 @@ def test_uint8_bundle_meta_cache_and_retry():
         yield 'DONE {"cached_tokens":0,"prefill_ms":10,"decode_ms":5,"avg_accept_len":1.0,"footprint_gib":30.0}'
 
     w.lines = fake_lines
-    out = list(w.generate(Job([1, 2, 3], 4, False, 0), [1, 2, 3], 4, lambda: None, images=[b2[0]]))
+    out = list(w.generate(Job([1, 2, 3], 4, False), [1, 2, 3], 4, lambda: None, images=[b2[0]]))
     assert out == [42]
     assert seen_flags == [(VISION_FLAG_META, 0), (VISION_FLAG_UINT8, 4096 * 768)], seen_flags
     # A second miss must propagate. Never replay a request after visible output.
     for first, attempts in [([], 2), (["TOK 42"], 1)]:
         w.lines = Mock(side_effect=[first + ["ERR MISSING_IMAGE_DATA"], ["ERR MISSING_IMAGE_DATA"]])
-        job = Job([1, 2, 3], 4, True, 0)
+        job = Job([1, 2, 3], 4, True)
         try:
             list(w.generate(job, [1, 2, 3], 4, lambda: None, images=[b2[0]]))
         except AgentRequestError as exc:

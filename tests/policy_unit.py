@@ -14,6 +14,7 @@ import openai
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import agent_api as api  # noqa: E402
+from config import Sampling  # noqa: E402
 from request_policy import policy_for  # noqa: E402
 from runtime import Job, Queue  # noqa: E402
 
@@ -25,6 +26,35 @@ def policy(text, **kw):
     )
     req.update(kw)
     return policy_for(req, req.get("tools"), api.reasoning_level(req))
+
+
+def sampling_defaults():
+    with patch.dict(os.environ, {}, clear=True):
+        assert Sampling.from_env() == Sampling(0.6, 0.95, 20)
+        os.environ.update(Q4_TEMPERATURE="0.75", Q4_TOP_P="0.9", Q4_TOP_K="8")
+        defaults = Sampling.from_env()
+        assert defaults == Sampling(0.75, 0.9, 8)
+        with patch.object(api, "DEFAULT_SAMPLING", defaults):
+            opts, _ = api.sampling_options(dict(temperature=0, top_k=0, seed=0))
+            assert opts == Sampling(0, 0.9, 0, 0)
+            assert api.sampling_options(dict(temperature=None, top_p=1))[0] == Sampling(0.75, 1, 8)
+            assert api.sampling_options({})[0] == defaults
+        for key, value in [
+            ("Q4_TEMPERATURE", "nan"), ("Q4_TEMPERATURE", "2.1"),
+            ("Q4_TOP_P", "0"), ("Q4_TOP_P", "inf"),
+            ("Q4_TOP_K", "1.5"), ("Q4_TOP_K", "-1"),
+        ]:
+            with patch.dict(os.environ, {key: value}):
+                try:
+                    Sampling.from_env()
+                except ValueError:
+                    continue
+                raise AssertionError((key, value))
+    assert Job([1], 8, False, Sampling()).can_pause
+    assert Job([1], 8, False, Sampling(temperature=0, seed=0)).can_pause
+    assert not Job([1], 8, False, Sampling(seed=0)).can_pause
+    assert not Job([1], 8, True, Sampling()).can_pause
+    print("Sampling defaults, environment, explicit zero, validation and pause policy passed")
 
 
 def reviews():
@@ -107,12 +137,12 @@ def decisions():
     with patch.dict(os.environ, Q4_AUTO_EFFORT="1"):
         assert policy("请读取当前文件", reasoning={"enabled": True, "effort": "medium"}).effort == "off"
     q = Queue()
-    fg = Job(range(200000), 200, False, 0)
+    fg = Job(range(200000), 200, False)
     fg.priority = "foreground"
     fg.slot = 0
-    hot = Job(range(500), 200, False, 0)
+    hot = Job(range(500), 200, False)
     hot.priority = "foreground"
-    bg = Job(range(65000), 200, False, 0)
+    bg = Job(range(65000), 200, False)
     bg.priority = "background"
     q.active = bg
     q.waiting = [hot]
@@ -208,6 +238,7 @@ def interfaces():
         assert not classify_api_error(error(reasoning_effort="bad")).should_compress
         for invalid in (
             dict(seed=True), dict(seed=2**64), dict(top_p=0), dict(temperature=float("nan")),
+            dict(top_k=1.5), dict(top_k=True), dict(top_p=1.5), dict(temperature=False),
             dict(stop=[""]), dict(tool_choice="required"), dict(tool_choice="invalid"),
         ):
             error(**invalid)  # Reject before opening an SSE stream.
@@ -315,6 +346,7 @@ def interfaces():
 
 
 if __name__ == "__main__":
+    sampling_defaults()
     reviews()
     decisions()
     with (

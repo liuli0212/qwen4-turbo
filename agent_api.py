@@ -21,6 +21,7 @@ from chat_encoder import (
 )
 from config import (
     DEFAULT_MAX_TOKENS,
+    DEFAULT_SAMPLING,
     KEY_FILE as KEY,
     LIMIT,
     MODEL,
@@ -31,7 +32,7 @@ from config import (
 from inference_log import Trace
 from request_policy import policy_for
 from runtime import AgentRequestError, Job, Worker
-from tokens import END_TOKENS as END, THINK_CLOSE_ID, VOCAB_SIZE
+from tokens import END_TOKENS as END, THINK_CLOSE_ID
 from tool_calls import (
     Decoder,
     Draft202012Validator,
@@ -101,17 +102,10 @@ def sampling_options(req):
     )):
         raise RequestError(invalid)
 
-    temp, top_p, top_k, seed = (req.get(k) for k in ("temperature", "top_p", "top_k", "seed"))
-    if any(isinstance(v, bool) for v in (temp, top_p, top_k, seed)):
-        raise RequestError(invalid)
-    temp = 0.0 if temp is None else float(temp)
-    top_p = 1.0 if top_p is None else float(top_p)
-    top_k = 0 if top_k is None else int(top_k)
-    if not (0 <= temp <= 2 and 0 < top_p <= 1 and 0 <= top_k <= VOCAB_SIZE):
-        raise RequestError(invalid)
-    if seed is not None and (not isinstance(seed, int) or not 0 <= seed < 2**64):
-        raise RequestError(invalid)
-    return dict(temp=temp, top_p=top_p, top_k=top_k, seed=seed), stops
+    try:
+        return DEFAULT_SAMPLING.for_request(req), stops
+    except ValueError as exc:
+        raise RequestError(str(exc)) from exc
 
 
 def output_budget(req, length, tools, task):
@@ -468,16 +462,17 @@ class Handler(BaseHTTPRequestHandler):
         except INVALID_INPUT_ERRORS:
             return self.error(400, "Invalid messages, tools or generation parameters.")
 
-        temp = sampling["temp"]
         response = ChatResponse(self, req, required, target)
         print(
-            f"request prompt={len(ids)} tools={len(tools)} effort={effort} stream={response.streaming} temp={temp}",
+            f"request prompt={len(ids)} tools={len(tools)} effort={effort} "
+            f"stream={response.streaming} temp={sampling.temperature} top_p={sampling.top_p} top_k={sampling.top_k}",
             flush=True,
         )
         self.trace.row.update(
             context_tokens=len(ids), tools=len(tools), images=len(images),
             effort=effort, template_effort=template, stream=response.streaming,
-            temperature=temp, max_tokens=budget, prepare_ms=self.trace.elapsed(),
+            **sampling.public_params(),
+            max_tokens=budget, prepare_ms=self.trace.elapsed(),
         )
         anchor = tool_boundary(ids, required) if tools and not images else 0
         response.start()
@@ -489,14 +484,14 @@ class Handler(BaseHTTPRequestHandler):
                 stops=stops,
                 call_parser=parse_call,
             )
-            job = Job(ids, budget, bool(images), temp)
+            job = Job(ids, budget, bool(images), sampling)
             job.anchor = anchor
             job.priority = policy.priority
             job.transient = policy.transient
             job.task = policy.task
             job.trace = self.trace
             self.trace.jobs.append(job)
-            gen = target.generate(job, ids, budget, self.pulse, images=images, **sampling)
+            gen = target.generate(job, ids, budget, self.pulse, images=images)
             reason = response.consume(job, gen, decoder)
 
             complete = not decoder.invalid and decoder.body is None

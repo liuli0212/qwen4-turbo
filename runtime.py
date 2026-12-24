@@ -9,7 +9,7 @@ import sys
 import threading
 import time
 
-from config import LIMIT, WorkerConfig
+from config import DEFAULT_SAMPLING, LIMIT, WorkerConfig
 from maintenance import IdlePolicy, SlotMemory, TRIMMING, pressure
 from native_client import (
     NativeClient,
@@ -35,8 +35,8 @@ class Job:
         "task",
         "transient",
         "need",
-        "visual",
-        "greedy",
+        "sampling",
+        "can_pause",
         "start",
         "queued",
         "slot",
@@ -54,14 +54,16 @@ class Job:
         "wait",
     )
 
-    def __init__(self, ids, budget, visual, temperature):
+    def __init__(self, ids, budget, visual, sampling=DEFAULT_SAMPLING):
         self.length = len(ids)
         self.priority = "normal"
         self.task = "chat"
         self.transient = False
         self.need = len(ids) + budget
-        self.visual = visual
-        self.greedy = temperature == 0
+        self.sampling = sampling
+        # Resuming replays emitted tokens but starts a new RNG stream.
+        # Only unseeded sampling can do this without breaking reproducibility.
+        self.can_pause = not visual and (sampling.temperature == 0 or sampling.seed is None)
         self.start = self.queued = CLOCK()
         self.slot = None
         self.pin_mask = 0
@@ -76,7 +78,8 @@ class Job:
         self.decode_tokens = 0
         self.wait = 0
 
-    def write_frame(self, pipe, prompt, output, remaining, sampling, images):
+    def write_frame(self, pipe, prompt, output, remaining, images):
+        s = self.sampling
         return write_agent_frame(
             pipe,
             transient=self.transient,
@@ -85,7 +88,7 @@ class Job:
             slot=self.slot,
             pin_mask=self.pin_mask,
             remaining=remaining,
-            sampling=sampling,
+            sampling=f"{s.temperature:.9g} {s.top_p:.9g} {s.top_k} {-1 if s.seed is None else s.seed}",
             prompt=prompt,
             output=output,
             images=images,
@@ -347,7 +350,7 @@ class Worker:
         sig = signal.SIGUSR2 if pause else signal.SIGUSR1
         self.client.interrupt(signal.SIGURG if stopped else sig)
 
-    def _run_slice(self, job, prompt, output, n, pulse, sampling, images):
+    def _run_slice(self, job, prompt, output, n, pulse, images):
         """Yield one native frame's tokens and return whether it was paused."""
         cold = bool(job.trace) and not self.client.is_running()
         started_load = CLOCK() if cold else 0.0
@@ -358,14 +361,14 @@ class Worker:
         prev_store = self.store
         slice_tokens = 0
         input_count = job.write_frame(
-            self.client.proc.stdin, prompt, output, n - len(output), sampling, images,
+            self.client.proc.stdin, prompt, output, n - len(output), images,
         )
         paused = False
         started = CLOCK()
 
         def check():
             nonlocal paused
-            if job.cancelled or job.stopped or paused or job.visual or not job.greedy:
+            if job.cancelled or job.stopped or paused or not job.can_pause:
                 return
             elapsed = CLOCK() - started
             if job.slot is None or elapsed < 0.10:
@@ -424,9 +427,7 @@ class Worker:
             elif line.startswith("ERR "):
                 raise AgentRequestError(line[4:])
 
-    def generate(
-        self, job, ids, n, pulse, temp=0.0, top_p=1.0, top_k=0, seed=None, images=()
-    ):
+    def generate(self, job, ids, n, pulse, images=()):
         try:
             self.queue.acquire(job, pulse)
         except OSError:
@@ -439,12 +440,11 @@ class Worker:
             # Pack a long prompt once. On resume the native reader still sees
             # one contiguous token stream, with the emitted suffix after it.
             prompt = array("i", ids)
-            sampling = f"{temp:.6g} {top_p:.6g} {top_k} {-1 if seed is None else seed}"
             while True:
                 prev_slot = job.slot
                 try:
                     paused = yield from self._run_slice(
-                        job, prompt, output, n, pulse, sampling, images,
+                        job, prompt, output, n, pulse, images,
                     )
                 except AgentRequestError as exc:
                     if (

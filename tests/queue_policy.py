@@ -3,11 +3,12 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from config import Sampling
 from runtime import LIMIT, Job, Queue
 
 
 def job(length, slot=None):
-    request = Job(range(length), 16, False, 0)
+    request = Job(range(length), 16, False)
     request.slot = slot
     return request
 
@@ -48,7 +49,7 @@ def can_start(candidate, held):
 for held in (set(), {0}, {1}, {0, 1}, {1, 2}, {0, 2}):
     assert can_start(job(LIMIT - 16), held)
     assert not can_start(job(LIMIT - 15), held)  # output budget counts
-    assert can_start(Job(range(400000), 32768, True, 0), held)
+    assert can_start(Job(range(400000), 32768, True), held)
 assert not can_start(short, {0, 1, 2})
 
 # A resumed request remains runnable with every slot reserved.
@@ -62,17 +63,17 @@ from array import array
 import io
 
 pipe = io.BytesIO()
-new_job = Job(range(10), 16, True, 0)
+new_job = Job(range(10), 16, True, Sampling(0, 1, 0))
 new_job.pin_mask = 0b101
-new_job.write_frame(pipe, array("i", range(10)), array("i"), 16, "0 1 0 -1", ())
+new_job.write_frame(pipe, array("i", range(10)), array("i"), 16, ())
 header = pipe.getvalue().split(b"\n", 1)[0].decode()
 assert header == "PIN 5 S 16 1 0 1 0 -1 @10", header
 
 pipe = io.BytesIO()
-resumed_job = Job(range(10), 16, False, 0)
+resumed_job = Job(range(10), 16, False, Sampling(0, 1, 0))
 resumed_job.slot = 1
 resumed_job.pin_mask = 0b101  # R <slot> takes precedence over PIN on resume
-resumed_job.write_frame(pipe, array("i", range(10)), array("i", [42]), 15, "0 1 0 -1", ())
+resumed_job.write_frame(pipe, array("i", range(10)), array("i", [42]), 15, ())
 header = pipe.getvalue().split(b"\n", 1)[0].decode()
 assert header == "BASE 10 R 1 S 15 1 0 1 0 -1 @11", header
 

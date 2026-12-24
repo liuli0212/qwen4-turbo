@@ -91,7 +91,7 @@ def test_multislice_resume_store_deltas_and_vision():
         with patch.dict(os.environ, {"Q4_PERF_DIR": tmp}, clear=False):
             il._cleaned = None
             ids = [10, 20, 30, 40]
-            job = Job(ids, 6, False, 0.0)
+            job = Job(ids, 6, False)
             trace = il.Trace("Qwen4-test")
             trace.row.update(context_tokens=len(ids), images=1, stream=True)
             job.trace = trace
@@ -390,7 +390,7 @@ def test_request_clocks_and_speculation():
         t.start = 100
         t.row.update(context_tokens=400, status=200, finish_reason="tool_calls")
         t.add_load_ms(1000)
-        job = Job(range(400), 32, False, 0)
+        job = Job(range(400), 32, False)
         t.jobs.append(job)
         job.start, job.first, job.wait, job.cached = 100.1, 101.5, 0.2, 400
         t.first_token(job)
@@ -400,7 +400,7 @@ def test_request_clocks_and_speculation():
         job.slices = 2
         t.segment("0 1 4 2 0 0 0 3 8 1".split(), 100, 20, 4, 30)
         t.segment("1 1 0 0 7 2 1 0 9 0".split(), 10, 30, 4, 31, is_resume=True)
-        retry = Job(range(410), 24, False, 0)
+        retry = Job(range(410), 24, False)
         t.jobs.append(retry)
         retry.generated, retry.slices, retry.cached = 3, 1, 400
         t.segment("10 1 6 2 0 0 15 3 9 0".split(), 20, 10, 4, 31)
@@ -419,7 +419,7 @@ def test_request_clocks_and_speculation():
 
 def test_corrupt_perf_does_not_interrupt_generation():
     worker = stub_worker()
-    job = Job([1], 2, False, 0.0)
+    job = Job([1], 2, False)
     worker.queue.active = job
     job.trace = il.Trace("test")
     job.trace.jobs.append(job)
@@ -665,7 +665,7 @@ def test_json_control_frames_and_worker_config():
             # Explicit MEMORY/STORE handling in _run_slice updates slot_memory and trace without lines() side effects.
             w = stub_worker()
             tr = il.Trace("Qwen4-test")
-            job = Job([1, 2, 3], 4, False, 0.0)
+            job = Job([1, 2, 3], 4, False)
             job.trace = tr
             tr.jobs.append(job)
             mem_json = '{"active_slot":0,"score_bytes":1024,"pool_bytes":0,"slots":[{"slot":0,"tokens":3,"capacity_tokens":16,"kv_bytes":64,"packed_bytes":0,"snapshots":1,"snapshot_bytes":16,"transient":false}]}'

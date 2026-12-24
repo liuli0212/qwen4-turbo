@@ -11,11 +11,12 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from native_client import NativeClient
 from runtime import Job, Worker
+from config import Sampling
 
 
-def test_slices(repeats=70000, anchor=0, transient=False):
+def test_slices(repeats=70000, anchor=0, transient=False, sampling=Sampling()):
     ids = [8, 12, 45] * repeats
-    job = Job(ids, 8, False, 0)
+    job = Job(ids, 8, False, sampling)
     job.anchor = anchor
     job.transient = transient
     pipe = BytesIO()
@@ -43,7 +44,8 @@ def test_slices(repeats=70000, anchor=0, transient=False):
             reserve = "TRANSIENT " + reserve
         prefix = ids + [t for previous in before for t in previous]
         n = job.need - len(prefix)
-        assert pipe.readline() == f"{reserve}S {n} 1 0 1 0 -1 @{len(prefix)}\n".encode()
+        params = "0 1 0" if sampling.temperature == 0 else "0.6 0.95 20"
+        assert pipe.readline() == f"{reserve}S {n} 1 {params} -1 @{len(prefix)}\n".encode()
         assert pipe.read(4 * len(prefix)) == array("i", prefix).tobytes()
         assert pipe.read() == struct.pack("<II", 0x56345132, 0)
         pipe.seek(0)
@@ -65,12 +67,12 @@ def test_slices(repeats=70000, anchor=0, transient=False):
     assert r["decode_ms"] == 50 and r["decode_tps"] == 100
 
     worker.lines = lambda *args: iter(["SLOT 0", "TOK 9", 'DONE {"cached_tokens":0,"prefill_ms":100,"decode_ms":0,"avg_accept_len":0,"footprint_gib":33.0}'])
-    assert list(worker.generate(Job(ids, 1, False, 0), ids, 1, lambda: None)) == [9]
+    assert list(worker.generate(Job(ids, 1, False), ids, 1, lambda: None)) == [9]
     assert worker.recent[-1]["decode_tps"] is None
 
 
 if __name__ == "__main__":
     test_slices()
     test_slices(100, 280, transient=True)
-    test_slices(20)
+    test_slices(20, sampling=Sampling(0, 1, 0))
     print("Long prompt, binary resume, weighted decode speed and single-token reply passed")

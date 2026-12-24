@@ -162,6 +162,8 @@ class Trace:
             effort=None,
             stream=False,
             temperature=None,
+            top_p=None,
+            top_k=None,
             max_tokens=None,
             prepare_ms=0.0,
             engine_ttft_ms=None,

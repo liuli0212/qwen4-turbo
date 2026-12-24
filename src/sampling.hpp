@@ -116,13 +116,17 @@ private:
         const float temp = std::max(sp.temperature, 1e-5f);
         collect_candidates(logits, peak - 14.0f * temp); // exp(-14) < 1e-6
 
-        // Nucleus sampling needs sorted logits. Top-k alone only needs a partition.
-        const bool top_k = sp.top_k > 0 && int(probs.size()) > sp.top_k;
+        // Apply top-k first so nucleus sampling only sorts the retained logits.
+        // Break ties by token id, including at the partition boundary.
+        auto higher = [](const Candidate& a, const Candidate& b) {
+            return a.value == b.value ? a.token < b.token : a.value > b.value;
+        };
+        if (sp.top_k > 0 && int(probs.size()) > sp.top_k) {
+            std::nth_element(probs.begin(), probs.begin() + sp.top_k, probs.end(), higher);
+            probs.resize(sp.top_k);
+        }
         const bool top_p = sp.top_p > 0.0f && sp.top_p < 1.0f && probs.size() > 1;
-        auto higher = [](const Candidate& a, const Candidate& b) { return a.value > b.value; };
         if (top_p) std::sort(probs.begin(), probs.end(), higher);
-        else if (top_k) std::nth_element(probs.begin(), probs.begin() + sp.top_k, probs.end(), higher);
-        if (top_k) probs.resize(sp.top_k);
 
         const float inv_t = 1.0f / temp;
         double sum = 0.0;

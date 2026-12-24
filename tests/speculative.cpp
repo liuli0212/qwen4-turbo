@@ -70,6 +70,21 @@ static void sample_logits() {
     logits[7] = 2;
     logits[18] = 3;
     assert(sampler.next(1, logits.data()) == 18);
+
+    // A top-k partition must give the same seeded nucleus draws as masking
+    // every token below the cutoff, even when many logits tie for last place.
+    config.vocab_size = 257;
+    SamplingParams defaults{.temperature = 0.6f, .top_p = 0.95f, .top_k = 20, .seed = 5, .has_seed = true};
+    TokenSampler partitioned(defaults, config, true);
+    defaults.top_k = 0;
+    TokenSampler reference(defaults, config, true);
+    logits.assign(config.vocab_size, 0.0f);
+    logits[232] = 0.5f;
+    auto masked = logits;
+    for (int i = 19; i < config.vocab_size; ++i)
+        if (i != 232) masked[i] = -inf;
+    for (int i = 0; i < 128; ++i)
+        assert(partitioned.next(0, logits.data()) == reference.next(0, masked.data()));
 }
 
 int main() {
