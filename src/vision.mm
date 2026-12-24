@@ -17,7 +17,7 @@
 namespace q4t {
 
 namespace {
-enum class VisionAct : uint32_t { None = 0, QuickGELU = 1, ExactGELU = 2 };
+enum class VisionAct : uint32_t { None = 0, QuickGELU = 1, ExactGELU = 2, RoundBF16 = 3 };
 } // namespace
 
 struct VisionPipelines {
@@ -27,7 +27,9 @@ struct VisionPipelines {
 
     mtl::ShaderLibrary shader;
 
-    mtl::Pipeline gemm = shader.make("vis_gemm_bf16");
+    mtl::Pipeline prep_patches = shader.make("vis_prepare_patches");
+    mtl::Pipeline gemm_bf16 = shader.make("vis_gemm_bf16_to_bf16");
+    mtl::Pipeline gemm_f32 = shader.make("vis_gemm_bf16_to_f32");
     mtl::Pipeline add_pos = shader.make("vis_add_pos_embed");
     mtl::Pipeline ln = shader.make("vis_layernorm_1152");
     mtl::Pipeline rope = shader.make("vis_apply_2d_rope");
@@ -62,13 +64,14 @@ struct VisionEncoder::Impl {
 
     // Reusable scratch buffers (grown on demand)
     uint32_t cap_patches = 0;
-    id<MTLBuffer> patch_in_buf = nil;   // [N_p, 1536] float
+    id<MTLBuffer> patch_u8_buf = nil;   // [N_p, 768] uint8
+    id<MTLBuffer> patch_in_buf = nil;   // [N_p, 1536] bfloat
     id<MTLBuffer> h_buf = nil;          // [N_p, 1152] float
-    id<MTLBuffer> ln_buf = nil;         // [N_p, 1152] float (reused as [N_p/4, 4608])
-    id<MTLBuffer> qkv_buf = nil;        // [N_p, 3456] float
-    id<MTLBuffer> attn_out_buf = nil;   // [N_p, 1152] float
-    id<MTLBuffer> mlp_buf = nil;        // [N_p, 4304] float (reused for merger_fc1 [N_p/4, 4608])
-    id<MTLBuffer> out_buf = nil;        // [N_p/4, 2048] float
+    id<MTLBuffer> ln_buf = nil;         // [N_p, 1152] bfloat (reused as [N_p/4, 4608])
+    id<MTLBuffer> qkv_buf = nil;        // [N_p, 3456] bfloat
+    id<MTLBuffer> attn_out_buf = nil;   // [N_p, 1152] bfloat
+    id<MTLBuffer> mlp_buf = nil;        // [N_p, 4304] bfloat (reused for merger_fc1 [N_p/4, 4608])
+    id<MTLBuffer> out_buf = nil;        // [N_p/4, 2048] float (BF16-rounded on GPU)
     id<MTLBuffer> interp_idx_buf = nil; // [N_p] int4
     id<MTLBuffer> interp_w_buf = nil;   // [N_p] float4
     id<MTLBuffer> rc_buf = nil;         // [N_p] int2
@@ -99,12 +102,13 @@ struct VisionEncoder::Impl {
     void ensure_scratch(uint32_t n_p) {
         if (n_p <= cap_patches) return;
         const uint32_t cap = std::max(n_p, std::max(1024u, cap_patches * 2u));
-        patch_in_buf   = alloc_buf(size_t(cap) * arch::vis_patch_in_dim * sizeof(float));
+        patch_u8_buf   = alloc_buf(size_t(cap) * kVisionPatchBytes);
+        patch_in_buf   = alloc_buf(size_t(cap) * arch::vis_patch_in_dim * sizeof(uint16_t));
         h_buf          = alloc_buf(size_t(cap) * arch::vis_hidden * sizeof(float));
-        ln_buf         = alloc_buf(size_t(cap) * arch::vis_hidden * sizeof(float));
-        qkv_buf        = alloc_buf(size_t(cap) * arch::vis_qkv_dim * sizeof(float));
-        attn_out_buf   = alloc_buf(size_t(cap) * arch::vis_hidden * sizeof(float));
-        mlp_buf        = alloc_buf(size_t(cap) * arch::vis_mlp_dim * sizeof(float));
+        ln_buf         = alloc_buf(size_t(cap) * arch::vis_hidden * sizeof(uint16_t));
+        qkv_buf        = alloc_buf(size_t(cap) * arch::vis_qkv_dim * sizeof(uint16_t));
+        attn_out_buf   = alloc_buf(size_t(cap) * arch::vis_hidden * sizeof(uint16_t));
+        mlp_buf        = alloc_buf(size_t(cap) * arch::vis_mlp_dim * sizeof(uint16_t));
         out_buf        = alloc_buf(size_t(cap / 4u + 1u) * arch::vis_out_dim * sizeof(float));
         interp_idx_buf = alloc_buf(size_t(cap) * 4u * sizeof(int32_t));
         interp_w_buf   = alloc_buf(size_t(cap) * 4u * sizeof(float));
@@ -112,12 +116,12 @@ struct VisionEncoder::Impl {
         cap_patches = cap;
     }
 
-    inline void encode_gemm(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> x, const LinearBF16& lin,
-                            id<MTLBuffer> y, uint32_t M,
+    inline void encode_gemm(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> pso,
+                            id<MTLBuffer> x, const LinearBF16& lin, id<MTLBuffer> y, uint32_t M,
                             VisionAct act = VisionAct::None, bool add_res = false) {
         const uint32_t act_u32 = static_cast<uint32_t>(act);
         const uint32_t res_u32 = add_res ? 1u : 0u;
-        [enc setComputePipelineState:pipe.gemm];
+        [enc setComputePipelineState:pso];
         [enc setBuffer:x offset:0 atIndex:0];
         [enc setBuffer:lin.w offset:0 atIndex:1];
         [enc setBuffer:lin.b offset:0 atIndex:2];
@@ -127,7 +131,7 @@ struct VisionEncoder::Impl {
         mtl::set_const(enc, lin.K, 6);
         mtl::set_const(enc, act_u32, 7);
         mtl::set_const(enc, res_u32, 8);
-        [enc dispatchThreadgroups:MTLSizeMake((lin.N + 31u) / 32u, (M + 31u) / 32u, 1)
+        [enc dispatchThreadgroups:MTLSizeMake((lin.N + 63u) / 64u, (M + 63u) / 64u, 1)
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
 
@@ -151,23 +155,7 @@ struct VisionEncoder::Impl {
     }
 
     void prepare_patches(const VisionImageInput& img, uint32_t n_p) {
-        static const std::array<float, 256> kU8ToF32 = [] {
-            std::array<float, 256> t{};
-            for (int i = 0; i < 256; ++i) t[i] = float(i) / 127.5f - 1.0f;
-            return t;
-        }();
-        float* dst = reinterpret_cast<float*>(patch_in_buf.contents);
-        const uint8_t* src = img.patches_u8.data();
-        for (uint32_t p = 0; p < n_p; ++p) {
-            float* d0 = dst + size_t(p) * arch::vis_patch_in_dim;
-            float* d1 = d0 + kVisionPatchBytes;
-            const uint8_t* s = src + size_t(p) * kVisionPatchBytes;
-            for (size_t j = 0; j < kVisionPatchBytes; ++j) {
-                const float v = kU8ToF32[s[j]];
-                d0[j] = v;
-                d1[j] = v;
-            }
-        }
+        std::memcpy(patch_u8_buf.contents, img.patches_u8.data(), size_t(n_p) * kVisionPatchBytes);
     }
 
     // Precompute bilinear 48x48 pos_embed indices/weights, 2D RoPE (row, col)
@@ -214,11 +202,19 @@ struct VisionEncoder::Impl {
 
     void run_vit_gpu(uint32_t n_p, uint32_t frame_len) {
         const uint32_t n_merged = n_p / 4u;
+        const uint32_t grid_t = n_p / frame_len;
         id<MTLCommandBuffer> cb = [queue commandBufferWithUnretainedReferences];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial];
 
+        // 0. uint8 patches -> normalized BF16 [n_p, 1536]
+        [enc setComputePipelineState:pipe.prep_patches];
+        [enc setBuffer:patch_u8_buf offset:0 atIndex:0];
+        [enc setBuffer:patch_in_buf offset:0 atIndex:1];
+        mtl::set_const(enc, n_p, 2);
+        [enc dispatchThreadgroups:MTLSizeMake(3, n_p, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
         // 1. PatchEmbed + PosEmbed
-        encode_gemm(enc, patch_in_buf, patch_proj, h_buf, n_p);
+        encode_gemm(enc, pipe.gemm_f32, patch_in_buf, patch_proj, h_buf, n_p);
         [enc setComputePipelineState:pipe.add_pos];
         [enc setBuffer:h_buf offset:0 atIndex:0];
         [enc setBuffer:pos_embed offset:0 atIndex:1];
@@ -232,32 +228,32 @@ struct VisionEncoder::Impl {
         for (uint32_t i = 0; i < arch::vis_num_blocks; ++i) {
             const auto& b = blocks[i];
             encode_ln(enc, h_buf, b.norm1, ln_buf, n_p);
-            encode_gemm(enc, ln_buf, b.qkv, qkv_buf, n_p);
+            encode_gemm(enc, pipe.gemm_bf16, ln_buf, b.qkv, qkv_buf, n_p);
 
             [enc setComputePipelineState:pipe.rope];
             [enc setBuffer:qkv_buf offset:0 atIndex:0];
             [enc setBuffer:rc_buf offset:0 atIndex:1];
             mtl::set_const(enc, n_p, 2);
-            [enc dispatchThreadgroups:MTLSizeMake(32, n_p, 1) threadsPerThreadgroup:MTLSizeMake(36, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(4, n_p, 1) threadsPerThreadgroup:MTLSizeMake(36, 1, 1)];
 
             [enc setComputePipelineState:pipe.attn];
             [enc setBuffer:qkv_buf offset:0 atIndex:0];
             mtl::set_const(enc, frame_len, 1);
             [enc setBuffer:attn_out_buf offset:0 atIndex:2];
             mtl::set_const(enc, n_p, 3);
-            // Four SIMD groups per threadgroup, four queries per SIMD group.
-            [enc dispatchThreadgroups:MTLSizeMake(16, (n_p + 15u) / 16u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(16, (frame_len + 31u) / 32u, grid_t)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-            encode_gemm(enc, attn_out_buf, b.proj, h_buf, n_p, VisionAct::None, true);
+            encode_gemm(enc, pipe.gemm_f32, attn_out_buf, b.proj, h_buf, n_p, VisionAct::None, true);
             encode_ln(enc, h_buf, b.norm2, ln_buf, n_p);
-            encode_gemm(enc, ln_buf, b.fc1, mlp_buf, n_p, VisionAct::QuickGELU, false);
-            encode_gemm(enc, mlp_buf, b.fc2, h_buf, n_p, VisionAct::None, true);
+            encode_gemm(enc, pipe.gemm_bf16, ln_buf, b.fc1, mlp_buf, n_p, VisionAct::QuickGELU, false);
+            encode_gemm(enc, pipe.gemm_f32, mlp_buf, b.fc2, h_buf, n_p, VisionAct::None, true);
         }
 
-        // 3. PatchMerger: LayerNorm(1152) on [n_p, 1152] -> contiguous reshape [n_merged, 4608] -> FC1 + exact GELU -> FC2 [n_merged, 2048]
+        // 3. PatchMerger: LayerNorm(1152) on [n_p, 1152] -> contiguous reshape [n_merged, 4608] -> FC1 + exact GELU -> FC2 [n_merged, 2048] (BF16-rounded)
         encode_ln(enc, h_buf, merger_norm, ln_buf, n_p);
-        encode_gemm(enc, ln_buf, merger_fc1, mlp_buf, n_merged, VisionAct::ExactGELU, false);
-        encode_gemm(enc, mlp_buf, merger_fc2, out_buf, n_merged);
+        encode_gemm(enc, pipe.gemm_bf16, ln_buf, merger_fc1, mlp_buf, n_merged, VisionAct::ExactGELU, false);
+        encode_gemm(enc, pipe.gemm_f32, mlp_buf, merger_fc2, out_buf, n_merged, VisionAct::RoundBF16, false);
 
         [enc endEncoding];
         [cb commit];
@@ -267,14 +263,7 @@ struct VisionEncoder::Impl {
 
     const std::vector<float>& round_bf16_and_store(const FeatKey& key, uint32_t n_merged, bool cacheable) {
         std::vector<float> feats(size_t(n_merged) * arch::vis_out_dim);
-        const float* out_p = reinterpret_cast<const float*>(out_buf.contents);
-        // Round through BF16 just like the reference BF16 VisionModel output before scatter into H_buf.
-        for (size_t i = 0; i < feats.size(); ++i) {
-            uint32_t u;
-            std::memcpy(&u, &out_p[i], 4);
-            const uint32_t r = (u + 0x7FFFu + ((u >> 16) & 1u)) & 0xFFFF0000u;
-            std::memcpy(&feats[i], &r, 4);
-        }
+        std::memcpy(feats.data(), out_buf.contents, feats.size() * sizeof(float));
 
         if (!cacheable) {
             uncached_feats = std::move(feats);

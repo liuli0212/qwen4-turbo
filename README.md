@@ -227,6 +227,16 @@ Cross-process v7 SSD checkpoint persistence (`524,224` tokens, synthetic transcr
 - **Typical memory footprint**: `~31–35 GiB` with model weights loaded and standard sessions; `~43.6–44.5 GiB` when holding a full `512K` context.
 - **Typical v7 SSD checkpoint size**: `~11.9–12.6 GiB` for a full `512K` snapshot (incremental writes afterwards store only newly added 1,024-token pages + latest state).
 
+### 5. Vision Encoding & Multimodal TTFT (`1179×2556` Phone Screenshot, Fresh Uncached Image)
+
+| `image_url.detail` | Pixel Cap | Visual Tokens | ViT Encode | LLM Prefill | End-to-End Client TTFT |
+|---|---:|---:|---:|---:|---:|
+| `high` / `auto` (default) | `1,048,576` | `1,034` (`1,081` total) | `468.6 ms` | `550.4 ms` | `1,113.2 ms` |
+| `medium` | `262,144` | `264` (`311` total) | `92.6 ms` | `207.3 ms` | `320.4 ms` |
+| `low` | `98,304` | `84` (`129` total) | `41.3 ms` | `129.2 ms` | `178.1 ms` |
+
+> Same-image follow-up turns hit the KV / vision cache (`0.1 ms` vision encode, `~120–173 ms` TTFT). Pass `"detail": "low" | "medium" | "high" | "auto"` on OpenAI `image_url` / `input_image` parts to choose the resolution tier per image.
+
 ---
 
 ## Key Environment Variables / 常用环境变量
@@ -248,6 +258,11 @@ Cross-process v7 SSD checkpoint persistence (`524,224` tokens, synthetic transcr
 | `Q4_CACHE_MAX_GB` | `32` | Shared SSD cache budget across versions (1–512 GiB) / 各版本共用的磁盘缓存预算 |
 | `Q4_CACHE_GC_SECONDS` | `600` | API background scan interval, 0 disables the timer / 后台扫描间隔秒数，0 仅关闭定时扫描 |
 | `Q4_CACHE_STALE_DAYS` | `7` | Expire idle directories, 0 disables age-based cleanup / 整目录过期天数，0 仅关闭过期清理 |
+| `Q4_PRELOAD_VISION` | `0` | Eagerly load vision tower weights at engine startup (`1` to avoid cold first-image latency) / 启动时预加载视觉塔权重 |
+| `Q4_VISION_LOW_PIXELS` | `98304` | Pixel budget for `image_url.detail="low"` / `detail="low"` 像素上限 |
+| `Q4_VISION_MEDIUM_PIXELS` | `262144` | Pixel budget for `image_url.detail="medium"` / `detail="medium"` 像素上限 |
+| `Q4_VISION_MAX_PIXELS` | `1048576` | Pixel budget for `image_url.detail="high"` (and default `auto`) / `detail="high"` 及默认像素上限 |
+| `Q4_VISION_DEFAULT_PIXELS` | `Q4_VISION_MAX_PIXELS` | Override default pixel budget when `detail` is `"auto"` or omitted / 未指定 `detail` 时的默认像素上限 |
 | `Q4_PERF_DIR` | `~/.local/state/qwen4-turbo/performance` | Daily inference JSONL log directory / 推理日志目录 |
 
 The API reads sampling defaults at startup. Each request can override `temperature`, `top_p`, and `top_k` independently. Omitted or null fields inherit the server defaults. See `/v1/metrics` → `policy` for configured values and the inference JSONL for effective values. Sampling retains DFlash2 verification. Tool history lookup runs only with greedy decoding. Unseeded text requests can yield the GPU to waiting requests. Seeded sampling runs uninterrupted to preserve the random stream.

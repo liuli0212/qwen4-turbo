@@ -740,7 +740,7 @@ struct Qwen4Engine::Impl {
         lc.conv_ping ^= 1;
         id<MTLBuffer> ssm_in = lc.ssm_state[lc.ssm_ping];
 
-        if (T >= 128u && !save_rollback_active) {
+        if (T >= 64u && !save_rollback_active) {
             ensure_wy_buffers();
             const uint32_t num_chunks = (T + 63u) / 64u;
             [enc setComputePipelineState:pipe.deltanet_conv_f16];

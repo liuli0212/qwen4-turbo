@@ -388,8 +388,8 @@ StepResult Qwen4Engine::forward_chunks(std::span<const int> tokens, const Verify
         impl_->last_dflash_cap_len = 0;
 
         // Tiny prompts have only a few rows per expert. Use the existing
-        // M8 kernels in up to seven small passes rather than padding to M32.
-        const bool small = !verify_cb && total_T > 16 && total_T <= 112;
+        // M8 kernels in up to three small passes rather than launching M16.
+        const bool small = !verify_cb && total_T > 16 && total_T <= 48;
         const int max_chunk = small ? 16 : cfg_.max_batch_tokens;
         while (processed < total_T) {
             const int remaining = total_T - processed;

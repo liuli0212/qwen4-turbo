@@ -267,8 +267,49 @@ def test_uint8_bundle_meta_cache_and_retry():
     print("2Q4V uint8 bundle, 32768 budget, metadata cache & MISSING_IMAGE_DATA retry passed")
 
 
+def test_vision_detail_modes():
+    import numpy as np
+    from vision import materialize_missing_images
+
+    with api._IMAGE_META_LOCK:
+        api._IMAGE_META_CACHE.clear()
+
+    tall_url = make_png_data_url((80, 120, 160), (1179, 2556))
+    msg_low = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": tall_url, "detail": "low"}}]}]
+    msg_med = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": tall_url, "detail": "medium"}}]}]
+    msg_high = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": tall_url, "detail": "high"}}]}]
+
+    b_low = image_bundle(msg_low)
+    b_med = image_bundle(msg_med)
+    b_high = image_bundle(msg_high)
+    _, gh_l, gw_l, p_l = b_low[0]
+    _, gh_m, gw_m, p_m = b_med[0]
+    _, gh_h, gw_h, p_h = b_high[0]
+    assert isinstance(p_l, np.ndarray) and isinstance(p_m, np.ndarray) and isinstance(p_h, np.ndarray)
+    assert gh_l * gw_l < gh_m * gw_m < gh_h * gw_h
+    assert gh_l * gw_l <= 600 and gh_m * gw_m <= 1200 and gh_h * gw_h >= 4000
+
+    # Cache hit on detail="low" returns raw bytes; materialization preserves the low-res grid!
+    b_low_hit = image_bundle(msg_low)
+    assert isinstance(b_low_hit[0][3], bytes)
+    mat = materialize_missing_images(b_low_hit)
+    assert (mat[0][1], mat[0][2]) == (gh_l, gw_l)
+    assert isinstance(mat[0][3], np.ndarray) and mat[0][3].nbytes == gh_l * gw_l * 768
+
+    # Invalid detail raises ValueError
+    bad = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": tall_url, "detail": "ultra"}}]}]
+    try:
+        image_bundle(bad)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Unsupported detail must raise ValueError")
+    print("Vision detail modes (low/medium/high) & cache isolation passed")
+
+
 if __name__ == "__main__":
     test_encode_prompt_template_stability()
     test_cache_diff_qgp5()
     test_uint8_bundle_meta_cache_and_retry()
+    test_vision_detail_modes()
     print("All unified_kv_unit tests passed")

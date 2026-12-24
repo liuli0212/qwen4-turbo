@@ -313,6 +313,10 @@ void Qwen4Engine::load(const std::string& model_dir, const std::string& shader_p
         impl_->ik_rows = (uint32_t(cfg_.max_batch_tokens) + 3u + 3u) & ~3u;
         impl_->pipe = MetalPipelines(impl_->dev, shader_path, impl_->ik_rows);
         impl_->load_weights(model_dir);
+        if (const char* pv = std::getenv("Q4_PRELOAD_VISION"); pv && std::atoi(pv) > 0) {
+            impl_->vision.ensure_loaded((__bridge void*)impl_->dev, (__bridge void*)impl_->queue,
+                                        model_dir, impl_->vision_shader_path);
+        }
         impl_->alloc_scratch(cfg_);
 
         reset_cache();
