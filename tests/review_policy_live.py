@@ -5,6 +5,7 @@ import sys
 import tempfile
 
 from idle_api import client, post, service, stats
+from ssd_guard import require_ssd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from agent_api import MODEL  # noqa: E402
@@ -28,9 +29,10 @@ def ask(messages, headers=None, **options):
     return stats()["recent"][-1]
 
 
+require_ssd("review_policy_live SSD persistence test")
 with tempfile.TemporaryDirectory() as tmp:
     os.environ.update(Q4_CACHE_MIN="256", Q4_CACHE_STRIDE="1024", Q4_PERF_DIR=tmp)
-    with service(tmp):
+    with service(tmp, persist=True):
         first = ask(history)
         saved = post("flush")["store"]["written_bytes"]
         assert saved > 0

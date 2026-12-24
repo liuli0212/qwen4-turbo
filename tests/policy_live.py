@@ -11,6 +11,7 @@ import tempfile
 import time
 
 import httpx
+from ssd_guard import require_ssd
 
 root = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(root))
@@ -138,6 +139,7 @@ def check():
     assert stats()["errors"] == 0
 
 
+require_ssd("policy_live SSD persistence test")
 with socket.socket() as sock:
     sock.bind(("127.0.0.1", 0))
     port = sock.getsockname()[1]

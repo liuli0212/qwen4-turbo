@@ -3,6 +3,7 @@ from pathlib import Path
 import os, socket, subprocess, sys, time, tempfile
 from contextlib import contextmanager
 import httpx
+from ssd_guard import require_ssd
 
 root = Path(__file__).resolve().parents[1]
 with socket.socket() as s:
@@ -15,10 +16,16 @@ client = httpx.Client(base_url=url, headers={"Authorization":"Bearer "+key},
 
 
 @contextmanager
-def service(tmp):
-    proc = subprocess.Popen([sys.executable, root / "agent_api.py"],
-                            env=dict(os.environ, Q4_CACHE_DIR=tmp,
-                                     Q4_PORT=str(port), Q4_SAVE_SECONDS="5"))
+def service(tmp, *, persist=False):
+    cmd = [sys.executable, root / "agent_api.py"]
+    env = dict(os.environ, Q4_CACHE_DIR=tmp, Q4_PORT=str(port), Q4_SAVE_SECONDS="5")
+    if persist:
+        cmd.append("--persist")
+        env["Q4_PERSIST"] = "1"
+    else:
+        cmd.append("--no-persist")
+        env["Q4_PERSIST"] = "0"
+    proc = subprocess.Popen(cmd, env=env)
     try:
         for _ in range(60):
             assert proc.poll() is None
@@ -59,8 +66,9 @@ def run(n):
 
 
 def main():
+    require_ssd("idle_api SSD persistence test")
     with tempfile.TemporaryDirectory() as tmp:
-        with service(tmp):
+        with service(tmp, persist=True):
             assert run(17000)==0
             a=post("flush")["writes"]
             assert a["cache"]["today_commits"]==1
@@ -76,14 +84,14 @@ def main():
             assert b["store"]["written_bytes"]==b["writes"]["cache"]["today_bytes"]
             run(21800)
             assert post("unload")["writes"]["cache"]==b["writes"]["cache"]
-        with service(tmp):
+        with service(tmp, persist=True):
             assert stats()["writes"]["ssd"]["today_since"]==a["ssd"]["today_since"]
             reused=run(21800)
             assert 21500<=reused<21800
             c=post("save")["writes"]["cache"]
             assert c["today_commits"]==3 and c==post("save")["writes"]["cache"]
             assert post("trim")["writes"]["cache"]==c
-        with service(tmp):
+        with service(tmp, persist=True):
             assert run(21800)>=21800
             assert post("unload")["writes"]["cache"]==c
             print("Scheduled save, forced save, unloading, restart and SMART baseline passed")

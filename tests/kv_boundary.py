@@ -5,10 +5,11 @@ import subprocess
 import tempfile
 
 from page_store import call, root, tokens
+from ssd_guard import require_ssd, ssd_env
 
 
 def generate(proc, ids):
-    print("R 0 S 16 0 0 1 0 -1", *ids, file=proc.stdin, flush=True)
+    print("S 16 0 0 1 0 -1", *ids, file=proc.stdin, flush=True)
     output = []
     for line in proc.stdout:
         if line.startswith("ERR "):
@@ -24,12 +25,13 @@ def generate(proc, ids):
 
 
 def main():
+    require_ssd("128K KV boundary SSD test (~3 GiB writes)")
     prompt = (tokens * 8)[:131071]
     assert len(prompt) == 131071
     with tempfile.TemporaryDirectory() as tmp, subprocess.Popen(
-        [root / "qwen4_turbo", "--agent", "--max-seq", "524288"],
-        env=dict(os.environ, Q4_CACHE_DIR=tmp, Q4_CACHE_MIN="16384",
-                 Q4_CACHE_STRIDE="16384", Q4_CACHE_MAX_GB="6"),
+        [root / "qwen4_turbo", "--agent", "--max-seq", "524288", "--persist"],
+        env=ssd_env(os.environ, tmp, Q4_CACHE_MIN="16384",
+                    Q4_CACHE_STRIDE="16384", Q4_CACHE_MAX_GB="6"),
         text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
     ) as proc:
         try:

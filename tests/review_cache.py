@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 
 from page_store import call, root, tokens
+from ssd_guard import require_ssd, ssd_env
 
 sys.path.insert(0, str(root))
 from agent_api import Encoder, repair_input, tool_boundary
@@ -52,16 +53,17 @@ def interrupt(p, d, sig):
     assert not any(d.rglob("*.idx"))
 
 
+require_ssd("review_cache SSD persistence test")
 with tempfile.TemporaryDirectory() as tmp:
     d = Path(tmp)
     with subprocess.Popen(
-        [root / "qwen4_turbo", "--agent", "--max-seq", "32768"],
+        [root / "qwen4_turbo", "--agent", "--max-seq", "32768", "--persist"],
         stdin=-1,
         stdout=-1,
         text=True,
-        env=dict(
+        env=ssd_env(
             os.environ,
-            Q4_CACHE_DIR=tmp,
+            tmp,
             Q4_CHUNK="8192",
             Q4_CACHE_MIN="8192",
             Q4_CACHE_STRIDE="16384",

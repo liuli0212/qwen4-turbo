@@ -4,6 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from page_store import call, tokens, worker
+from ssd_guard import require_ssd
 
 
 def generate(p, ids, n, temporary=False):
@@ -26,6 +27,7 @@ def files(d):
             for p in Path(d).rglob("*") if p.is_file()}
 
 
+require_ssd("branch_protection SSD persistence test")
 with TemporaryDirectory() as tmp, worker(tmp) as p:
     try:
         base = tokens[:2048]

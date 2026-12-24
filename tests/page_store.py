@@ -3,6 +3,8 @@
 from pathlib import Path
 import json, os, subprocess, tempfile, time
 
+from ssd_guard import require_ssd, ssd_env
+
 root = Path(__file__).resolve().parents[1]
 tokens = list(
     map(int, (root / "bench/prompts/code_python_16384.txt").read_text().split())
@@ -11,13 +13,13 @@ tokens = list(
 
 def worker(d, *, minimum=256, stride=1024):
     proc = subprocess.Popen(
-        [root / "qwen4_turbo", "--agent", "--max-seq", "65536"],
+        [root / "qwen4_turbo", "--agent", "--max-seq", "65536", "--persist"],
         text=True,
         stdin=-1,
         stdout=-1,
-        env=dict(
+        env=ssd_env(
             os.environ,
-            Q4_CACHE_DIR=d,
+            d,
             Q4_CACHE_MIN=str(minimum),
             Q4_CACHE_STRIDE=str(stride),
             Q4_CACHE_MAX_GB="1",
@@ -62,6 +64,7 @@ def call(p, ids, *, transient=False):
 
 
 def main():
+    require_ssd("page_store SSD persistence test")
     with tempfile.TemporaryDirectory() as d:
         with worker(d) as p:
             a, c, _ = call(p, tokens[:8192])

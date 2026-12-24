@@ -22,6 +22,7 @@ sys.path.insert(0, str(ROOT / "bench"))
 
 from agent_api import MODEL  # noqa: E402
 import cache_diff  # noqa: E402
+from ssd_guard import require_ssd  # noqa: E402
 
 KEY = (Path.home() / ".hermes/qwen-turbo.key").read_text().strip()
 
@@ -46,6 +47,7 @@ class ApiServer:
         env = dict(
             os.environ,
             Q4_PORT=str(self.port),
+            Q4_PERSIST="1",
             Q4_CACHE_DIR=str(cache_dir),
             Q4_PERF_DIR=str(perf_dir),
             Q4_CACHE_MIN="256",
@@ -300,6 +302,7 @@ def main():
         },
     ]
 
+    require_ssd("unified_vision_kv SSD persistence test")
     with tempfile.TemporaryDirectory() as cache_dir, tempfile.TemporaryDirectory() as perf_dir:
         # Phase A: Multi-turn RAM reuse, vision skip, short vision isolation, SSD flush, collision, PACK+restore
         with ApiServer(cache_dir, perf_dir) as srv:

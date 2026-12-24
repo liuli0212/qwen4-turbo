@@ -2,6 +2,9 @@
 
 import httpx, os, time, json, concurrent.futures
 from pathlib import Path
+from ssd_guard import ssd_allowed
+
+ALLOW_SSD = ssd_allowed()
 
 base = "http://127.0.0.1:" + os.getenv("Q4_PORT", "8317") + "/v1"
 url = base + "/chat/completions"
@@ -20,6 +23,8 @@ def stats():
 
 
 def run(text, n=32, **kwargs):
+    if not ALLOW_SSD:
+        kwargs.setdefault("q4_persist", False)
     t = time.monotonic()
     r = c.post(
         url,
@@ -70,11 +75,14 @@ if __name__ == "__main__":
         )
         assert a[2] < d[2] and stats()["yields"] > y
     print("Scheduling", stats()["recent"][-3:])
-    maintain("flush")
-    maintain("trim")
-    x = run(test)
-    assert x[1]["prompt_tokens_details"]["cached_tokens"] >= d[1]["prompt_tokens"] - 1
-    assert x[0]["content"] == d[0]["content"]
+    if ALLOW_SSD:
+        maintain("flush")
+        maintain("trim")
+        x = run(test)
+        assert x[1]["prompt_tokens_details"]["cached_tokens"] >= d[1]["prompt_tokens"] - 1
+        assert x[0]["content"] == d[0]["content"]
+    else:
+        print("[SSD guard] Skipping trim + SSD restore check (pass --ssd or set Q4_TEST_SSD=1 to enable)")
     schema = dict(
         type="function",
         function=dict(

@@ -102,9 +102,12 @@ class NativeClient:
     def is_running(self):
         return self.proc is not None and self.proc.poll() is None
 
-    def spawn(self, max_seq, env):
+    def spawn(self, max_seq, env, *, persist=False):
+        cmd = [self.binary, "--agent", "--max-seq", str(max_seq)]
+        if persist:
+            cmd.append("--persist")
         self.proc = subprocess.Popen(
-            [self.binary, "--agent", "--max-seq", str(max_seq)],
+            cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             env=env,

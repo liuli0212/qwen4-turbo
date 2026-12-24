@@ -470,9 +470,11 @@ struct Qwen4Engine::Impl {
     }
 
     std::string ssd_cache_dir() const {
+        const char* persist = std::getenv("Q4_PERSIST");
+        if (!persist || std::string_view(persist) != "1") return {};
         const char* env = std::getenv("Q4_CACHE_DIR");
         if (env && *env) return std::string(env) + "/" + cache_namespace;
-        return {}; // The API enables persistence by passing a private directory.
+        return {}; // Require explicit opt-in (--persist / Q4_PERSIST=1) and a private directory.
     }
 
     bool can_read_ssd(int n) const { return store.enabled && n >= int(store.minimum); }

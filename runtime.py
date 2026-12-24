@@ -352,7 +352,7 @@ class Worker:
         env = self.config.subprocess_env(self.monitor.root)
         with self.queue.cv:
             self.store = {}
-        self.client.spawn(LIMIT, env)
+        self.client.spawn(LIMIT, env, persist=self.config.persist)
         for line in self.lines(pulse):
             if line == "READY":
                 return

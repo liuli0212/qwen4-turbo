@@ -4,6 +4,7 @@ import tempfile
 import time
 
 from idle_api import client, service, stats
+from ssd_guard import require_ssd
 
 
 def generate(tag, n):
@@ -15,11 +16,12 @@ def generate(tag, n):
     return usage["prompt_tokens"], usage["prompt_tokens_details"]["cached_tokens"]
 
 
+require_ssd("slot_idle_api SSD persistence test")
 a, b = ("main", 33500), ("secondary", 18500)
 with tempfile.TemporaryDirectory() as tmp:
     os.environ.update(Q4_PERF_DIR=tmp, Q4_SLOT_IDLE_SECONDS="5", Q4_CACHE_MAX_GB="6",
                       Q4_PERSIST="1", Q4_CACHE_MIN="16384")
-    with service(tmp):
+    with service(tmp, persist=True):
         size_a, hit = generate(*a)
         assert not hit
         size_b, hit = generate(*b)

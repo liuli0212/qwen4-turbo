@@ -39,9 +39,10 @@ def test_slices(repeats=70000, anchor=0, transient=False, sampling=Sampling()):
         pipe.seek(0)
         reserve = f"ANCHOR {anchor} " if anchor else ""
         if before:
-            reserve = f"BASE {len(ids)} {reserve}R 0 "
+            reserve = f"BASE {len(ids)} {reserve}"
         if transient:
             reserve = "TRANSIENT " + reserve
+        reserve = f"{reserve}JOB {job.id} "
         prefix = ids + [t for previous in before for t in previous]
         n = job.need - len(prefix)
         params = "0 1 0" if sampling.temperature == 0 else "0.6 0.95 20"
@@ -51,7 +52,7 @@ def test_slices(repeats=70000, anchor=0, transient=False, sampling=Sampling()):
         pipe.seek(0)
         pipe.truncate()
         before.append(chunk)
-        yield "SLOT 0"
+        yield "STARTED"
         for t in chunk:
             yield f"TOK {t}"
         if len(before) < len(segments):
@@ -66,7 +67,7 @@ def test_slices(repeats=70000, anchor=0, transient=False, sampling=Sampling()):
     assert r["generated"] == 8 and r["decode_tokens"] == 5
     assert r["decode_ms"] == 50 and r["decode_tps"] == 100
 
-    worker.lines = lambda *args: iter(["SLOT 0", "TOK 9", 'DONE {"cached_tokens":0,"prefill_ms":100,"decode_ms":0,"avg_accept_len":0,"footprint_gib":33.0}'])
+    worker.lines = lambda *args: iter(["STARTED", "TOK 9", 'DONE {"cached_tokens":0,"prefill_ms":100,"decode_ms":0,"avg_accept_len":0,"footprint_gib":33.0}'])
     assert list(worker.generate(Job(ids, 1, False), ids, 1, lambda: None)) == [9]
     assert worker.recent[-1]["decode_tps"] is None
 

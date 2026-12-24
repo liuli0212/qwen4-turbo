@@ -4,6 +4,8 @@ import time, sys, httpx, json
 from openai import OpenAI
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from agent_api import Encoder,MODEL,KEY,LIMIT
+from ssd_guard import ssd_allowed
+ALLOW_SSD=ssd_allowed()
 client=OpenAI(api_key=KEY.read_text().strip(),base_url='http://127.0.0.1:'+os.getenv('Q4_PORT','8317')+'/v1',max_retries=0,http_client=httpx.Client(trust_env=False,timeout=1000))
 enc=Encoder()
 # Simulate a large read-only tool result. No tool is executed.
@@ -24,7 +26,8 @@ def run(messages):
     start=time.monotonic()
     text=''
     first=None
-    for event in client.chat.completions.create(model=MODEL,messages=messages,max_tokens=32,stream=True,stream_options=dict(include_usage=True)):
+    extra={} if ALLOW_SSD else dict(q4_persist=False)
+    for event in client.chat.completions.create(model=MODEL,messages=messages,max_tokens=32,stream=True,stream_options=dict(include_usage=True),extra_body=extra):
         if event.choices and event.choices[0].delta.content:
             if first is None:first=time.monotonic()-start
             text+=event.choices[0].delta.content

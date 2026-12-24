@@ -118,7 +118,7 @@ class WorkerConfig:
             cache_dir=cache_dir,
             custom_cache_dir=custom_cache,
             state_dir=state_dir,
-            persist=os.getenv("Q4_PERSIST", "1") != "0",
+            persist=os.getenv("Q4_PERSIST", "0") == "1",
             cache_min=min(limit, max(256, int(os.getenv("Q4_CACHE_MIN", "16384")))),
             cache_stride=min(65536, max(1, int(os.getenv("Q4_CACHE_STRIDE", "16384")))),
             idle_stride=min(65536, max(1, int(os.getenv("Q4_IDLE_STRIDE", "4096")))),
@@ -133,6 +133,8 @@ class WorkerConfig:
         )
 
     def prepare_cache_dir(self):
+        if not self.persist:
+            return
         self.cache_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         # Never chmod a pre-existing user-supplied cache root.
         if not self.custom_cache_dir:
@@ -141,13 +143,16 @@ class WorkerConfig:
     def subprocess_env(self, ledger_dir):
         env = dict(os.environ, Q4_PERF_STATS="1", Q4_SLOT_METRICS="1")
         if self.persist:
+            env["Q4_PERSIST"] = "1"
             env["Q4_CACHE_DIR"] = str(self.cache_dir)
             env["Q4_CACHE_MIN"] = str(self.cache_min)
             env["Q4_CACHE_STRIDE"] = str(self.cache_stride)
             env["Q4_IDLE_STRIDE"] = str(self.idle_stride)
             env["Q4_WRITE_LEDGER"] = str(ledger_dir)
         else:
+            env["Q4_PERSIST"] = "0"
             env.pop("Q4_CACHE_DIR", None)
+            env.pop("Q4_WRITE_LEDGER", None)
         return env
 
     def policy_dict(self):

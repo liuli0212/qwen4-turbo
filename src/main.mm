@@ -250,6 +250,9 @@ int main(int argc, char** argv) try {
         else if (a == "--max-tokens" && i + 1 < argc) request.max_tokens = std::atoi(argv[++i]);
         else if (a == "--no-dflash") use_dflash = false;
         else if (a == "--no-eos") request.stop_on_eos = false;
+        else if (a == "--persist") setenv("Q4_PERSIST", "1", 1);
+        else if (a == "--no-persist") setenv("Q4_PERSIST", "0", 1);
+        else if (a == "--cache-dir" && i + 1 < argc) setenv("Q4_CACHE_DIR", argv[++i], 1);
     }
 
     if (max_seq == 0) max_seq = mode == "agent" ? 524288 : 20480;

@@ -100,9 +100,9 @@ python3 qwen4_cli.py --model /path/to/model --draft /path/to/dflash2 --no-dflash
 
 ### 2. Local OpenAI-Compatible API Server (`agent_api.py`)
 
-**Local privacy / 本机隐私** — By default, long text and multimodal requests can persist recoverable prompt token IDs, `ImageSpan` metadata (8-byte raw image SHA-256 prefix, token position, and vision grid dimensions — **no raw image pixels**), KV cache pages, and recurrent model state under `~/.cache/qwen4-turbo/pages/` without separate encryption. Keep this directory private and outside synced folders. Set `Q4_PERSIST=0` before starting the server to disable disk KV caching. Existing cache files and separate performance logs remain on disk; diagnostic logs and write ledgers never record raw image bytes or base64 payloads.
+**Local privacy & SSD protection / 本机隐私与 SSD 写保护** — SSD KV persistence is **disabled by default** (`Q4_PERSIST=0`) to protect SSD endurance during tests and ad-hoc runs. Pass `--persist` to `agent_api.py` (or set `Q4_PERSIST=1`) when starting a production service that should persist KV cache pages, `ImageSpan` metadata (8-byte raw image SHA-256 prefix, token position, and vision grid dimensions — **no raw image pixels**), prompt token IDs, and recurrent model state under `~/.cache/qwen4-turbo/pages/` without separate encryption. Keep this directory private and outside synced folders. Direct `qwen4_turbo` runs likewise require `--persist` (or `Q4_PERSIST=1`) together with `Q4_CACHE_DIR` before opening the SSD store. Existing cache files and separate performance logs remain on disk; diagnostic logs and write ledgers never record raw image bytes or base64 payloads.
 
-长文本及多模态请求默认可能把可还原对话的 token ID、`ImageSpan` 元数据（原图 SHA-256 前 8 字节指纹、token 位置与网格尺寸，**不含原图像素**）、KV cache 页和递归模型状态保存到本机私有目录 `~/.cache/qwen4-turbo/pages/`，缓存文件未单独加密。请勿分享或同步缓存目录。启动前设置 `Q4_PERSIST=0` 可关闭磁盘 KV 缓存，已有缓存和独立的性能日志仍会保留；诊断日志与写量账本绝不写入原图字节或 base64 内容。详见 [HERMES.md](HERMES.md)。
+为保护测试及临时运行时的 SSD 寿命，磁盘 KV 持久化**默认关闭**（`Q4_PERSIST=0`）。线上常驻服务需显式传入 `agent_api.py --persist` 或设置 `Q4_PERSIST=1` 才会启用持久化；开启后，长文本及多模态请求会把可还原对话的 token ID、`ImageSpan` 元数据（原图 SHA-256 前 8 字节指纹、token 位置与网格尺寸，**不含原图像素**）、KV cache 页和递归模型状态保存到本机私有目录 `~/.cache/qwen4-turbo/pages/`，缓存文件未单独加密。直接运行 `qwen4_turbo` 同样需要同时提供 `--persist`（或 `Q4_PERSIST=1`）与 `Q4_CACHE_DIR` 才会打开磁盘缓存。请勿分享或同步缓存目录；诊断日志与写量账本绝不写入原图字节或 base64 内容。详见 [HERMES.md](HERMES.md)。
 
 1. Create a private bearer key on first use. If the key already exists, reuse it. The server requires at least 32 characters.
 
@@ -131,7 +131,8 @@ PYKEY
 export Q4_MODEL_DIR="$HOME/.omlx/models/mlx-community/Qwen4-35B-A3B-oQ6e-mtp"
 export Q4_DRAFT_DIR="$HOME/.omlx/models/RadixArk/Qwen4-35B-A3B-Dflash2"
 
-python3 agent_api.py
+# RAM-only by default (SSD writes disabled); pass --persist or Q4_PERSIST=1 for production SSD caching
+python3 agent_api.py --persist
 ```
 
 3. Verify & call the API / 验证与调用：
@@ -241,7 +242,7 @@ Cross-process v7 SSD checkpoint persistence (`524,224` tokens, synthetic transcr
 | `Q4_TOP_P` | `0.95` | Nucleus threshold in (0, 1] / 累计概率阈值，1 关闭 |
 | `Q4_TOP_K` | `20` | Candidate count, 0–248320 / 候选数，0 关闭 |
 | `Q4_AUTO_EFFORT` | `0` | Enable automatic reasoning effort (`1` to enable) / 自动思考档位 |
-| `Q4_PERSIST` | `1` | Enable v8 SSD KV persistence (`0` to disable) / 磁盘缓存开关 |
+| `Q4_PERSIST` | `0` | Enable v8 SSD KV persistence (`1` or `--persist` to enable) / 磁盘缓存开关（默认关闭，需显式开启） |
 | `Q4_SLOT_IDLE_SECONDS` | `1800` | Check parked slots for eviction after this many idle seconds, 0 disables / 单会话闲置回收秒数，0 关闭 |
 | `Q4_CACHE_DIR` | `~/.cache/qwen4-turbo/pages` | SSD KV page store directory / 磁盘缓存目录 |
 | `Q4_CACHE_MAX_GB` | `32` | Shared SSD cache budget across versions (1–512 GiB) / 各版本共用的磁盘缓存预算 |
@@ -281,6 +282,7 @@ python3 tests/schema_cache.py
 python3 tests/decode_metrics.py
 python3 tests/idle_policy.py
 python3 tests/write_monitor_test.py
+python3 tests/ssd_guard_test.py
 ```
 
 Additional prerequisites for integration tests
@@ -291,7 +293,8 @@ Additional prerequisites for integration tests
 
 Engine, Metal, and live API tests (requires local weights / running server):
 
-- `tests/slot_memory.py` and `tests/slot_idle_api.py` use temporary SSD caches. The latter starts a private HTTP server and uses a five-second slot timeout.
+- **SSD write protection**: Tests skip or disable SSD KV writes by default. Pass `--ssd` (or `--allow-ssd`, or set `Q4_TEST_SSD=1`) to run SSD persistence tests (`tests/page_store.py`, `tests/balanced_cache.py`, `tests/kv_boundary.py`, `tests/prefix_checkpoint.py`, `tests/idle_api.py`, `tests/slot_memory.py`, `tests/slot_idle_api.py`, `tests/review_cache.py`, `tests/review_policy_live.py`, `tests/policy_live.py`, `tests/stable_resume.py`, `tests/branch_protection.py`, `tests/unified_vision_kv.py`, and the SSD restart check in `tests/test_agent.py --metal --ssd`).
+- `tests/slot_memory.py --ssd` and `tests/slot_idle_api.py --ssd` use temporary SSD caches. The latter starts a private HTTP server and uses a five-second slot timeout.
 - `tests/metal_smoke.py`, `tests/test_agent.py --metal`, `tests/page_store.py`, `tests/balanced_cache.py`, `tests/review_cache.py`, `tests/secondary_320k.py`
 - `tests/api_regression.py`, `tests/policy_live.py`, `tests/review_api.py`, `tests/retry_api.py`, `tests/scheduler.py`
 - Reference tensor dump & verify: `python3 tests/dump_ref.py && ./qwen4_turbo --verify`

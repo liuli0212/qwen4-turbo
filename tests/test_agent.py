@@ -56,6 +56,7 @@ def text_test():
 
 def metal():
     import os, tempfile
+    from ssd_guard import ssd_allowed, ssd_env
     src = list(map(int,(ROOT/'bench/prompts/code_python_4096.txt').read_text().split()))
     with tempfile.TemporaryDirectory() as td:
         env_no_ssd = dict(os.environ, Q4_CACHE_DIR=str(Path(td)/'disabled_file'))
@@ -91,16 +92,21 @@ def metal():
             assert ask(src,1,len(src))==a[:1]
             proc.stdin.close()
 
+        if not ssd_allowed():
+            print('[SSD guard] Skipping SSD restart persistence check (pass --ssd or set Q4_TEST_SSD=1 to enable)')
+            print('Committed prefixes, rewind, divergence and secondary session passed (RAM-only)')
+            return
+
         # Verify SSD persistent prefix cache across a full process restart!
-        env_ssd = dict(os.environ, Q4_CACHE_DIR=str(Path(td)/'ssd'))
-        with subprocess.Popen([ROOT/'qwen4_turbo','--agent','--max-seq','65536'],text=True,stdin=-1,stdout=-1,env=env_ssd) as p1:
+        env_ssd = ssd_env(os.environ, Path(td)/'ssd')
+        with subprocess.Popen([ROOT/'qwen4_turbo','--agent','--max-seq','65536','--persist'],text=True,stdin=-1,stdout=-1,env=env_ssd) as p1:
             print(16,0,*src,flush=True,file=p1.stdin)
             out1 = []
             for line in p1.stdout:
                 if line.startswith('TOK '): out1.append(int(line.split()[1]))
                 if line.startswith('DONE '): break
             p1.stdin.close()
-        with subprocess.Popen([ROOT/'qwen4_turbo','--agent','--max-seq','65536'],text=True,stdin=-1,stdout=-1,env=env_ssd) as p2:
+        with subprocess.Popen([ROOT/'qwen4_turbo','--agent','--max-seq','65536','--persist'],text=True,stdin=-1,stdout=-1,env=env_ssd) as p2:
             print(1,0,*(src+out1[:15]),flush=True,file=p2.stdin)
             cached2, out2 = 0, []
             for line in p2.stdout:

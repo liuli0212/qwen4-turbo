@@ -1,5 +1,6 @@
 """Loopback-only Qwen4 chat completions for Hermes. All inference is local."""
 
+import argparse
 from contextlib import ExitStack, suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hmac
@@ -537,6 +538,26 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Local Qwen4 Turbo OpenAI-compatible server")
+    persist_group = parser.add_mutually_exclusive_group()
+    persist_group.add_argument(
+        "--persist",
+        action="store_true",
+        default=None,
+        help="Enable SSD KV cache persistence (default: off unless Q4_PERSIST=1)",
+    )
+    persist_group.add_argument(
+        "--no-persist",
+        action="store_false",
+        dest="persist",
+        help="Disable SSD KV cache persistence (overrides Q4_PERSIST=1)",
+    )
+    args = parser.parse_args()
+    if args.persist is True:
+        os.environ["Q4_PERSIST"] = "1"
+    elif args.persist is False:
+        os.environ["Q4_PERSIST"] = "0"
+
     class Server(ThreadingHTTPServer):
         request_queue_size = 32
 

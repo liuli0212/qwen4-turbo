@@ -6,9 +6,11 @@ import tempfile
 
 from kv_boundary import generate
 from page_store import call, tokens, worker
+from ssd_guard import require_ssd
 
 
 def main():
+    require_ssd("prefix_checkpoint SSD persistence test")
     os.environ["Q4_CHUNK"] = "4096"
     original = (tokens * 2)[:22141]
     original[22137] = 248045  # tool anchor at 22138, just before the assistant

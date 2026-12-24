@@ -6,6 +6,7 @@ import tempfile
 from pathlib import Path
 
 from page_store import root, tokens
+from ssd_guard import require_ssd, ssd_env
 
 
 def send(command):
@@ -37,10 +38,11 @@ def request(ids, transient=False):
     return send(f"{mode}S 4 0 0 1 0 -1 " + " ".join(map(str, ids)))
 
 
+require_ssd("slot_memory SSD persistence test")
 with tempfile.TemporaryDirectory() as tmp, subprocess.Popen(
-    [root / "qwen4_turbo", "--agent", "--max-seq", "65536"],
-    env=dict(os.environ, Q4_SLOT_METRICS="1", Q4_CACHE_DIR=tmp, Q4_CACHE_MIN="1024",
-             Q4_CACHE_STRIDE="16384", Q4_IDLE_STRIDE="1024", Q4_CACHE_MAX_GB="3"),
+    [root / "qwen4_turbo", "--agent", "--max-seq", "65536", "--persist"],
+    env=ssd_env(os.environ, tmp, Q4_SLOT_METRICS="1", Q4_CACHE_MIN="1024",
+                Q4_CACHE_STRIDE="16384", Q4_IDLE_STRIDE="1024", Q4_CACHE_MAX_GB="3"),
     text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
 ) as p:
     try:

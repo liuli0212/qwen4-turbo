@@ -50,10 +50,12 @@ def workloads(encoder, max_k):
         start += count
 
 
-def run(client, messages, limit, ready=None):
+def run(client, messages, limit, ready=None, *, persist=False):
     body = dict(model=MODEL, temperature=0, messages=messages, max_tokens=limit,
                 stream=True, stream_options=dict(include_usage=True),
                 chat_template_kwargs=dict(enable_thinking=False), reasoning_effort="none")
+    if not persist:
+        body["q4_persist"] = False
     started, first, parts, usage = time.monotonic(), None, [], None
     finished = False
     with client.stream("POST", "/chat/completions", json=body) as response:
@@ -92,14 +94,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8317)
     parser.add_argument("--max-k", type=int, choices=(128, 256, 512), default=128)
+    parser.add_argument("--ssd", action="store_true", help="Allow server SSD KV writes during benchmark")
     args = parser.parse_args()
     encoder = Encoder()
     headers = {"Authorization": "Bearer " + os.environ["OPENAI_API_KEY"]}
     with httpx.Client(base_url=f"http://127.0.0.1:{args.port}/v1", headers=headers,
                       trust_env=False, timeout=1200) as client:
-        run(client, [dict(role="user", content="Say OK.")], 12)
+        run(client, [dict(role="user", content="Say OK.")], 12, persist=args.ssd)
         for label, messages, limit, key in workloads(encoder, args.max_k):
-            text, row = run(client, messages, limit)
+            text, row = run(client, messages, limit, persist=args.ssd)
             if key is not None:
                 correct = text.strip() == key
             else:

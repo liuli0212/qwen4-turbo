@@ -3,7 +3,9 @@
 from page_store import call, tokens, worker
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from ssd_guard import require_ssd
 
+require_ssd("stable_resume SSD persistence test")
 with TemporaryDirectory() as tmp, worker(tmp) as proc:
     base = 3072
     # A partial frame is indistinguishable from a new input without BASE.

@@ -6,14 +6,15 @@ import subprocess
 import tempfile
 from array import array
 from page_store import root, call, tokens
+from ssd_guard import require_ssd, ssd_env
 
 
 def worker(d):
     p = subprocess.Popen(
-        [root / "qwen4_turbo", "--agent", "--max-seq", "65536"],
+        [root / "qwen4_turbo", "--agent", "--max-seq", "65536", "--persist"],
         text=True, stdin=-1, stdout=-1,
-        env=dict(os.environ, Q4_CACHE_DIR=str(d), Q4_CACHE_MIN="16384",
-                 Q4_CACHE_STRIDE="16384", Q4_IDLE_STRIDE="4096", Q4_WRITE_LEDGER=str(d)),
+        env=ssd_env(os.environ, d, Q4_CACHE_MIN="16384",
+                    Q4_CACHE_STRIDE="16384", Q4_IDLE_STRIDE="4096", Q4_WRITE_LEDGER=str(d)),
     )
     for line in p.stdout:
         if line.strip() == "READY":
@@ -27,6 +28,7 @@ def counters(d):
     return tuple(map(sum, zip(*entries)))
 
 
+require_ssd("balanced_cache SSD persistence test")
 with tempfile.TemporaryDirectory() as tmp:
     d = Path(tmp)
     data = tokens * 3
