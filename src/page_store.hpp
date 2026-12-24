@@ -3,6 +3,8 @@
 #include "vision.hpp"
 #include <CommonCrypto/CommonDigest.h>
 #include <condition_variable>
+#include <cstring>
+#include <cstdio>
 #include <mutex>
 #include <shared_mutex>
 #include <unordered_set>
@@ -72,6 +74,7 @@ struct PageStore {
     uint32_t idle_stride=4096;
     uint32_t touch_debounce_sec=600;
     uint64_t stale_namespace_sec=7ULL*86400;
+    uint64_t next_sweep_at=0; // writer-only cumulative write threshold
     static bool digest_name(std::string_view s) {
         return s.size()==64 && s.find_first_not_of("0123456789abcdef")==s.npos;
     }
@@ -141,10 +144,33 @@ struct PageStore {
     std::deque<std::function<void()>> jobs;
     std::thread io;
     bool exit=false, working=false;
+    void configure_gc() {
+        if (auto v=getenv("Q4_CACHE_MAX_GB")) {
+            uint64_t gb=0;
+            const auto end=v+strlen(v);
+            auto r=std::from_chars(v,end,gb);
+            if (r.ec!=std::errc{} || r.ptr!=end || gb<1 || gb>512)
+                throw std::invalid_argument("Q4_CACHE_MAX_GB must be 1..512");
+            cap=gb<<30;
+        }
+        if (auto v=getenv("Q4_CACHE_STALE_DAYS")) stale_namespace_sec=uint64_t(std::clamp(atoi(v),0,365))*86400ULL;
+        if (auto v=getenv("Q4_CACHE_STALE_SECONDS")) stale_namespace_sec=uint64_t(std::max(0,atoi(v)));
+    }
     void open(const std::string& name) {
         if (name.empty()) return;
+        configure_gc();
         dir=name;
         std::error_code ec;
+        // Serialize namespace acquisition with sibling scans. Once acquired,
+        // the namespace lock alone protects this store for its lifetime.
+        const auto root=dir.parent_path();
+        std::filesystem::create_directories(root.empty() ? "." : root,ec);
+        if (ec) return;
+        struct RootLock {
+            int fd;
+            ~RootLock() { if (fd>=0) close(fd); }
+        } guard{::open(root.empty() ? "." : root.c_str(),O_DIRECTORY|O_RDONLY|O_CLOEXEC)};
+        if (guard.fd<0 || flock(guard.fd,LOCK_SH)) return;
         std::filesystem::create_directories(dir,ec);
         if (ec || std::filesystem::is_symlink(dir,ec) || chmod(dir.c_str(),0700)) return;
         lock_fd=::open((dir/".lock").c_str(),O_CREAT|O_RDWR|O_NOFOLLOW,0600);
@@ -153,13 +179,11 @@ struct PageStore {
             close(lock_fd); lock_fd=-1;
             return;
         }
-        if (auto v=getenv("Q4_CACHE_MAX_GB")) cap=uint64_t(std::clamp(atoi(v),1,512))<<30;
+        flock(guard.fd,LOCK_UN);
         if (auto v=getenv("Q4_CACHE_MIN")) minimum=std::clamp(atoi(v),256,524288);
         if (auto v=getenv("Q4_CACHE_STRIDE")) stride=std::clamp(atoi(v),1,65536);
         if (auto v=getenv("Q4_IDLE_STRIDE")) idle_stride=std::clamp(atoi(v),1,65536);
         if (auto v=getenv("Q4_CACHE_TOUCH_SECONDS")) touch_debounce_sec=uint32_t(std::clamp(atoi(v),0,86400));
-        if (auto v=getenv("Q4_CACHE_STALE_DAYS")) stale_namespace_sec=uint64_t(std::clamp(atoi(v),0,365))*86400ULL;
-        if (auto v=getenv("Q4_CACHE_STALE_SECONDS")) stale_namespace_sec=uint64_t(std::max(0,atoi(v)));
         if (auto v=getenv("Q4_WRITE_LEDGER"); v && *v) ledger=v;
         enabled=true;
         io=std::thread([this] {
@@ -180,8 +204,8 @@ struct PageStore {
             }
         });
         schedule([this]{
-            collect();
-            prune_stale_namespaces();
+            collect("open");
+            sweep_siblings("open");
         });
     }
     ~PageStore() {
@@ -255,7 +279,7 @@ struct PageStore {
     void abandon(Lease& lease) {
         if (!lease) return;
         lease.reset();
-        schedule([this]{collect();});
+        schedule([this]{collect("abandon");});
     }
     bool put_blob(const Path& path,const Digest& d,const Bytes& b) {
         // A rewind can reproduce the same page or state. Never reuse a
@@ -342,8 +366,9 @@ struct PageStore {
             if (!put(dest,m)) { collect(); return; }
             ++commits;
             record(true);
-            collect();
-            ticket->store(pos, std::memory_order_release);
+            collect("publish");
+            ticket->store(std::filesystem::is_regular_file(dest) ? pos : 0, std::memory_order_release);
+            sweep_siblings("publish");
         });
         return ticket;
     }
@@ -446,84 +471,38 @@ struct PageStore {
             uint64_t(now-st.st_mtime)<touch_debounce_sec) return;
         utimensat(AT_FDCWD,file.c_str(),nullptr,AT_SYMLINK_NOFOLLOW);
     }
-    void prune_one(const Path& sibling, std::time_t now) const {
-        // Pin the directory and its existing lock before trusting any metadata.
-        // Never create a lock in a directory whose ownership is uncertain.
-        int fd=::open(sibling.c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
-        if (fd<0) return;
-        std::unique_ptr<DIR,decltype(&closedir)> listing(fdopendir(fd),closedir);
-        if (!listing) { close(fd); return; }
-        struct Lock {
-            int fd;
-            ~Lock() { if (fd>=0) close(fd); }
-        } lock{openat(fd,".lock",O_RDWR|O_NONBLOCK|O_NOFOLLOW|O_CLOEXEC)};
-        if (lock.fd<0 || flock(lock.fd,LOCK_EX|LOCK_NB)!=0) return;
-
-        struct stat directory{}, owner{};
-        auto stale=[&](const struct stat& st) {
-            return st.st_uid==geteuid() && now>=st.st_mtime &&
-                   uint64_t(now-st.st_mtime)>=stale_namespace_sec;
-        };
-        if (fstat(fd,&directory) || !stale(directory) || fstat(lock.fd,&owner) ||
-            !S_ISREG(owner.st_mode) || owner.st_size!=0 || !stale(owner)) return;
-
-        struct File { std::string name; ino_t inode; };
-        std::vector<File> files;
-        bool saw_lock=false;
-        for (;;) {
-            errno=0;
-            auto item=readdir(listing.get());
-            if (!item) { if (errno) return; break; }
-            std::string name=item->d_name;
-            if (name=="." || name=="..") continue;
-            struct stat st{};
-            if (fstatat(fd,name.c_str(),&st,AT_SYMLINK_NOFOLLOW) ||
-                !S_ISREG(st.st_mode) || st.st_nlink!=1 || !stale(st)) return;
-            if (name==".lock") {
-                if (owner.st_ino!=st.st_ino || owner.st_dev!=st.st_dev) return;
-                saw_lock=true;
-            } else {
-                if (!cache_filename(name)) return;
-                files.push_back({name,st.st_ino});
-            }
-        }
-        struct stat current{};
-        if (!saw_lock || lstat(sibling.c_str(),&current) ||
-            directory.st_dev!=current.st_dev || directory.st_ino!=current.st_ino ||
-            !stale(current)) return;
-        for (const auto& f:files) {
-            if (fstatat(fd,f.name.c_str(),&current,AT_SYMLINK_NOFOLLOW) ||
-                current.st_ino!=f.inode || !stale(current) ||
-                unlinkat(fd,f.name.c_str(),0)) return;
-        }
-        if (fstatat(fd,".lock",&current,AT_SYMLINK_NOFOLLOW) ||
-            current.st_ino!=owner.st_ino || unlinkat(fd,".lock",0)) return;
-        if (!lstat(sibling.c_str(),&current) && directory.st_dev==current.st_dev &&
-            directory.st_ino==current.st_ino) ::rmdir(sibling.c_str());
-    }
-    void prune_stale_namespaces() {
-        if (!enabled || !stale_namespace_sec || !is_namespace_name(dir.filename().string())) return;
-        auto parent=dir.parent_path();
-        if (parent.empty()) return;
-        const auto now=std::time(nullptr);
-        std::error_code ec;
-        for (const auto& entry:std::filesystem::directory_iterator(parent,ec)) {
-            const auto& sibling=entry.path();
-            if (sibling!=dir && is_namespace_name(sibling.filename().string()))
-                prune_one(sibling,now);
-        }
+    bool sweep_cache(const Path& root, const char* trigger, bool preview=false,
+                     uint64_t* headroom=nullptr) const;
+    void sweep_siblings(const char* trigger) {
+        // Writes bound growth even if files were replaced or later unlinked.
+        // The independent timer always rescans, including when writes stop.
+        const auto total=written.load();
+        if (total<next_sweep_at || dir.parent_path().empty() ||
+            !is_namespace_name(dir.filename().string())) return;
+        uint64_t headroom=0;
+        sweep_cache(dir.parent_path(),trigger,false,&headroom);
+        next_sweep_at=total+headroom;
     }
     // Run only on the writer. Reference-count by walking committed manifests
     // newest first. Unpublished/torn checkpoints are never needed on restart.
-    void collect() {
+    void collect(const char* trigger="cleanup") {
         std::unique_lock<std::shared_mutex> flk(fs_mu);
         std::error_code ec;
+        size_t deleted=0, invalid=0, evicted=0, orphan=0, temporary=0, errors=0;
+        uint64_t bytes=0;
+        auto erase=[&](const Path& file, size_t& reason) {
+            struct stat st{};
+            if (lstat(file.c_str(),&st) || !S_ISREG(st.st_mode) || st.st_uid!=geteuid() ||
+                st.st_nlink!=1 || unlink(file.c_str())) { ++errors; return false; }
+            bytes+=st.st_size; ++deleted; ++reason;
+            return true;
+        };
         std::vector<std::pair<std::filesystem::file_time_type,Path>> manifests;
         for (auto& e:std::filesystem::directory_iterator(dir,ec)) {
             if (!cache_filename(e.path().filename().string()) ||
                 !std::filesystem::is_regular_file(e.symlink_status(ec))) continue;
             if (e.path().extension()==".idx") manifests.emplace_back(e.last_write_time(ec),e.path());
-            if (e.path().extension()==".tmp" && e.is_regular_file(ec)) std::filesystem::remove(e.path(),ec);
+            if (e.path().extension()==".tmp" && e.is_regular_file(ec)) erase(e.path(),temporary);
         }
         std::sort(manifests.rbegin(),manifests.rend());
         uint64_t used=0;
@@ -532,7 +511,7 @@ struct PageStore {
             const auto& file=item.second;
             Manifest m;
             int pos=atoi(file.filename().c_str());
-            if (!manifest_unlocked(file,pos,m)) {std::filesystem::remove(file,ec);continue;}
+            if (!manifest_unlocked(file,pos,m)) {erase(file,invalid);continue;}
             std::vector<Path> files{state(m.h.state)};
             for (auto& d:m.pages) files.push_back(page(d));
             uint64_t extra = index_size(m.h.pos, m.h.image_count);
@@ -541,7 +520,7 @@ struct PageStore {
                 if (ec || n>cap) {extra=cap+1; break;}
                 extra+=n;
             }
-            if (used+extra>cap) {std::filesystem::remove(file,ec);continue;}
+            if (used+extra>cap) {erase(file,evicted);continue;}
             for (auto& f:files) keep.insert(f.string());
             used+=extra;
         }
@@ -549,12 +528,22 @@ struct PageStore {
             if (auto live=it->lock()) { keep.insert(live->begin(),live->end()); ++it; }
             else it=staging.erase(it);
         }
-        for (auto& e:std::filesystem::directory_iterator(dir,ec)) {
+        // A surviving index may still need its blobs if an unlink failed.
+        if (!errors) for (auto& e:std::filesystem::directory_iterator(dir,ec)) {
             auto ext=e.path().extension();
             if ((ext==".state" || ext==".kv") && !keep.count(e.path().string()) &&
                 cache_filename(e.path().filename().string()) &&
-                std::filesystem::is_regular_file(e.symlink_status(ec))) std::filesystem::remove(e.path(),ec);
+                std::filesystem::is_regular_file(e.symlink_status(ec))) erase(e.path(),orphan);
         }
+        flk.unlock();
+        fprintf(stderr, "SSD_GC {\"time\":%lld,\"scope\":\"active\",\"trigger\":\"%s\","
+            "\"scanned_indexes\":%zu,\"deleted_files\":%zu,\"deleted_bytes\":%llu,"
+            "\"invalid_indexes\":%zu,\"evicted_indexes\":%zu,\"orphan_files\":%zu,"
+            "\"temporary_files\":%zu,\"leases\":%zu,\"errors\":%zu}\n",
+            (long long)time(nullptr),trigger,manifests.size(),deleted,bytes,invalid,evicted,
+            orphan,temporary,staging.size(),errors);
     }
 };
 } // namespace q4t
+
+#include "cache_gc.hpp"

@@ -52,6 +52,7 @@ class WorkerConfig:
     trim_seconds: int
     unload_seconds: int
     slot_idle_seconds: int
+    cache_gc_seconds: int = 600
 
     @classmethod
     def from_env(cls, *, limit=LIMIT):
@@ -66,7 +67,9 @@ class WorkerConfig:
             else Path.home() / ".local/state/qwen4-turbo"
         )
         trim_seconds = max(5, int(os.getenv("Q4_TRIM_SECONDS", "1800")))
+        gc_seconds = int(os.getenv("Q4_CACHE_GC_SECONDS", "600"))
         return cls(
+            cache_gc_seconds=max(10, gc_seconds) if gc_seconds > 0 else 0,
             cache_dir=cache_dir,
             custom_cache_dir=custom_cache,
             state_dir=state_dir,
@@ -109,6 +112,7 @@ class WorkerConfig:
             stride=self.cache_stride,
             idle_stride=self.idle_stride,
             slot_idle_seconds=self.slot_idle_seconds,
+            cache_gc_seconds=self.cache_gc_seconds,
             save_seconds=self.save_seconds,
             trim_seconds=self.trim_seconds,
             trim_gib=self.trim_gib,

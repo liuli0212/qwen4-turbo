@@ -241,8 +241,16 @@ Cross-process v7 SSD checkpoint persistence (`524,224` tokens, synthetic transcr
 | `Q4_PERSIST` | `1` | Enable v8 SSD KV persistence (`0` to disable) / 磁盘缓存开关 |
 | `Q4_SLOT_IDLE_SECONDS` | `1800` | Check parked slots for eviction after this many idle seconds, 0 disables / 单会话闲置回收秒数，0 关闭 |
 | `Q4_CACHE_DIR` | `~/.cache/qwen4-turbo/pages` | SSD KV page store directory / 磁盘缓存目录 |
-| `Q4_CACHE_MAX_GB` | `32` | Per-namespace SSD cache budget (GiB) / 单命名空间缓存上限 |
+| `Q4_CACHE_MAX_GB` | `32` | Shared SSD cache budget across versions (1–512 GiB) / 各版本共用的磁盘缓存预算 |
+| `Q4_CACHE_GC_SECONDS` | `600` | API background scan interval, 0 disables the timer / 后台扫描间隔秒数，0 仅关闭定时扫描 |
+| `Q4_CACHE_STALE_DAYS` | `7` | Expire idle directories, 0 disables age-based cleanup / 整目录过期天数，0 仅关闭过期清理 |
 | `Q4_PERF_DIR` | `~/.local/state/qwen4-turbo/performance` | Daily inference JSONL log directory / 推理日志目录 |
+
+The writer checks its own cache on commit. Global GC scans at open, when writes may exceed the last measured headroom, and on the API timer even with the model unloaded. It expires stale directories first and reclaims unreferenced files and least recently used idle checkpoints under pressure. Locked directories count toward the budget but are protected from external GC, so usage can temporarily exceed the target. Inspect `SSD_GC` on stderr for actual deletions and remaining excess. Preview with the same root and budget as the service (example for 64 GiB).
+
+```bash
+Q4_CACHE_DIR="$HOME/.cache/qwen4-turbo/pages" Q4_CACHE_MAX_GB=64 ./qwen4_turbo --cache-gc-dry-run
+```
 
 See [HERMES.md](HERMES.md) and [OPTIMIZATION.md](OPTIMIZATION.md) for additional tuning flags (`Q4_CHUNK`, `Q4_BUDGET`, `Q4_DRAFT_VOCAB`, `Q4_ADAPTIVE`, `Q4_IDLE_INT8`, cache/idle timers).
 
@@ -260,6 +268,9 @@ clang++ -std=c++20 tests/tool_draft.cpp -o /tmp/q4-tool-draft && /tmp/q4-tool-dr
 clang++ -std=c++20 tests/page_store_lru.cpp -o /tmp/q4-page-store-lru && /tmp/q4-page-store-lru
 clang++ -std=c++20 tests/stage_lease.cpp -o /tmp/q4-stage-lease && /tmp/q4-stage-lease
 
+make qwen4_turbo
+python3 tests/cache_gc.py
+python3 tests/cache_gc_timer.py
 Q4_PERF_DIR=/tmp/q4-test-perf python3 tests/inference_log_test.py
 python3 tests/schema_cache.py
 python3 tests/decode_metrics.py

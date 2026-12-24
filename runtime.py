@@ -4,6 +4,7 @@ from array import array
 from collections import deque
 import json
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -593,6 +594,20 @@ class Worker:
         raise RuntimeError("Missing IDLE response")
 
     def unload_idle(self):
+        # This timer must also run when the Metal process has been unloaded.
+        # A short-lived scanner takes namespace locks, never the request queue.
+        period = self.config.cache_gc_seconds if self.config.persist else 0
+        next_scan = CLOCK() + period
         while True:
             time.sleep(10)
             self.maintenance()
+            if period and CLOCK() >= next_scan:
+                try:
+                    subprocess.run(
+                        [self.client.binary, "--cache-gc"],
+                        env=self.config.subprocess_env(self.monitor.root),
+                        check=True, timeout=120,
+                    )
+                except (OSError, subprocess.SubprocessError) as exc:
+                    print(f"SSD GC maintenance failed ({type(exc).__name__})", file=sys.stderr)
+                next_scan = CLOCK() + period

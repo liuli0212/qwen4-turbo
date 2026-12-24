@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #include "agent_protocol.hpp"
+#include "page_store.hpp"
 #include "dflash2.hpp"
 #include "diagnostics.hpp"
 
@@ -188,6 +189,15 @@ static void run_stream(Qwen4Engine& eng, DFlash2Engine* draft, const GenerationR
 }
 
 int main(int argc, char** argv) try {
+    if (argc==2 && (std::string_view(argv[1])=="--cache-gc" ||
+                    std::string_view(argv[1])=="--cache-gc-dry-run")) {
+        const char* root=std::getenv("Q4_CACHE_DIR");
+        if (!root || !*root) throw std::invalid_argument("Set Q4_CACHE_DIR to a private cache root");
+        PageStore store;
+        store.configure_gc();
+        const bool preview=std::string_view(argv[1])=="--cache-gc-dry-run";
+        return store.sweep_cache(root,preview ? "preview" : "maintenance",preview) ? 0 : 1;
+    }
     std::string model_dir = env_or_home_path("Q4_MODEL_DIR", "/.omlx/models/mlx-community/Qwen4-35B-A3B-oQ6e-mtp");
     std::string draft_dir = env_or_home_path("Q4_DRAFT_DIR", "/.omlx/models/RadixArk/Qwen4-35B-A3B-Dflash2");
     const auto root = std::filesystem::canonical(argv[0]).parent_path().string();

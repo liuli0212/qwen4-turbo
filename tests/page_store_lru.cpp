@@ -179,6 +179,41 @@ int main() {
     }
 
     close(held_fd);
+    // One idle checkpoint plus one active checkpoint fits. A second active
+    // commit crosses the global budget and should reclaim idle orphan files.
+    const auto budget=root/"budget", idle=budget/v8('1').filename(), current=budget/v8('2').filename();
+    setenv("Q4_CACHE_MAX_GB","1",1);
+    auto commit=[](Store& store, int tag) {
+        std::vector<int> ids(256,tag);
+        auto lease=store.begin_stage();
+        auto d=store.stage(Store::Bytes(4096,tag),lease);
+        auto ticket=store.publish(ids,256,10,{d},Store::Bytes(4096,tag+1),std::move(lease));
+        store.flush();
+        assert(ticket->load()==256);
+        return store.index(ids.data(),256);
+    };
+    fs::path old;
+    {
+        Store s;
+        s.open(idle.string());
+        old=commit(s,1);
+    }
+    {
+        Store s;
+        // Use a sparse unreferenced blob to leave room for just one write.
+        // The capacity pass must remove the orphan before evicting any index.
+        auto filler=idle/(digest+".kv");
+        write_dummy(filler,"x",now);
+        fs::resize_file(filler,(1ULL<<30)-22000);
+        s.open(current.string());
+        s.flush();
+        auto threshold=s.next_sweep_at;
+        auto first=commit(s,2);
+        assert(s.written.load()<threshold && s.next_sweep_at==threshold && fs::exists(filler));
+        auto second=commit(s,3);
+        assert(s.written.load()>threshold && !fs::exists(filler));
+        assert(fs::exists(old) && fs::exists(first) && fs::exists(second));
+    }
     fs::remove_all(root);
     std::puts("PageStore v8/QGP5 multimodal manifests, LRU touch, debounce and stale namespace pruning passed");
     return 0;
