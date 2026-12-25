@@ -353,7 +353,7 @@ struct Qwen4Engine::Impl {
         std::deque<Snapshot> points;
         uint64_t uid = 0;
         uint64_t last_used = 0;
-        uint64_t owner_id = 0;
+        bool occupied = false;
         double last_used_sec = -1.0;
         double reclaim_retry_sec = 0.0;
         int dflash_valid_pos = 0;
@@ -414,6 +414,7 @@ struct Qwen4Engine::Impl {
     // Only the current frame can have uncommitted output or a live GPU capture.
     std::vector<Snapshot> snap_pool;
     std::vector<float> pending;
+    int ssd_candidates = -1;
     int input_end = -1;
     int next_id = 0;
     uint32_t hidden_index = 0;

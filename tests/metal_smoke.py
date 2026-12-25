@@ -28,18 +28,20 @@ def main():
     for n, group in zip(lengths, groups):
         tokens = [int(line[4:]) for line in group.splitlines() if line.startswith("TOK ")]
         assert len(tokens) == 8 and all(0 <= tok < 248320 for tok in tokens)
-        assert f"step 1 ctx={n if n <= 4096 else 2048} " in group
+        assert f"step 1 ctx={n if n <= 4096 else 2048} " in result.stderr
     print("Cache, chunk and generation boundaries passed")
     invalid = run(BIN, "--stream-ids", stdin="-1\n", success=False)
     assert "Token outside vocabulary" in invalid.stderr
     assert "TOK " not in invalid.stdout
     # A complete request with an invalid id must not kill the agent stream.
-    resumed = run(BIN, "--agent", "--max-seq", "4096", stdin="1 0 248320\nJOB 2 S invalid\n1 0 1 2 3\n")
-    assert "ERR Token outside vocabulary" in resumed.stdout
-    assert "ERR Expected sampling params" in resumed.stdout
-    # A malformed JOB frame must not prevent the next short request from starting.
-    assert "STARTED" in resumed.stdout.split("ERR Expected sampling params")[-1]
-    assert resumed.stdout.count("TOK ") == 1 and resumed.stdout.count("DONE ") == 1
+    from native_session import Engine, AgentRequestError
+    with Engine(limit=4096) as client:
+        try:
+            client.generate([248320])
+            raise AssertionError("Invalid token accepted")
+        except AgentRequestError as exc:
+            assert "Token outside vocabulary" in str(exc)
+        assert len(client.generate([1, 2, 3])[0]) == 1
     print("Invalid IDs rejected, agent recovered")
     cli = run(sys.executable, str(ROOT / "qwen4_cli.py"), "-i", "--max-tokens", "32",
               stdin="请简单介绍一下你自己。\nWhat is 2+2?\n/exit\n")

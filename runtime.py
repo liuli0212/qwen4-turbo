@@ -1,10 +1,8 @@
 """Single Metal owner, bounded request admission and cooperative token scheduling."""
 
-from array import array
 from collections import deque
-import itertools
-import json
-import signal
+from concurrent.futures import Future
+import queue
 import subprocess
 import sys
 import threading
@@ -12,65 +10,30 @@ import time
 
 from config import DEFAULT_SAMPLING, LIMIT, WorkerConfig
 from maintenance import IdlePolicy, TRIMMING, pressure
-from native_client import (
-    NativeClient,
-    parse_done_frame,
-    parse_idle_frame,
-    parse_perf_frame,
-    parse_store_frame,
-    write_agent_frame,
-)
+from native_client import AgentRequestError, NativeClient
 from tokens import END_TOKENS
 from vision import materialize_missing_images
 from write_monitor import WriteMonitor
 
 
-MAX_CONCURRENT = 3
 CLOCK = time.monotonic
-_JOB_IDS = itertools.count(1)
 
 
 class Job:
-    __slots__ = (
-        "id",
-        "length",
-        "priority",
-        "task",
-        "transient",
-        "need",
-        "sampling",
-        "can_pause",
-        "start",
-        "queued",
-        "suspended",
-        "held_ids",
-        "cached",
-        "cancelled",
-        "stopped",
-        "anchor",
-        "first",
-        "trace",
-        "slices",
-        "generated",
-        "decode_ms",
-        "decode_tokens",
-        "wait",
-    )
-
-    def __init__(self, ids, budget, visual, sampling=DEFAULT_SAMPLING):
-        self.id = next(_JOB_IDS)
+    def __init__(self, ids, budget, sampling=DEFAULT_SAMPLING):
         self.length = len(ids)
         self.priority = "normal"
         self.task = "chat"
         self.transient = False
-        self.need = len(ids) + budget
         self.sampling = sampling
-        # Resuming replays emitted tokens but starts a new RNG stream.
-        # Only unseeded sampling can do this without breaking reproducibility.
-        self.can_pause = not visual and (sampling.temperature == 0 or sampling.seed is None)
         self.start = self.queued = CLOCK()
-        self.suspended = False
-        self.held_ids = ()
+        self.ids, self.budget = ids, budget
+        self.images = ()
+        self.handle = self.decoder = self.error = None
+        self.last_token = None
+        self.outputs = queue.Queue(maxsize=129)  # one reserved entry for completion
+        self.finished = threading.Event()
+        self.emitted = 0
         self.cached = None
         self.cancelled = self.stopped = False
         self.anchor = 0
@@ -82,21 +45,27 @@ class Job:
         self.decode_tokens = 0
         self.wait = 0
 
-    def write_frame(self, pipe, prompt, output, remaining, images):
-        s = self.sampling
-        return write_agent_frame(
-            pipe,
-            transient=self.transient,
-            base_length=self.length,
-            anchor=self.anchor,
-            job_id=self.id,
-            held_ids=self.held_ids,
-            remaining=remaining,
-            sampling=f"{s.temperature:.9g} {s.top_p:.9g} {s.top_k} {-1 if s.seed is None else s.seed}",
-            prompt=prompt,
-            output=output,
-            images=images,
-        )
+    def accept(self, tokens):
+        if not tokens or self.cancelled:
+            return
+        if self.first is None:
+            self.first = CLOCK()
+            if self.trace:
+                self.trace.first_token(self)
+        deltas = []
+        for token in tokens:
+            self.generated += 1
+            self.last_token = token
+            delta = self.decoder.push(token)
+            if delta:
+                deltas.append(delta)
+            if self.decoder.stopped:
+                self.stopped = True
+                break
+        if deltas:
+            if self.outputs.qsize() >= self.outputs.maxsize - 1:
+                raise ConnectionError("Slow output consumer")
+            self.outputs.put_nowait(deltas)
 
     def cache_result(self, restored, errors):
         if self.cached:
@@ -110,37 +79,25 @@ class Job:
             return "ram_miss"
         return "prefix_mismatch" if candidates else "no_candidate"
 
-    def record_slice(self, done, emitted, perf, input_count, before, after):
-        cached = int(done["cached_tokens"])
-        ttft = done["prefill_ms"]
-        decode = done["decode_ms"]
-        accepted = done["avg_accept_len"]
-        mem = done["footprint_gib"]
-        # Each slice emits one prefill token before starting its decode timer.
-        if emitted > 1 and decode is not None:
-            self.decode_tokens += emitted - 1
-            self.decode_ms += float(decode)
-        first_slice = self.cached is None
-        if first_slice:
-            self.cached = cached
+    def record(self, done, before):
+        self.cached = done["cached_tokens"]
+        self.decode_tokens = max(0, self.emitted - 1)
+        self.decode_ms = done["decode_ms"] or 0.0
         if self.trace:
-            # STORE replaces all counters together at each DONE.
             def delta(key):
-                return max(0, after.get(key, 0) - before.get(key, 0))
+                return max(0, done["store"][key] - before.get(key, 0))
 
-            restored, errors = delta("restored_tokens"), delta("errors")
+            restored, errors = done.get("restored_tokens", 0), delta("errors")
             self.trace.segment(
-                perf, ttft, decode, emitted, mem, is_resume=input_count > self.length,
-                ssd_written=delta("written_bytes"), ssd_restored=restored, ssd_errors=errors,
+                done.get("perf"), done["prefill_ms"], self.decode_ms,
+                self.emitted, done["footprint_gib"], ssd_written=delta("written_bytes"),
+                ssd_restored=restored, ssd_errors=errors,
             )
-            if first_slice and self.trace.jobs[0] is self:
+            if self.trace.jobs[0] is self:
+                self.trace.row["ssd_candidates"] = done.get("ssd_candidates")
                 self.trace.row["cache_result"] = self.cache_result(restored, errors)
-        print(
-            f"prompt={input_count} cached={cached} ttft_ms={ttft} decode_ms={decode} "
-            f"accepted={accepted} GB={mem} job={self.id}",
-            flush=True,
-        )
-        return 0.0 if mem is None else float(mem)
+            if "memory" in done:
+                self.trace.row["memory"] = done["memory"]
 
     def summary(self):
         return dict(
@@ -161,106 +118,70 @@ class Job:
 
 
 class Queue:
-    """Suspended continuations reserve concurrency capacity and are sent as HOLD IDs."""
+    """Only the scheduler chooses the next job, at native step boundaries."""
 
     MAINTENANCE = "maintenance"
-    PRIORITY_DELAY = {"foreground": 0, "normal": 2, "background": 7}
+    PRIORITY = {"foreground": 0, "normal": 1, "background": 2}
 
     def __init__(self):
         self.cv = threading.Condition()
         self.active = None
         self.waiting = []
-        self.next = None
         self.yields = 0
+        self.since = 0
+        self.granted = False
+        self.thread = self.maintenance = None
 
-    def suspended_ids(self):
-        return tuple(job.id for job in self.waiting if job.suspended)
+    def choose(self, capacity, now):
+        current = self.active
+        if not self.waiting or (current and (current.cancelled or self.granted)):
+            return current
+        live = [j for j in self.waiting if j.handle is not None]
+        if current and current.handle is not None:
+            live.append(current)
+        background = sum(j.priority == "background" for j in live)
 
-    def reset_suspended(self):
-        for job in self.waiting:
-            job.suspended = False
+        def eligible(j):
+            if j.handle is not None:
+                return True
+            if capacity and len(live) >= capacity:
+                return False
+            return j.priority != "background" or background < max(1, capacity - 1)
 
-    def rank(self, job):
-        # The fixed delays let older jobs outlive both priority and size boosts.
-        cost = 0 if job.generated else min(4, job.length / 2048)
-        return job.queued + cost + self.PRIORITY_DELAY[job.priority]
+        def rank(j):
+            priority = -1 if now - j.queued >= 5 else self.PRIORITY[j.priority]
+            return priority, j.queued
 
-    def choose(self, suspending=False):
-        reserved = sum(1 for job in self.waiting if job.suspended) + int(suspending)
-        # Suspended jobs can always resume; a new job needs spare concurrency capacity.
-        limit = LIMIT if reserved < MAX_CONCURRENT else 0
-        ready = [j for j in self.waiting if j.suspended or j.need <= limit]
-        return min(ready, key=self.rank, default=None)
+        other = min(filter(eligible, self.waiting), key=rank, default=None)
+        if not current or not other:
+            return current or other
+        priority = rank(other)[0]
+        if priority < 0:
+            return other
+        if priority < self.PRIORITY[current.priority] and (
+            other.handle is None or current.priority == "background"
+        ):
+            return other
+        # A short interactive request may run alongside a long streaming turn.
+        if now - self.since >= 0.5 and (other.priority != "background" or current.priority == "background"):
+            return other
+        return current
 
-    def acquire(self, job, pulse, resume=False):
-        with self.cv:
-            if resume:
-                assert self.active is job
-                job.suspended = True
-                self.active = None
+    def take(self, capacity):
+        now = CLOCK()
+        job = self.choose(capacity, now)
+        if job is not self.active:
+            self.waiting.remove(job)
+            if self.active:
+                self.active.queued = now
+                self.waiting.append(self.active)
                 self.yields += 1
-                self.cv.notify_all()
-            job.queued = CLOCK()
-            self.waiting.append(job)
-            try:
-                while self.active is not None or (self.next or self.choose()) is not job:
-                    if self.cv.wait(2):
-                        continue
-                    self.cv.release()
-                    try:
-                        pulse()
-                    finally:
-                        self.cv.acquire()
-                self.next = None
-                self.waiting.remove(job)
-                job.suspended = False
-                job.held_ids = self.suspended_ids()
-                self.active = job
-                job.wait += CLOCK() - job.queued
-                job.slices += 1
-            except BaseException:
-                job.suspended = False
-                if self.next is job:
-                    self.next = None
-                if job in self.waiting:
-                    self.waiting.remove(job)
-                self.cv.notify_all()
-                raise
-
-    def yield_to_waiter(self, job, elapsed=1.0):
-        with self.cv:
-            if not self.waiting or self.active is not job:
-                return False
-            other = self.choose(suspending=True)
-            if other is None:
-                return False
-            # Bound the time a foreground turn yields to a background
-            # summary. A waiting summary still advances one GPU chunk after
-            # at most a 5 s foreground quantum (plus the in-flight chunk).
-            if other.priority == "background" and job.priority != "background":
-                minimum = 5.0 if job.priority == "foreground" else 2.0
-            elif job.priority == "background" and other.priority != "background":
-                minimum = 0.25
-            elif not other.slices and other.length <= 1024:
-                minimum = 0.10 if job.generated and job.slices == 1 else 0.25
-            elif job.priority == "normal" and other.priority == "foreground":
-                minimum = 0.25
-            else:
-                minimum = 1.0
-            if elapsed < minimum:
-                return False
-            self.next = other
-            return True
-
-    def release(self, owner):
-        with self.cv:
-            if self.active is owner:
-                self.active = None
-                self.cv.notify_all()
-
-
-class AgentRequestError(ValueError):
-    """Per-request error returned cleanly by the native engine without corrupting the stream."""
+            self.active = job
+            self.granted = True
+            self.since = now
+            job.wait += now - job.queued
+            job.slices += 1
+        return job
 
 
 class Worker:
@@ -283,14 +204,16 @@ class Worker:
         self.cancels = self.invalid_calls = 0
         self.monitor = WriteMonitor(self.config.state_dir)
 
+    def _wake(self):
+        q = self.queue
+        if q.thread is None:
+            q.thread = threading.Thread(target=self._schedule, name="metal-scheduler", daemon=True)
+            q.thread.start()
+        q.cv.notify()
+
     def record_invalid_call(self):
         with self.queue.cv:
             self.invalid_calls += 1
-
-    def _update_store(self, raw_payload):
-        snapshot = parse_store_frame(raw_payload)
-        with self.queue.cv:
-            self.store = snapshot
 
     def info(self, details=True):
         writes = self.monitor.summary() if details else None
@@ -311,9 +234,9 @@ class Worker:
                 active_priority=running.priority if running else None,
                 queued_by_priority={
                     k: sum(job.priority == k for job in self.queue.waiting)
-                    for k in Queue.PRIORITY_DELAY
+                    for k in Queue.PRIORITY
                 },
-                max_concurrent=MAX_CONCURRENT,
+                max_concurrent=self.client.capacity or None,
                 max_seq_len=LIMIT,
                 yields=self.queue.yields,
                 completed=self.completed,
@@ -336,183 +259,137 @@ class Worker:
         with self.queue.cv:
             self.mem = 0
             self.memory = {}
-            self.queue.reset_suspended()
             self.queue.cv.notify_all()
         with self.encoding:
             self.encoder.clear()
 
-    def lines(self, pulse, check=None):
-        return self.client.read_lines(CLOCK, pulse, check)
-
-    def start(self, pulse):
-        if self.client.is_running():
-            return
-        if self.client.proc:
-            self.stop()
-        env = self.config.subprocess_env(self.monitor.root)
+    def generate(self, job, decoder, images, pulse, emit):
+        """Only the HTTP thread writes to the client. Slow sockets never hold Metal."""
+        job.decoder, job.images = decoder, images
         with self.queue.cv:
-            self.store = {}
-        self.client.spawn(LIMIT, env, persist=self.config.persist)
-        for line in self.lines(pulse):
-            if line == "READY":
-                return
-
-    def interrupt(self, *, pause=False, stopped=False):
-        sig = signal.SIGUSR2 if pause else signal.SIGUSR1
-        self.client.interrupt(signal.SIGURG if stopped else sig)
-
-    def _run_slice(self, job, prompt, output, n, pulse, images):
-        """Yield one native frame's tokens and return whether it was paused."""
-        cold = bool(job.trace) and not self.client.is_running()
-        started_load = CLOCK() if cold else 0.0
-        self.start(pulse)
-        if cold:
-            job.trace.add_load_ms((CLOCK() - started_load) * 1000.0)
-        perf = memory = None
-        prev_store = self.store
-        slice_tokens = 0
-        input_count = job.write_frame(
-            self.client.proc.stdin, prompt, output, n - len(output), images,
-        )
-        paused = False
-        started_exec = False
-        started = CLOCK()
-
-        def check():
-            nonlocal paused
-            if job.cancelled or job.stopped or paused or not job.can_pause:
-                return
-            elapsed = CLOCK() - started
-            if not started_exec or elapsed < 0.10:
-                return
-            if self.queue.yield_to_waiter(job, elapsed):
-                paused = True
-                self.interrupt(pause=True)
-
-        def heartbeat():
-            # A lost client must not kill unrelated suspended requests.
-            if job.cancelled or job.stopped:
-                return
-            try:
-                pulse()
-            except OSError:
-                job.cancelled = True
-                self.interrupt()
-
-        for line in self.lines(heartbeat, check):
-            # Hot path: emitted tokens dominate output; check TOK first.
-            if line.startswith("TOK "):
-                slice_tokens += 1
-                if job.first is None:
-                    job.first = CLOCK()
-                    if job.trace:
-                        job.trace.first_token(job)
-                if job.cancelled or job.stopped:
-                    continue
-                output.append(int(line[4:]))
-                job.generated += 1
-                yield output[-1]
-            elif line.startswith("DONE "):
-                done = parse_done_frame(line[5:])
-                with self.queue.cv:
-                    cur_store = dict(self.store)
-                    if memory is not None:
-                        self.memory = memory
-                        if job.trace:
-                            job.trace.row["memory"] = memory
-                mem = job.record_slice(
-                    done, slice_tokens, perf, input_count, prev_store, cur_store
-                )
-                with self.queue.cv:
-                    self.mem = mem
-                return paused
-            elif line.startswith("PERF "):
-                perf = parse_perf_frame(line[5:])
-            elif line == "STARTED":
-                started_exec = True
-            elif line.startswith("STORE "):
-                self._update_store(line[6:])
-            elif line.startswith("MEMORY "):
-                memory = json.loads(line[7:])
-            elif line.startswith("CANDIDATES ") and job.trace and job.slices == 1:
-                job.trace.row.setdefault("ssd_candidates", int(line[11:]))
-            elif line.startswith("ERR "):
-                raise AgentRequestError(line[4:])
-
-    def generate(self, job, ids, n, pulse, images=()):
+            self.queue.waiting.append(job)
+            self._wake()
         try:
-            self.queue.acquire(job, pulse)
-        except OSError:
-            job.cancelled = True
-            with self.queue.cv:
-                self.cancels += 1
-            raise
-        output = array("i")
-        try:
-            # Pack a long prompt once. On resume the native reader still sees
-            # one contiguous token stream, with the emitted suffix after it.
-            prompt = array("i", ids)
             while True:
                 try:
-                    paused = yield from self._run_slice(
-                        job, prompt, output, n, pulse, images,
-                    )
-                except AgentRequestError as exc:
-                    if (
-                        str(exc) == "MISSING_IMAGE_DATA"
-                        and not output
-                        and any(isinstance(p, (bytes, bytearray)) for _, _, _, p in images)
-                    ):
-                        # All payloads become arrays, so a second miss cannot retry.
-                        images = materialize_missing_images(images)
-                        continue
-                    raise
-                if (
-                    not paused
-                    or job.cancelled or job.stopped
-                    or len(output) >= n
-                    or (output and output[-1] in END_TOKENS)
-                ):
+                    deltas = job.outputs.get(timeout=4)
+                except queue.Empty:
+                    pulse()
+                    continue
+                if deltas is None:
                     break
-                # Resume from the exact emitted tokens. The last bonus token has
-                # not yet entered the recurrent state, so it must be re-fed.
-                try:
-                    self.queue.acquire(job, pulse, resume=True)
-                except OSError:
-                    job.cancelled = True
-                    break
-            if not job.cancelled:
-                with self.queue.cv:
-                    self.completed += 1
-                    self.stops += int(job.stopped)
-        except AgentRequestError:
-            # Native engine rejected the request cleanly; keep the 35B process alive.
-            raise
-        except BaseException:
-            # Only the current owner can invalidate the native byte stream.
-            if self.queue.active is job:
-                self.stop()
-            with self.queue.cv:
-                self.errors += 1
-            raise
+                for delta in deltas:
+                    emit(delta)
         finally:
-            summary = job.summary()
-            with self.queue.cv:
-                self.used = CLOCK()
-                if job.cancelled:
-                    self.cancels += 1
-                self.recent.append(summary)
-            self.queue.release(job)
+            if not job.finished.is_set():
+                job.cancelled = True
+                job.finished.wait()
+        if job.error:
+            raise job.error
+        emit(decoder.flush())
+        return "stop" if job.last_token in END_TOKENS or job.stopped else "length"
 
-    def drain(self, job, gen, *, stopped=False):
-        if gen.gi_frame is None:
+    def _schedule(self):
+        q = self.queue
+        while True:
+            with q.cv:
+                q.cv.wait_for(lambda: q.active or q.waiting)
+                maintenance = q.maintenance
+                if not maintenance:
+                    # Closing a parked job does not switch away from the active one.
+                    job = next((j for j in q.waiting if j.cancelled), None) or q.take(self.client.capacity)
+            if maintenance:
+                cmd, result = maintenance
+                ok = self._run_maintenance(cmd)
+                with q.cv:
+                    q.active = q.maintenance = None
+                result.set_result(ok)
+                continue
+            try:
+                self._advance(job)
+            except Exception as exc:
+                # Handles cannot cross a process restart. Leave unopened requests queued.
+                print(f"Metal worker failed: {exc}", file=sys.stderr)
+                self.stop()
+                with q.cv:
+                    for j in [q.active, *q.waiting]:
+                        if j and (j is job or j.handle is not None):
+                            self._complete(j, RuntimeError("Metal process lost"))
+
+    def _advance(self, job):
+        if job.cancelled:
+            return self._finish(job)
+        if not self.client.is_running():
+            if self.client.proc:
+                if job.handle or any(j.handle for j in self.queue.waiting):
+                    raise RuntimeError("Metal worker exited")
+                self.stop()
+            start = CLOCK()
+            self.store = {}
+            env = self.config.subprocess_env(self.monitor.root)
+            self.client.spawn(LIMIT, env, persist=self.config.persist)
+            if job.trace:
+                job.trace.add_load_ms((CLOCK() - start) * 1000)
             return
-        job.stopped = stopped
-        job.cancelled = not stopped
+        try:
+            if job.handle is None:
+                job.handle = self.client.open(job.ids, job.budget, job.sampling, job.images,
+                                              transient=job.transient, anchor=job.anchor)
+                return
+            ended, tokens = self.client.step(job.handle)
+        except AgentRequestError as exc:
+            if (str(exc) == "MISSING_IMAGE_DATA" and not job.emitted
+                    and any(isinstance(p, (bytes, bytearray)) for _, _, _, p in job.images)):
+                self.client.close(job.handle, False)
+                job.handle = None
+                try:
+                    job.images = materialize_missing_images(job.images)
+                except Exception as error:
+                    self._finish(job, error)
+                return
+            return self._finish(job, exc)
+
+        self.queue.granted = False
+        job.emitted += len(tokens)
+        try:
+            job.accept(tokens)
+        except Exception as exc:
+            return self._finish(job, exc)
+        if ended or job.stopped or job.cancelled:
+            self._finish(job)
+
+    def _finish(self, job, error=None):
+        if job.handle is not None:
+            done = self.client.close(job.handle, not job.cancelled and error is None)
+            job.record(done, self.store)
+            self._metrics(done)
+        with self.queue.cv:
+            self._complete(job, error)
+
+    def _metrics(self, result):
+        with self.queue.cv:
+            self.store = result["store"]
+            self.mem = result["footprint_gib"] or 0.0
+            self.memory = result.get("memory", {})
+
+    def _complete(self, job, error):
+        self.used = CLOCK()
+        self.recent.append(job.summary())
+        if job.cancelled:
+            self.cancels += 1
+        elif error:
+            self.errors += 1
+        else:
+            self.completed += 1
+            self.stops += int(job.stopped)
         if self.queue.active is job:
-            self.interrupt(stopped=stopped)
-        for _ in gen:
-            pass
+            self.queue.active = None
+        elif job in self.queue.waiting:
+            self.queue.waiting.remove(job)
+        job.ids = job.decoder = job.images = job.handle = None
+        job.error = error
+        job.finished.set()
+        job.outputs.put_nowait(None)
 
     def maintenance(self, cmd=None):
         # Decide and reserve under the same lock. An incoming job can neither
@@ -527,7 +404,13 @@ class Worker:
                 cmd = self.idle.choose(now, self.used, pressure(), self.mem, self.store.get("enabled"))
                 if cmd is None:
                     return False
+            result = Future()
             self.queue.active = Queue.MAINTENANCE
+            self.queue.maintenance = cmd, result
+            self._wake()
+        return result.result()
+
+    def _run_maintenance(self, cmd):
         try:
             return self._perform_maintenance(cmd)
         except AgentRequestError:
@@ -538,8 +421,6 @@ class Worker:
                 self.errors += 1
             self.stop()
             return False
-        finally:
-            self.queue.release(Queue.MAINTENANCE)
 
     def _perform_maintenance(self, cmd):
         if not self.client.proc:
@@ -557,8 +438,6 @@ class Worker:
             before = self.memory.get("released_bytes", 0)
             ok = self._maintenance_step(f"RECLAIM {timeout}")
             if ok:
-                # Re-measure after Metal drains the reclaim command's autorelease pool.
-                ok = self._maintenance_step("FLUSH") and ok
                 released = max(0, self.memory.get("released_bytes", 0) - before)
                 print(f"reclaim=True released_bytes={released}", flush=True)
             return ok
@@ -566,10 +445,6 @@ class Worker:
         first = {"UNLOAD": "IDLESAVE", "EVICT": "FLUSH"}.get(cmd, cmd)
         trimming = cmd in TRIMMING
         ok = self._maintenance_step(first)
-        if trimming:
-            # Measure after Metal drains the first command's autorelease pool.
-            flushed = self._maintenance_step("FLUSH")
-            ok = ok and flushed
         with self.queue.cv:
             self.idle.record(first, ok, CLOCK())
         if trimming:
@@ -580,23 +455,9 @@ class Worker:
         return ok
 
     def _maintenance_step(self, instruction):
-        self.client.send_command(instruction)
-        memory = None
-        for line in self.lines(lambda: None):
-            if line.startswith("ERR "):
-                raise AgentRequestError(line[4:])
-            if line.startswith("MEMORY "):
-                memory = json.loads(line[7:])
-            elif line.startswith("STORE "):
-                self._update_store(line[6:])
-            elif line.startswith("IDLE "):
-                footprint, ok = parse_idle_frame(line[5:])
-                with self.queue.cv:
-                    self.mem = footprint
-                    if memory is not None:
-                        self.memory = memory
-                return ok
-        raise RuntimeError("Missing IDLE response")
+        result = self.client.maintain(instruction)
+        self._metrics(result)
+        return result["ok"]
 
     def unload_idle(self):
         # This timer must also run when the Metal process has been unloaded.

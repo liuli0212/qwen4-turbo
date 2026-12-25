@@ -1,49 +1,29 @@
 """Selective eviction against a private Metal worker and temporary SSD cache."""
-import json
 import os
-import subprocess
 import tempfile
 from pathlib import Path
 
-from page_store import root, tokens
+from page_store import tokens
 from ssd_guard import require_ssd, ssd_env
 
 
+from native_session import Engine, counters as store_stats
+
+
 def send(command):
-    print(command, file=p.stdin, flush=True)
-    output = []
-    for line in p.stdout:
-        if line.startswith("ERR "):
-            raise RuntimeError(line)
-        if line.startswith("TOK "):
-            output.append(int(line.split()[1]))
-        if line.startswith("MEMORY "):
-            memory = json.loads(line[7:])
-        if line.startswith("STORE "):
-            s = json.loads(line[6:])
-            store = [int(s["enabled"]), s["written_bytes"], s["restored_tokens"], s["errors"]]
-        if line.startswith(("DONE ", "IDLE ")):
-            tag, payload = line.split(" ", 1)
-            info = json.loads(payload)
-            done = tag == "DONE"
-            result = info["cached_tokens"] if done else int(info["ok"])
-            print(command[:13], result, "GiB", info["footprint_gib"],
-                  [s["tokens"] for s in memory["slots"]], flush=True)
-            return result, output, memory, store
-    raise RuntimeError("worker exited")
+    info = p.maintain(command)
+    return info["ok"], [], info["memory"], store_stats(info)
 
 
 def request(ids, transient=False):
-    mode = "TRANSIENT " if transient else ""
-    return send(f"{mode}S 4 0 0 1 0 -1 " + " ".join(map(str, ids)))
+    output, info = p.generate(ids, 4, transient=transient)
+    return info["cached_tokens"], output, info["memory"], store_stats(info)
 
 
 require_ssd("slot_memory SSD persistence test")
-with tempfile.TemporaryDirectory() as tmp, subprocess.Popen(
-    [root / "qwen4_turbo", "--agent", "--max-seq", "65536", "--persist"],
+with tempfile.TemporaryDirectory() as tmp, Engine(
     env=ssd_env(os.environ, tmp, Q4_SLOT_METRICS="1", Q4_CACHE_MIN="1024",
                 Q4_CACHE_STRIDE="16384", Q4_IDLE_STRIDE="1024", Q4_CACHE_MAX_GB="3"),
-    text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
 ) as p:
     try:
         a, b = tokens[:8192], [42] + tokens[1:6144]
@@ -93,4 +73,4 @@ with tempfile.TemporaryDirectory() as tmp, subprocess.Popen(
         assert request(a)[:2] == (len(a), expected)
         print("Targeted release, top-up, hot hit, SSD replay and protected parent passed")
     finally:
-        p.stdin.close()
+        p.stop()

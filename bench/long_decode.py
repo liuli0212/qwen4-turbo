@@ -4,19 +4,19 @@ Run from the repository root. Each process holds one model and disables disk
 checkpoints. No real messages, network service or running agent are needed.
 """
 import argparse
-from array import array
 import hashlib
 import json
 import os
 from pathlib import Path
 import statistics
-import struct
-import subprocess
+import time
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from agent_api import Encoder
+from config import Sampling
+from native_client import NativeClient
 
 LIMIT = 524288
 TASKS = {
@@ -51,31 +51,30 @@ def prompts(size):
 def request(proc, ids, count):
     # Fixed length even after EOS. Flag those rows so the speed can be
     # distinguished from a normal answer ending at the first stop token.
-    proc.stdin.write(f"S {count} 0 0 1 0 -1 @{len(ids)}\n".encode())
-    proc.stdin.write(array("i", ids).tobytes() + struct.pack("<II", 0x56345131, 0))
-    proc.stdin.flush()
+    handle = proc.open(ids, count, Sampling(temperature=0), eos=False)
     tokens = []
-    for line in proc.stdout:
-        if line.startswith(b"ERR"):
-            raise RuntimeError(line.decode().strip())
-        if line.startswith(b"TOK "):
-            tokens.append(int(line.split()[1]))
-        if line.startswith(b"DONE "):
-            done = json.loads(line[5:])
-            hit = done["cached_tokens"]
-            prefill = done["prefill_ms"]
-            decode = done["decode_ms"]
-            accepted = done["avg_accept_len"]
-            mem = done["footprint_gib"]
-            if len(tokens) != count or float(decode) <= 0:
-                raise RuntimeError(f"incomplete generation: {len(tokens)}/{count}")
-            return dict(prompt=len(ids), cached=int(hit), generated=count,
-                        prefill_ms=float(prefill), decode_ms=float(decode),
-                        tokens_s=round((count - 1) * 1000 / float(decode), 2),
-                        accepted=float(accepted), memory_gib=float(mem),
-                        eos=next((i for i, t in enumerate(tokens) if t in (248044, 248046)), None),
-                        sha256=hashlib.sha256(str(tokens).encode()).hexdigest())
-    raise RuntimeError("engine exited during generation")
+    while True:
+        ended, block = proc.step(handle)
+        if not tokens and block:
+            start = time.perf_counter()
+        tokens.extend(block)
+        if ended:
+            break
+    decode = (time.perf_counter() - start) * 1000
+    done = proc.close(handle, True)
+    hit = done["cached_tokens"]
+    prefill = done["prefill_ms"]
+    accepted = done["avg_accept_len"]
+    mem = done["footprint_gib"]
+    if len(tokens) != count or float(decode) <= 0:
+        raise RuntimeError(f"incomplete generation: {len(tokens)}/{count}")
+    return dict(prompt=len(ids), cached=int(hit), generated=count,
+                prefill_ms=float(prefill), decode_ms=float(decode),
+                tokens_s=round((count - 1) * 1000 / float(decode), 2),
+                accepted=float(accepted), memory_gib=float(mem),
+                eos=next((i for i, t in enumerate(tokens) if t in (248044, 248046)), None),
+                sha256=hashlib.sha256(str(tokens).encode()).hexdigest())
+
 
 
 def measure(args):
@@ -85,13 +84,9 @@ def measure(args):
     env = os.environ.copy()
     for key in ("Q4_CACHE_DIR", "Q4_DF_PROF", "Q4_DF_DEBUG", "Q4_DRAFT_VOCAB", "Q4_ADAPTIVE", "Q4_BUDGET"):
         env.pop(key, None)
-    with subprocess.Popen([args.binary.resolve(), "--agent", "--max-seq", str(LIMIT)],
-                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env) as proc:
-        for line in proc.stdout:
-            if line.strip() == b"READY":
-                break
-        else:
-            raise RuntimeError("engine failed to start")
+    proc = NativeClient(args.binary.resolve())
+    try:
+        proc.spawn(LIMIT, dict(env, Q4_PERSIST="0"))
         request(proc, cases["warmup"], 12)
         print(json.dumps(dict(case="fill", **request(proc, cases["fill"], 8))), flush=True)
         for name in TASKS:
@@ -106,9 +101,8 @@ def measure(args):
                 rows.append(row)
             speed = statistics.median(x["tokens_s"] for x in rows)
             print(f"{name} median {speed:.2f} token/s", file=sys.stderr)
-        proc.stdin.close()
-        if proc.wait(timeout=30):
-            raise RuntimeError("engine failed at shutdown")
+    finally:
+        proc.stop()
 
 
 if __name__ == "__main__":

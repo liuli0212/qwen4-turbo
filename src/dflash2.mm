@@ -24,8 +24,8 @@ struct DraftTimings {
 
     double report(uint32_t rows) const {
         double sum = fc + kv + conv + qkv + attention + output + gate_up + down + head + selector + misc;
-        printf("\n=== DFLASH2 DRAFT_STEP PROFILE (S=%u, SUM=%.3f ms) ===\n", rows, sum);
-        printf("  fc (42MB)       : %.3f ms\n  ctx_kv (5x 2MB) : %.3f ms\n  conv_p (10x 2MB): %.3f ms\n"
+        fprintf(stderr, "\n=== DFLASH2 DRAFT_STEP PROFILE (S=%u, SUM=%.3f ms) ===\n", rows, sum);
+        fprintf(stderr, "  fc (42MB)       : %.3f ms\n  ctx_kv (5x 2MB) : %.3f ms\n  conv_p (10x 2MB): %.3f ms\n"
                "  qkv (5x 10.5MB) : %.3f ms\n  gqa+rope (5x)   : %.3f ms\n  o_proj (5x 8MB) : %.3f ms\n"
                "  mlp_gu (5x 50MB): %.3f ms\n  mlp_dn (5x 25MB): %.3f ms\n  lm_project+top16: %.3f ms\n"
                "  lm_s2+sel       : %.3f ms\n  misc (rms+gdc)  : %.3f ms\n\n",
@@ -157,6 +157,7 @@ struct DFlash2Engine::Impl {
     struct CacheBank {
         DFLayerCache caches[arch::df_num_layers];
         DraftWindow window;
+        DraftVocabShortlist shortlist;
     };
     DFLayerWeights layers[arch::df_num_layers];
     static constexpr int scratch_bank = slot::count;
@@ -191,7 +192,6 @@ struct DFlash2Engine::Impl {
     id<MTLBuffer> top16_idx = nil;     // [8, 16]
     id<MTLBuffer> out_draft = nil;     // arch::DraftOutput (64 bytes)
 
-    DraftVocabShortlist shortlist;
 
     static constexpr uint32_t WINDOW = DraftWindow::capacity;
     static constexpr uint32_t block = block_size, proposals = block - 1;
@@ -287,8 +287,10 @@ struct DFlash2Engine::Impl {
         gqa_flash_buf = alloc_buf(block * 16u * 8u * 130u * sizeof(float));
         top16_val     = alloc_buf(block * 16u * sizeof(float));
         top16_idx     = alloc_buf(block * 16u * sizeof(int));
-        shortlist.rows = alloc_buf(arch::vocab_size * sizeof(uint32_t));
-        shortlist.reset_for_prompt({});
+        for (auto& bank : banks) {
+            bank.shortlist.rows = alloc_buf(arch::vocab_size * sizeof(uint32_t));
+            bank.shortlist.reset_for_prompt({});
+        }
         out_draft     = alloc_buf(sizeof(arch::DraftOutput));
         for (auto& bank : banks) bank.window.reset();
     }
@@ -321,6 +323,7 @@ struct DFlash2Engine::Impl {
     }
 
     void encode_draft_head(id<MTLComputeCommandEncoder> enc, uint32_t num_proposals) {
+        const auto& shortlist = banks[active_bank].shortlist;
         const uint32_t V = shortlist.count;
         const uint32_t use_rows = V != arch::vocab_size;
         [enc setComputePipelineState:pipe.lm_project];
@@ -538,7 +541,7 @@ void DFlash2Engine::load(const std::string& draft_dir, const std::string& shader
         impl_->alloc_scratch();
 
         const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        printf("[qwen4-turbo] Loaded DFlash2-5L-BF16 draft model into Metal in %.2fs\n", sec);
+        fprintf(stderr, "[qwen4-turbo] Loaded DFlash2-5L-BF16 draft model into Metal in %.2fs\n", sec);
     }
 }
 
@@ -576,13 +579,13 @@ double DFlash2Engine::draft_step(int anchor_token, int num_new_ctx, std::vector<
 // Append only the missing rows if the same branch still covers the window.
 void DFlash2Engine::prepare_draft(Qwen4Engine& target, const std::vector<int>& prompt,
                                  bool reuse, DraftContext& draft) {
-    if (!draft.vocab_ready) {
-        impl_->shortlist.reset_for_prompt(prompt);
-        draft.vocab_ready = true;
-    }
     impl_->active_bank = reuse ? target.active_slot() : Impl::scratch_bank;
     if (impl_->active_bank < 0 || impl_->active_bank >= Impl::bank_count)
         throw std::logic_error("Invalid DFlash2 active bank");
+    if (!draft.vocab_ready) {
+        impl_->banks[impl_->active_bank].shortlist.reset_for_prompt(prompt);
+        draft.vocab_ready = true;
+    }
     auto& window = impl_->banks[impl_->active_bank].window;
     if (!reuse) {
         draft.rows = target.dflash_cap_len();
@@ -605,7 +608,7 @@ double DFlash2Engine::propose(Qwen4Engine& target, DraftContext& draft, int bonu
                              bool reuse, bool causal) {
     if (impl_->active_bank < 0 || impl_->active_bank >= Impl::bank_count)
         throw std::logic_error("Invalid DFlash2 active bank");
-    impl_->shortlist.observe_bonus(bonus);
+    impl_->banks[impl_->active_bank].shortlist.observe_bonus(bonus);
     const double ms = draft_step(bonus, draft.rows, draft.tokens, causal, draft.offset);
     draft.offset = 0;
     if (reuse) target.set_dflash_valid_pos(impl_->banks[impl_->active_bank].window.position());

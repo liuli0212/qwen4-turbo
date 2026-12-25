@@ -11,27 +11,17 @@
 
 namespace q4t {
 
-// These hints belong to a single input frame, including a resumed generation.
 struct CacheRequest {
-    uint64_t job_id = 0;
-    std::vector<uint64_t> held_job_ids;
-    int original_length = 0;
     int boundary = 0;
     bool transient = false;
 
-    bool holds(uint64_t id) const noexcept {
-        return id != 0 && std::find(held_job_ids.begin(), held_job_ids.end(), id) != held_job_ids.end();
-    }
-
     int prompt_anchor(const std::vector<int>& tokens) const {
         const int length = int(tokens.size());
-        // Repairs and resumes share the same tool boundary.
+        // Tool repairs share the same tool boundary.
         if (boundary > 0 && boundary < length && tokens[boundary - 1] == tok::im_start)
             return boundary;
 
-        // Exclude replayed output and the closing think token that Hermes
-        // may replace when it renders the next turn.
-        const int base = original_length > 0 && original_length <= length ? original_length : length;
+        const int base = length;
         if (base >= 2048 && tokens[base - 2] == tok::think_open && tokens[base - 1] == tok::think_close)
             return base - 1;
         return base;
@@ -126,35 +116,12 @@ struct Selection {
     int mem_pos = 0;
 };
 
-inline void validate_holds(const CacheRequest& request) {
-    if (request.held_job_ids.size() > size_t(count))
-        throw std::invalid_argument("Invalid hold list");
-    for (size_t i = 0; i < request.held_job_ids.size(); ++i) {
-        const uint64_t id = request.held_job_ids[i];
-        if (id == 0 || (request.job_id != 0 && id == request.job_id))
-            throw std::invalid_argument("Invalid hold list");
-        for (size_t j = 0; j < i; ++j)
-            if (request.held_job_ids[j] == id)
-                throw std::invalid_argument("Invalid hold list");
-    }
-}
-
-// All slots have the same capacity. Resume an existing job in place when it
-// still owns a slot; otherwise prefer the deepest usable checkpoint while
-// preserving slots held by other suspended jobs, consulting eviction cost on a miss.
+// A live session owns its slot until CLOSE, including during restore failures.
 inline Selection plan(const auto& branches, const std::vector<int>& tokens,
-                      const std::vector<ImageSpan>& images, const CacheRequest& request) {
-    validate_holds(request);
-    if (request.job_id != 0) {
-        for (int i = 0; i < count; ++i) {
-            if (branches[i].owner_id == request.job_id)
-                return {i, reusable_checkpoint(branches[i], tokens, images)};
-        }
-    }
-
+                      const std::vector<ImageSpan>& images) {
     Selection best;
     for (int i = 0; i < count; ++i) {
-        if (request.holds(branches[i].owner_id)) continue;
+        if (branches[i].occupied) continue;
         const int pos = reusable_checkpoint(branches[i], tokens, images);
         if (pos > best.mem_pos || best.index < 0 ||
             (!best.mem_pos && eviction_rank(branches[i]) < eviction_rank(branches[best.index])))

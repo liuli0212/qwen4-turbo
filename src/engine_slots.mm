@@ -44,11 +44,11 @@ void Qwen4Engine::Impl::ensure_kv_pages(int needed_tokens, PageUse use) {
 void Qwen4Engine::Impl::invalidate_current_branch() {
     auto& branch = current();
     // A failed restore can fall back to prefill within this same request.
-    const auto owner_id = branch.owner_id;
+    const auto occupied = branch.occupied;
     const bool transient = branch.transient;
     const int anchor = branch.prompt_anchor;
     discard(branch);
-    branch.owner_id = owner_id;
+    branch.occupied = occupied;
     branch.transient = transient;
     branch.prompt_anchor = anchor;
     branch.kv.resize(qsa_count());
@@ -297,7 +297,7 @@ void Qwen4Engine::Impl::report_memory() const {
         total_kv += stats[i].kv_bytes;
         total_snap += stats[i].snap_bytes;
     }
-    printf("MEMORY {\"active_slot\":%d,\"kv_bytes\":%zu,\"snapshot_bytes\":%zu,"
+    printf(",\"memory\":{\"active_slot\":%d,\"kv_bytes\":%zu,\"snapshot_bytes\":%zu,"
            "\"score_bytes\":%zu,\"ik_ring_bytes\":%zu,\"pool_bytes\":%zu,"
            "\"reclaimed\":%llu,\"deferred\":%llu,\"released_bytes\":%llu,\"slots\":[",
            active, total_kv, total_snap,
@@ -322,7 +322,7 @@ void Qwen4Engine::Impl::report_memory() const {
         else
             printf("null}");
     }
-    puts("]}");
+    printf("]}");
 }
 
 void Qwen4Engine::reset_cache() {
@@ -359,12 +359,6 @@ void Qwen4Engine::reset_cache() {
     }
 }
 
-void Qwen4Engine::discard_staging() {
-    auto& branch = impl_->current();
-    branch.prompt_anchor = -1;
-    impl_->store.abandon(branch.lease);
-}
-
 void Qwen4Engine::persist_cache() {
     auto& x = *impl_;
     x.wait_pending_rollback();
@@ -380,7 +374,6 @@ void Qwen4Engine::pack_idle() {
     auto& x = *impl_;
     x.wait_pending_rollback();
     for (int i = 0; i < slot::count; ++i) x.pack_idle(x.branches[i]);
-    report_store();
 }
 
 bool Qwen4Engine::maintenance(bool trim, int spacing) {
@@ -408,22 +401,29 @@ bool Qwen4Engine::maintenance(bool trim, int spacing) {
         x.qsa_scores_cap_blocks = 2048;
         x.scratch.qsa_scores = x.alloc_buf(x.max_rows * 2048u * sizeof(uint16_t));
     }
-    report_store();
     return ok;
 }
 
-void Qwen4Engine::complete_request(bool suspended) {
-    auto& branch = impl_->current();
+void Qwen4Engine::close_slot(int index, bool finish) {
+    auto& x = *impl_;
+    auto& branch = x.branches[index];
+    if (index == x.active) {
+        checkpoint();
+        if (finish) persist_cache();
+    }
+    if (!finish) {
+        branch.prompt_anchor = -1;
+        x.store.abandon(branch.lease);
+    }
     if (!branch.prefix.empty() || !branch.points.empty()) {
         branch.last_used_sec = Impl::monotonic_seconds();
         branch.reclaim_retry_sec = 0.0;
     }
-    if (!suspended) branch.owner_id = 0;
+    branch.occupied = false;
 }
 
 bool Qwen4Engine::reclaim_idle(int min_idle_seconds) {
     auto& x = *impl_;
-    for (auto& b : x.branches) b.owner_id = 0;
     const double now = Impl::monotonic_seconds();
     const int index = slot::pick_reclaim_candidate(
         x.branches, x.active, now, double(min_idle_seconds));
@@ -446,7 +446,7 @@ bool Qwen4Engine::reclaim_idle(int min_idle_seconds) {
 void Qwen4Engine::report_store() {
     if (std::getenv("Q4_SLOT_METRICS")) impl_->report_memory();
     auto& s = impl_->store;
-    printf("STORE {\"enabled\":%s,\"written_bytes\":%llu,\"restored_tokens\":%llu,\"errors\":%llu}\n",
+    printf(",\"store\":{\"enabled\":%s,\"written_bytes\":%llu,\"restored_tokens\":%llu,\"errors\":%llu}",
            s.enabled ? "true" : "false",
            (unsigned long long)s.written.load(),
            (unsigned long long)s.restored.load(),

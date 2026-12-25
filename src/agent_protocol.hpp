@@ -22,7 +22,7 @@ struct FrameError : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
-GenerationRequest read_agent_request(std::string first, std::istream& header,
+GenerationRequest read_agent_request(std::istream& header,
                                      std::istream& payload, int max_seq);
 std::vector<int> read_token_list(std::istream& input);
 

@@ -1,7 +1,6 @@
 #pragma once
-#include "engine.hpp"
+#include "agent_protocol.hpp"
 #include <array>
-#include <atomic>
 #include <functional>
 #include <memory>
 #include <string>
@@ -10,6 +9,7 @@
 namespace q4t {
 
 struct SpeculativeStats {
+    int ssd_candidates = -1;
     int cached_tokens = 0;
     int total_generated = 0;
     int total_verified = 0;
@@ -52,18 +52,15 @@ public:
                                      bool is_causal = false,
                                      std::function<void(int)> on_token = nullptr, bool reuse = false);
 
-    SpeculativeStats generate(Qwen4Engine& target,
-                              const std::vector<int>& prompt_ids,
-                              int max_new_tokens,
-                              std::vector<int>& out_tokens,
-                              const SamplingParams& sampling,
-                              bool stop_on_eos = true,
-                              bool is_causal = false,
-                              std::function<void(int)> on_token = nullptr,
-                              bool reuse = false,
-                              const std::atomic<bool>* cancel = nullptr,
-                              const CacheRequest& request = {},
-                              const std::vector<VisionImageInput>& images = {});
+    struct Session;
+    struct Output {
+        std::span<const int> tokens;
+        bool ended;
+    };
+    std::shared_ptr<Session> open(Qwen4Engine& target, GenerationRequest request,
+                                  bool reuse = true, bool causal = false);
+    Output step(Qwen4Engine& target, Session& session);
+    SpeculativeStats close(Qwen4Engine& target, Session& session, bool finish);
 
 private:
     static constexpr int block_size = 8; // one anchor and seven proposals

@@ -23,14 +23,10 @@ class ToolDraft {
     int processed = 0, start = -1;
     bool in_think = false, scanned = false;
 
-    inline int emitted_token(const std::vector<int>& output, int replay, int i) const {
-        return i < replay ? prompt[base + i] : output[i - replay];
-    }
-
-    inline void advance_state(const std::vector<int>& output, int replay) {
-        const int total = replay + int(output.size());
+    inline void advance_state(const std::vector<int>& output) {
+        const int total = int(output.size());
         for (; processed < total; ++processed) {
-            const int token = emitted_token(output, replay, processed);
+            const int token = output[processed];
             if (in_think) {
                 if (token == tok::think_close) in_think = false;
                 continue;
@@ -60,11 +56,11 @@ class ToolDraft {
         }
     }
 
-    inline Match find_best_match(const std::vector<int>& output, int replay, int length) const {
+    inline Match find_best_match(const std::vector<int>& output, int length) const {
         int best = 0;
         Match result;
         const int window = std::min(length, kMaxMatchWindow);
-        const int last_emitted = emitted_token(output, replay, processed - 1);
+        const int last_emitted = output[processed - 1];
         for (auto [first, last] : calls) {
             for (int i = first; i + 1 < last; ++i) {
                 // After a long match, the target may have changed one
@@ -73,7 +69,7 @@ class ToolDraft {
                 if (changed && length < kMinMismatchPrefix) continue;
                 int n = 1;
                 while (n < window && i - n >= first &&
-                       prompt[i - n] == emitted_token(output, replay, processed - 1 - n)) {
+                       prompt[i - n] == output[processed - 1 - n]) {
                     ++n;
                 }
                 if (changed && n < kMinMismatchPrefix) continue;
@@ -90,20 +86,16 @@ class ToolDraft {
     }
 
 public:
-    // BASE is the original prompt length. The remainder of a resume frame
-    // belongs to the current output, never to the historical call catalog.
-    explicit ToolDraft(const std::vector<int>& ids, int original_length = 0)
-        : prompt(ids), base(original_length > 0 && original_length <= int(ids.size())
-                            ? original_length : int(ids.size())),
+    explicit ToolDraft(const std::vector<int>& ids)
+        : prompt(ids), base(int(ids.size())),
           in_think(base > 0 && ids[base - 1] == tok::think_open) {}
 
     int propose(const std::vector<int>& output, std::vector<int>& draft, int cap) {
-        const int replay = int(prompt.size()) - base;
-        advance_state(output, replay);
+        advance_state(output);
         if (start < 0 || cap <= 1) return 0;
         const int length = processed - start;
         if (!scanned) scan_history();
-        const Match match = find_best_match(output, replay, length);
+        const Match match = find_best_match(output, length);
         if (!match.remaining) return 0;
         const int count = std::min(cap - 1, match.remaining);
         std::copy_n(prompt.begin() + match.pos, count, draft.begin());

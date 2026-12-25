@@ -1,5 +1,6 @@
 """Low-level IPC transport, binary vision framing and JSON control decoding for qwen4_turbo."""
 
+from array import array
 import json
 import os
 from pathlib import Path
@@ -14,90 +15,36 @@ VISION_FLAG_META = 0
 VISION_FLAG_UINT8 = 1
 
 
-def write_agent_frame(
-    pipe,
-    *,
-    transient,
-    base_length,
-    anchor,
-    job_id,
-    held_ids,
-    remaining,
-    sampling,
-    prompt,
-    output,
-    images,
-):
-    """Write one binary request header, token payload and 2Q4V vision bundle."""
-    # Mirror the native header order. BASE excludes replayed output,
-    # while ANCHOR identifies a checkpoint shared across tool repairs.
-    # JOB identifies this request for in-place resume; HOLD lists other
-    # suspended requests whose native cache state must not be evicted.
-    fields = []
-    if transient:
-        fields.append("TRANSIENT")
-    if output:
-        fields.append(f"BASE {base_length}")
-    if anchor:
-        fields.append(f"ANCHOR {anchor}")
-    if job_id:
-        fields.append(f"JOB {job_id}")
-    if held_ids:
-        fields.append("HOLD " + ",".join(str(i) for i in held_ids))
-    count = len(prompt) + len(output)
-    fields.append(f"S {remaining} 1 {sampling} @{count}\n")
-    pipe.write(" ".join(fields).encode())
-    pipe.write(prompt)
-    if output:
-        pipe.write(output)
+class AgentRequestError(ValueError):
+    """A rejected request leaves the native connection usable."""
+
+
+def write_open(pipe, ids, budget, sampling, images=(), *, transient=False, anchor=0, eos=True):
+    seed = -1 if sampling.seed is None else sampling.seed
+    header = (f"OPEN {int(transient)} {anchor} {budget} {int(eos)} "
+              f"{sampling.temperature:.9g} {sampling.top_p:.9g} {sampling.top_k} {seed} @{len(ids)}\n")
+    pipe.write(header.encode())
+    pipe.write(array("i", ids))
     pipe.write(struct.pack("<II", VISION_MAGIC, len(images)))
     for key, gh, gw, payload in images:
         # Raw encoded bytes are retained locally for a possible cache miss.
-        meta = output or payload is None or isinstance(payload, (bytes, bytearray))
+        meta = payload is None or isinstance(payload, (bytes, bytearray))
         flag = VISION_FLAG_META if meta else VISION_FLAG_UINT8
         pipe.write(struct.pack("<QIIII", key, 1, gh, gw, flag))
         if not meta:
             pipe.write(memoryview(payload).cast("B"))
     pipe.flush()
-    return count
-
-
-def parse_store_frame(raw):
-    data = json.loads(raw)
-    return dict(
-        enabled=bool(data["enabled"]),
-        written_bytes=int(data["written_bytes"]),
-        restored_tokens=int(data["restored_tokens"]),
-        errors=int(data["errors"]),
-    )
-
-
-def parse_perf_frame(raw):
-    # PERF is optional. A damaged frame must not prevent reading DONE.
-    try:
-        return json.loads(raw)
-    except (ValueError, RecursionError):
-        return None
-
-
-def parse_done_frame(raw):
-    return json.loads(raw)
-
-
-def parse_idle_frame(raw):
-    data = json.loads(raw)
-    footprint = data["footprint_gib"]
-    return (0.0 if footprint is None else float(footprint)), bool(data["ok"])
 
 
 class NativeClient:
     """Owns the native qwen4_turbo --agent child process and raw stdout line pipe."""
 
-    __slots__ = ("binary", "proc")
+    __slots__ = ("binary", "proc", "capacity", "poller")
 
     def __init__(self, binary=None):
         self.binary = binary or (ROOT / "qwen4_turbo")
         self.proc = None
+        self.capacity = 0
 
     def is_running(self):
         return self.proc is not None and self.proc.poll() is None
@@ -113,6 +60,13 @@ class NativeClient:
             env=env,
         )
 
+        self.poller = select.poll()
+        self.poller.register(self.proc.stdout, select.POLLIN)
+        version, capacity, limit = self._receive(b"READY").split()
+        if version != b"1" or int(limit) != max_seq or int(capacity) < 1:
+            raise RuntimeError("Incompatible native engine")
+        self.capacity = int(capacity)
+
     def stop(self):
         if self.proc:
             p, self.proc = self.proc, None
@@ -124,33 +78,39 @@ class NativeClient:
                 p.wait()
             p.stdout.close()
 
-    def interrupt(self, sig):
-        if self.is_running():
-            self.proc.send_signal(sig)
+    def _receive(self, *expected):
+        # Only one command is in flight. Poll again on partial replies as well.
+        line = b""
+        while not line.endswith(b"\n"):
+            if not self.poller.poll(1200000):
+                raise TimeoutError("Metal worker timed out")
+            chunk = os.read(self.proc.stdout.fileno(), 65536)
+            if not chunk or len(line) + len(chunk) > 1 << 20:
+                raise RuntimeError("Incomplete or oversized Metal reply")
+            line += chunk
+        tag, _, data = line[:-1].partition(b" ")
+        if tag == b"ERR":
+            raise AgentRequestError(data.decode())
+        if tag not in expected:
+            raise RuntimeError(f"Unexpected Metal reply {tag[:32]!r}")
+        return (tag, data) if len(expected) > 1 else data
 
-    def send_command(self, instruction):
-        self.proc.stdin.write((instruction + "\n").encode())
+    def command(self, command, *expected):
+        self.proc.stdin.write((command + "\n").encode())
         self.proc.stdin.flush()
+        return self._receive(*expected)
 
-    def read_lines(self, clock, pulse, check=None):
-        data = b""
-        last = beat = clock()
-        fd = self.proc.stdout
-        poller = select.poll()
-        poller.register(fd, select.POLLIN | select.POLLHUP | select.POLLERR)
-        while clock() - last < 1200:
-            if check:
-                check()
-            if clock() - beat >= 4:
-                pulse()
-                beat = clock()
-            if not poller.poll(200):
-                continue
-            chunk = os.read(fd.fileno(), 65536)
-            if not chunk:
-                raise RuntimeError("Metal worker exited")
-            *lines, data = (data + chunk).split(b"\n")
-            for raw in lines:
-                yield raw.decode()
-            last = clock()
-        raise RuntimeError("Metal worker timed out")
+    def open(self, *args, **kwargs):
+        write_open(self.proc.stdin, *args, **kwargs)
+        return int(self._receive(b"OK"))
+
+    def step(self, handle):
+        tag, data = self.command(f"STEP {handle}", b"MORE", b"END")
+        return tag == b"END", list(map(int, data.split()))
+
+    def close(self, handle, finish):
+        mode = "finish" if finish else "abort"
+        return json.loads(self.command(f"CLOSE {handle} {mode}", b"CLOSED"))
+
+    def maintain(self, instruction):
+        return json.loads(self.command(instruction, b"IDLE"))

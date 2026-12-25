@@ -51,7 +51,7 @@ int main() {
     assert(after_think.propose(think_out, draft, 8) == 7);
     assert((draft == std::vector<int>{1, 2, 3, 4, 5, 6, 7}));
 
-    // At every possible pause, replay everything already emitted. Quoted
+    // Pauses between blocks must preserve the call history. Quoted
     // tools inside reasoning, changed arguments, and a completed first call
     // must not pollute history or shift proposal alignment for a second call.
     const std::vector<int> stream = {
@@ -59,21 +59,18 @@ int main() {
         begin, 1, 2, 3, 4, 5, 6, 7, 8, 42, end, 502, begin, 1, 2, 3
     };
     for (size_t cut=1; cut<stream.size(); ++cut) {
-        auto frame=think_prompt;
-        frame.insert(frame.end(),stream.begin(),stream.begin()+cut);
-        q4t::ToolDraft resumed(frame,int(think_prompt.size())), continuous(think_prompt);
-        std::vector<int> full, suffix;
+        q4t::ToolDraft resumed(think_prompt), continuous(think_prompt);
+        std::vector<int> full;
         for (size_t i=0; i<stream.size(); ++i) {
             full.push_back(stream[i]);
             std::vector<int> expected(7,-1), actual(7,-1);
             int n=continuous.propose(full,expected,8);
             if (i<cut) continue;
-            suffix.push_back(stream[i]);
-            assert(resumed.propose(suffix,actual,8)==n && actual==expected);
+            assert(resumed.propose(full,actual,8)==n && actual==expected);
         }
     }
     // A call generated in this reply must not become its own lookup source.
-    std::vector<int> frame={think_open,think_close,begin,1,2,end};
-    q4t::ToolDraft no_history(frame,1);
-    assert(no_history.propose({begin},draft,8)==0);
+    std::vector<int> frame={think_open};
+    q4t::ToolDraft no_history(frame);
+    assert(no_history.propose({think_close,begin,1,2,end,begin},draft,8)==0);
 }

@@ -20,7 +20,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         cache = Path(tmp)
         with worker(tmp, minimum=16384, stride=16384) as p:
-            call(p, "ANCHOR 22138 1 1 " + " ".join(map(str, original)))
+            p.generate(original, anchor=22138)
             _, written, stats = call(p, "FLUSH")
             assert stats[3] == 0
             positions = sorted(int(f.name.split("-")[0]) for f in cache.rglob("*.idx"))
@@ -28,7 +28,6 @@ def main():
             assert len(list(cache.rglob("*.kv"))) == 22  # prefix shares whole KV groups
             assert len(list(cache.rglob("*.state"))) == 2
             assert call(p, "IDLESAVE")[1] == written
-            p.stdin.close()
 
         with worker(tmp, minimum=16384, stride=16384) as p:
             result, hit = generate(p, edited)
@@ -36,7 +35,6 @@ def main():
             assert call(p, "FLUSH")[2] == [1, 0, 20480, 0]
             call(p, "DROP")
             assert call(p, original)[1] == 22138
-            p.stdin.close()
 
     with tempfile.TemporaryDirectory() as empty, worker(empty, minimum=16384, stride=16384) as p:
         expected, hit = generate(p, edited)
@@ -52,7 +50,6 @@ def main():
         call(p, "DROP")
         sibling[18673] += 1
         assert call(p, sibling)[1] == 16384
-        p.stdin.close()
     print("Aligned restart, full anchor, shared pages and greedy parity passed")
 
 

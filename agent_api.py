@@ -1,7 +1,7 @@
 """Loopback-only Qwen4 chat completions for Hermes. All inference is local."""
 
 import argparse
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hmac
 import json
@@ -207,23 +207,6 @@ class ChatResponse:
     def reset_reasoning(self):
         self._parts.pop("reasoning_content", None)
         self.message.pop("reasoning_content", None)
-
-    def consume(self, job, gen, decoder):
-        last_token = None
-        try:
-            for last_token in gen:
-                self.count += 1
-                self.emit(decoder.push(last_token))
-                if decoder.stopped:
-                    self.worker.drain(job, gen, stopped=True)
-                    break
-        except BaseException:
-            # Drain the native frame before another request takes the stream.
-            with suppress(Exception):
-                self.worker.drain(job, gen)
-            raise
-        self.emit(decoder.flush())
-        return "stop" if last_token in END or decoder.stopped else "length"
 
     def usage(self):
         jobs = self.trace.jobs
@@ -485,15 +468,15 @@ class Handler(BaseHTTPRequestHandler):
                 stops=stops,
                 call_parser=parse_call,
             )
-            job = Job(ids, budget, bool(images), sampling)
+            job = Job(ids, budget, sampling)
             job.anchor = anchor
             job.priority = policy.priority
             job.transient = policy.transient
             job.task = policy.task
             job.trace = self.trace
             self.trace.jobs.append(job)
-            gen = target.generate(job, ids, budget, self.pulse, images=images)
-            reason = response.consume(job, gen, decoder)
+            reason = target.generate(job, decoder, images, self.pulse, response.emit)
+            response.count += job.generated
 
             complete = not decoder.invalid and decoder.body is None
             if complete and (decoder.calls or not required):

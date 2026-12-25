@@ -85,38 +85,23 @@ def test_reclaim_and_stop():
     worker.client = NativeClient()
     worker.client.proc = Mock(poll=lambda: None)
     sent = []
-    worker.lines = Mock(side_effect=[
-        ['IDLE {"footprint_gib":33,"ok":false}'],
-        [
-            'MEMORY {"active_slot":1,"reclaimed":1,"released_bytes":144,"slots":[]}',
-            'IDLE {"footprint_gib":32,"ok":true}',
-        ],
-        [
-            'MEMORY {"active_slot":1,"reclaimed":1,"released_bytes":144,"slots":[]}',
-            'IDLE {"footprint_gib":31,"ok":true}',
-        ],
-    ])
+    def maintain(cmd):
+        sent.append(cmd)
+        return dict(ok=len(sent) > 1, footprint_gib=31, store={}, memory=dict(
+            active_slot=1, reclaimed=1, released_bytes=144, slots=[]))
 
-    with patch.object(NativeClient, "send_command", side_effect=sent.append):
-        # Declined reclaim must not call FLUSH or poison IdlePolicy.retry_save.
+    with patch.object(NativeClient, "maintain", side_effect=maintain):
         assert not worker.maintenance("RECLAIM")
         assert sent == ["RECLAIM 1800"]
         assert worker.idle.retry_save == 0
-
-        # Successful reclaim flushes afterward and mirrors the engine's report.
         assert worker.maintenance("RECLAIM")
-        assert sent == ["RECLAIM 1800", "RECLAIM 1800", "FLUSH"]
+        assert sent == ["RECLAIM 1800", "RECLAIM 1800"]
         assert worker.mem == 31
         assert worker.memory["reclaimed"] == 1 and worker.memory["released_bytes"] == 144
 
-    # Stopping the native worker clears cached memory and resets suspended jobs.
-    waiting = runtime.Job([1, 2, 3], 4, False)
-    waiting.suspended = True
-    worker.queue.waiting.append(waiting)
     with patch.object(NativeClient, "stop"):
         worker.stop()
     assert worker.mem == 0 and worker.memory == {}
-    assert not waiting.suspended
     print("Native RECLAIM delegation, non-polluting failure and stop() state reset passed")
 
 
@@ -133,9 +118,11 @@ def test_maintenance_failure():
     worker.client.proc = Mock(poll=lambda: None)
     worker.idle = idle
     worker.stop = Mock()
-    worker.lines = Mock(side_effect=[
-        ["ERR rejected"], ['IDLE {"footprint_gib":10,"ok":true}'], [],
-    ])
+    worker.client = Mock()
+    worker.client.proc.poll.return_value = None
+    worker.client.maintain.side_effect = [
+        runtime.AgentRequestError("rejected"), dict(ok=True, footprint_gib=10, store={}), RuntimeError(),
+    ]
     worker.errors = 0
     assert not worker.maintenance("FLUSH")
     assert worker.queue.active is None and not worker.stop.called

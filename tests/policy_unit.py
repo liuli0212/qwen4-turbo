@@ -50,10 +50,6 @@ def sampling_defaults():
                 except ValueError:
                     continue
                 raise AssertionError((key, value))
-    assert Job([1], 8, False, Sampling()).can_pause
-    assert Job([1], 8, False, Sampling(temperature=0, seed=0)).can_pause
-    assert not Job([1], 8, False, Sampling(seed=0)).can_pause
-    assert not Job([1], 8, True, Sampling()).can_pause
     print("Sampling defaults, environment, explicit zero, validation and pause policy passed")
 
 
@@ -137,25 +133,24 @@ def decisions():
     with patch.dict(os.environ, Q4_AUTO_EFFORT="1"):
         assert policy("请读取当前文件", reasoning={"enabled": True, "effort": "medium"}).effort == "off"
     q = Queue()
-    fg = Job(range(200000), 200, False)
+    fg = Job(range(200000), 200)
     fg.priority = "foreground"
-    hot = Job(range(500), 200, False)
+    hot = Job(range(500), 200)
     hot.priority = "foreground"
-    bg = Job(range(65000), 200, False)
+    bg = Job(range(65000), 200)
     bg.priority = "background"
     q.active = bg
     q.waiting = [hot]
-    assert q.yield_to_waiter(bg, 0.25)
-    q.next = None
+    assert q.choose(3, hot.queued) is hot
     q.active = fg
     q.waiting = [bg]
-    assert not q.yield_to_waiter(fg, 4.99)
-    assert q.yield_to_waiter(fg, 5)
+    assert q.choose(3, bg.queued + 4.99) is fg
+    assert q.choose(3, bg.queued + 5) is bg
     q.waiting = [bg, hot]
     bg.queued = hot.queued
-    assert q.choose() is hot
+    assert q.choose(3, hot.queued) is hot
     bg.queued -= 12
-    assert q.choose() is bg
+    assert q.choose(3, hot.queued) is bg
     print("Effort, priorities, admission and aging passed")
 
 
@@ -170,13 +165,20 @@ def interfaces():
     budgets = []
     seen_ids = []
 
-    def generate(job, ids, *args, **kwargs):
-        budgets.append(job.need - job.length)
-        seen_ids.append(list(ids))
-        job.cached = len(ids) - 50
-        yield from enc.tok.encode(outputs.pop(0), add_special_tokens=False).ids
+    def generate(job, decoder, images, pulse, emit):
+        budgets.append(job.budget)
+        seen_ids.append(list(job.ids))
+        job.cached = len(job.ids) - 50
+        ids = enc.tok.encode(outputs.pop(0), add_special_tokens=False).ids
         if include_eos:
-            yield 248046
+            ids.append(248046)
+        for token in ids:
+            job.generated += 1
+            emit(decoder.push(token))
+            if decoder.stopped:
+                break
+        emit(decoder.flush())
+        return "stop" if include_eos or decoder.stopped else "length"
 
     worker = SimpleNamespace(
         encoder=enc,

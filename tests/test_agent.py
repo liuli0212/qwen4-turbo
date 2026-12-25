@@ -1,11 +1,10 @@
 """Local protocol and cache regression checks. Use --metal for the full suite."""
 import sys
 from pathlib import Path
-import subprocess
 import json
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from agent_api import Encoder, Decoder, END, has_vision, reasoning_level
+from agent_api import Encoder, Decoder, has_vision, reasoning_level
 
 
 def text_test():
@@ -62,18 +61,13 @@ def metal():
         env_no_ssd = dict(os.environ, Q4_CACHE_DIR=str(Path(td)/'disabled_file'),
                           Q4_PERSIST='0', Q4_CACHE_MIN='2048')
         Path(env_no_ssd['Q4_CACHE_DIR']).write_text('x')
-        with subprocess.Popen([ROOT/'qwen4_turbo','--agent','--max-seq','65536'],text=True,stdin=-1,stdout=-1,env=env_no_ssd) as proc:
-            def ask(ids,n,expected):
-                print(n,0,*ids,flush=True,file=proc.stdin)
-                out = []
-                for line in proc.stdout:
-                    if line.startswith('TOK '):
-                        out.append(int(line.split()[1]))
-                    if line.startswith('DONE '):
-                        assert json.loads(line[5:])['cached_tokens']==expected,(line,len(ids),expected)
-                        assert len(out)==n
-                        return out
-                raise RuntimeError(proc.wait())
+        from native_session import Engine
+        with Engine(env_no_ssd) as proc:
+            def ask(ids, n, expected):
+                out, info = proc.generate(ids, n)
+                assert info["cached_tokens"] == expected, (info, len(ids), expected)
+                assert len(out) == n
+                return out
             a = ask(src,16,0)
             b = ask(src+a,6,len(src)+15)
             x = ask([7,9,11],7,0)
@@ -93,13 +87,7 @@ def metal():
             assert ask(src,1,len(src))==a[:1]
 
             def idle(command):
-                print(command, flush=True, file=proc.stdin)
-                for line in proc.stdout:
-                    if line.startswith('ERR '):
-                        raise RuntimeError(line)
-                    if line.startswith('IDLE '):
-                        return json.loads(line[5:])['ok']
-                raise RuntimeError(proc.wait())
+                return proc.maintain(command)["ok"]
 
             # RAM-only still honors the configured short-session threshold.
             assert idle('DROP')
@@ -109,7 +97,6 @@ def metal():
             ask(src[:1025], 1, 0)
             assert not idle('RECLAIM 0')
             ask(branch[:2048], 1, 2048)
-            proc.stdin.close()
 
         if not ssd_allowed():
             print('[SSD guard] Skipping SSD restart persistence check (pass --ssd or set Q4_TEST_SSD=1 to enable)')
@@ -118,24 +105,13 @@ def metal():
 
         # Verify SSD persistent prefix cache across a full process restart!
         env_ssd = ssd_env(os.environ, Path(td)/'ssd')
-        with subprocess.Popen([ROOT/'qwen4_turbo','--agent','--max-seq','65536','--persist'],text=True,stdin=-1,stdout=-1,env=env_ssd) as p1:
-            print(16,0,*src,flush=True,file=p1.stdin)
-            out1 = []
-            for line in p1.stdout:
-                if line.startswith('TOK '): out1.append(int(line.split()[1]))
-                if line.startswith('DONE '): break
-            p1.stdin.close()
-        with subprocess.Popen([ROOT/'qwen4_turbo','--agent','--max-seq','65536','--persist'],text=True,stdin=-1,stdout=-1,env=env_ssd) as p2:
-            print(1,0,*(src+out1[:15]),flush=True,file=p2.stdin)
-            cached2, out2 = 0, []
-            for line in p2.stdout:
-                if line.startswith('TOK '): out2.append(int(line.split()[1]))
-                if line.startswith('DONE '):
-                    cached2 = json.loads(line[5:])['cached_tokens']
-                    break
+        with Engine(env_ssd) as p1:
+            out1, _ = p1.generate(src, 16)
+        with Engine(env_ssd) as p2:
+            out2, info = p2.generate(src + out1[:15])
+            cached2 = info["cached_tokens"]
             assert cached2 == len(src) + 15, (cached2, len(src) + 15)
             assert out2[0] == out1[15], (out2[0], out1[15])
-            p2.stdin.close()
     print('Committed prefixes, rewind, divergence, secondary session, and SSD persistence passed')
 
 

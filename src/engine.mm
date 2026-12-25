@@ -130,100 +130,122 @@ Qwen4Engine::~Qwen4Engine() {
 
 int Qwen4Engine::current_pos() const { return impl_->cur_pos; }
 
-StepResult Qwen4Engine::prefill_cached(const std::vector<int>& tokens, int& reused, int budget,
-                                       bool want_logits, const std::atomic<bool>* cancel,
-                                       const CacheRequest& request,
-                                       const std::vector<VisionImageInput>& images) {
+// A continuation never goes through prefix matching. Only an actual switch
+// needs to materialize shared recurrent buffers and the draft tail.
+bool Qwen4Engine::activate(const Cursor& cursor) {
     auto& x = *impl_;
-    x.wait_pending_rollback();
-
-    // --- Phase 1: Read-only validation, planning, SSD probe & non-destructive vision encode ---
-    if (tokens.empty() || budget < 0 || tokens.size() > size_t(cfg_.max_seq_len) ||
-        tokens.size() + size_t(budget) > size_t(cfg_.max_seq_len))
-        throw std::invalid_argument("Empty input or sequence exceeds --max-seq");
-    for (int tok : tokens)
-        if (tok < 0 || tok >= cfg_.vocab_size) throw std::invalid_argument("Token outside vocabulary");
-
-    const int length = int(tokens.size());
-    const auto req_spans = parse_image_spans(tokens, images, cfg_.max_seq_len);
-    const auto plan = slot::plan(x.branches, tokens, req_spans, request);
-
-    const auto& src_branch = x.branches[plan.index];
-    const bool will_protect_parent = request.transient && std::any_of(
-        src_branch.points.begin(), src_branch.points.end(),
-        [&](const Impl::Snapshot& s) { return s.turn_boundary && s.pos <= plan.mem_pos; });
-    const bool ssd_could_skip_image = !req_spans.empty() && std::any_of(
-        req_spans.begin(), req_spans.end(),
-        [&](const ImageSpan& s) { return int(s.end()) > plan.mem_pos; });
-    const int ssd_pos = (!will_protect_parent && ssd_could_skip_image)
-        ? x.probe_ssd_checkpoint(tokens, req_spans, plan.mem_pos)
-        : 0;
-    const int planned_reused = std::max(plan.mem_pos, ssd_pos);
-    StepResult result{};
-    auto prepared = x.prepare_new_images(req_spans, images, planned_reused, length, result.vision);
-
-    // --- Phase 2: Commit slot switch, restore, and run span-safe chunked prefill ---
-    x.pending.clear();
-    x.switch_to(plan.index);
-    for (int i = 0; i < slot::count; ++i) {
-        if (i != plan.index && !request.holds(x.branches[i].owner_id))
-            x.branches[i].owner_id = 0;
+    if (x.active == cursor.slot) return false;
+    if (x.current().occupied) {
+        checkpoint();
+        auto& points = x.current().points;
+        if (x.cur_pos && (points.empty() || points.back().pos != x.cur_pos))
+            x.checkpoint_capture();
     }
-    auto& branch = x.current();
-    branch.owner_id = request.job_id;
-    branch.reclaim_retry_sec = 0.0;
-    branch.transient = request.transient;
-    if (branch.transient) x.store.abandon(branch.lease);
-    x.settle_save(branch);
-    if (cancel) puts("STARTED");
-    x.input_end = length;
-    branch.prompt_anchor = request.prompt_anchor(tokens);
-    for (const auto& s : req_spans) {
-        if (int(s.start) < branch.prompt_anchor && branch.prompt_anchor < int(s.end())) {
-            branch.prompt_anchor = int(s.start);
-            break;
-        }
-    }
-    x.rewind_branch(plan.mem_pos);
-    // A full replacement no longer needs any old pages. Keep modest buffers
-    // for reuse, but release a large allocation before a much smaller prompt.
-    if (!plan.mem_pos && !branch.kv.empty() &&
-        kv::oversized(branch.kv.front().cap_pages, length)) {
-        for (auto& layer : branch.kv) layer = QsaCache{};
-    }
-    const auto start = std::chrono::steady_clock::now();
-    // SSD restore replaces all KV pages. A read-only fork must keep its parent.
-    if (!will_protect_parent && x.load_ssd_checkpoint(tokens, req_spans, plan.mem_pos)) {
-        result.ssd_restore_ms = std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - start).count();
-    } else if (branch.points.empty()) {
-        reset_cache();
-    } else {
-        x.unpack_kv();
-        auto& point = branch.points.back();
-        if (x.cur_pos != point.pos) x.transfer(point, false);
+    x.switch_to(cursor.slot);
+    x.input_end = cursor.input_end;
+    x.rebuild_positions(cursor.spans, cursor.limit);
+    if (x.current().occupied) {
+        auto& point = x.current().points.back();
+        x.transfer(point, false);
         x.cur_pos = point.pos;
         x.next_id = point.next;
     }
-    branch.last_used = ++x.use_counter;
-    reused = branch.reused_pos = x.cur_pos;
-    result.next_token = x.next_id;
+    return true;
+}
 
-    // If SSD load failed after probe succeeded, encode any newly exposed images.
-    if (reused < planned_reused && !req_spans.empty())
-        prepared = x.prepare_new_images(req_spans, images, reused, length, result.vision);
+StepResult Qwen4Engine::prefill_step(Cursor& cursor, const std::vector<int>& tokens, int& reused,
+                                    int budget, bool want_logits, const CacheRequest& request,
+                                    const std::vector<VisionImageInput>& images) {
+    auto& x = *impl_;
+    const int length = int(tokens.size());
+    auto& req_spans = cursor.spans;
+    StepResult result{};
+    if (cursor.slot < 0) {
+        x.wait_pending_rollback();
+        // --- Phase 1: Read-only validation, planning, SSD probe & non-destructive vision encode ---
+        if (tokens.empty() || budget < 0 || tokens.size() > size_t(cfg_.max_seq_len) ||
+            tokens.size() + size_t(budget) > size_t(cfg_.max_seq_len))
+            throw std::invalid_argument("Empty input or sequence exceeds --max-seq");
+        for (int tok : tokens)
+            if (tok < 0 || tok >= cfg_.vocab_size) throw std::invalid_argument("Token outside vocabulary");
 
-    x.rebuild_positions(req_spans, std::min(length + budget, cfg_.max_seq_len));
+        req_spans = parse_image_spans(tokens, images, cfg_.max_seq_len);
+        const auto plan = slot::plan(x.branches, tokens, req_spans);
 
-    auto cancelled = [&] { return cancel && cancel->load(std::memory_order_relaxed); };
-    // Reserve the known prompt once, without charging unused output budget.
-    // Background forks stay incremental so a yield need not pin a large bank.
-    if (!branch.transient && length >= int(kv::threshold) && reused < length && !cancelled())
-        x.ensure_kv_pages(length);
+        const auto& src_branch = x.branches[plan.index];
+        const bool will_protect_parent = request.transient && std::any_of(
+            src_branch.points.begin(), src_branch.points.end(),
+            [&](const Impl::Snapshot& s) { return s.turn_boundary && s.pos <= plan.mem_pos; });
+        const bool ssd_could_skip_image = !req_spans.empty() && std::any_of(
+            req_spans.begin(), req_spans.end(),
+            [&](const ImageSpan& s) { return int(s.end()) > plan.mem_pos; });
+        const int ssd_pos = (!will_protect_parent && ssd_could_skip_image)
+            ? x.probe_ssd_checkpoint(tokens, req_spans, plan.mem_pos)
+            : 0;
+        const int planned_reused = std::max(plan.mem_pos, ssd_pos);
+        auto prepared = x.prepare_new_images(req_spans, images, planned_reused, length, result.vision);
 
+        // --- Phase 2: Commit slot switch, restore, and run span-safe chunked prefill ---
+        cursor.input_end = length;
+        cursor.limit = length + budget;
+        cursor.slot = plan.index;
+        activate(cursor);
+        auto& branch = x.current();
+        branch.occupied = true;
+        branch.reclaim_retry_sec = 0.0;
+        branch.transient = request.transient;
+        if (branch.transient) x.store.abandon(branch.lease);
+        x.settle_save(branch);
+        x.input_end = length;
+        branch.prompt_anchor = request.prompt_anchor(tokens);
+        for (const auto& s : req_spans) {
+            if (int(s.start) < branch.prompt_anchor && branch.prompt_anchor < int(s.end())) {
+                branch.prompt_anchor = int(s.start);
+                break;
+            }
+        }
+        x.rewind_branch(plan.mem_pos);
+        // A full replacement no longer needs any old pages. Keep modest buffers
+        // for reuse, but release a large allocation before a much smaller prompt.
+        if (!plan.mem_pos && !branch.kv.empty() &&
+            kv::oversized(branch.kv.front().cap_pages, length)) {
+            for (auto& layer : branch.kv) layer = QsaCache{};
+        }
+        const auto start = std::chrono::steady_clock::now();
+        // SSD restore replaces all KV pages. A read-only fork must keep its parent.
+        x.ssd_candidates = -1;
+        if (!will_protect_parent && x.load_ssd_checkpoint(tokens, req_spans, plan.mem_pos)) {
+            result.ssd_restore_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - start).count();
+        } else if (branch.points.empty()) {
+            reset_cache();
+        } else {
+            x.unpack_kv();
+            auto& point = branch.points.back();
+            if (x.cur_pos != point.pos) x.transfer(point, false);
+            x.cur_pos = point.pos;
+            x.next_id = point.next;
+        }
+        result.ssd_candidates = x.ssd_candidates;
+        branch.last_used = ++x.use_counter;
+        reused = branch.reused_pos = x.cur_pos;
+        result.next_token = x.next_id;
+
+        // If SSD load failed after probe succeeded, encode any newly exposed images.
+        if (reused < planned_reused && !req_spans.empty())
+            prepared = x.prepare_new_images(req_spans, images, reused, length, result.vision);
+
+        x.rebuild_positions(req_spans, std::min(length + budget, cfg_.max_seq_len));
+
+        if (!branch.transient && length >= int(kv::threshold) && reused < length)
+            x.ensure_kv_pages(length);
+        if (prepared.features) {
+            cursor.vision = std::make_shared<PreparedVision>(std::move(prepared));
+        }
+    }
+    auto& branch = x.current();
     int step = cfg_.max_batch_tokens;
-    if (!cancel) step *= 8;
-    else if (branch.transient) step = std::min(step, 2048); // yield during long summaries
+    if (branch.transient) step = std::min(step, 2048); // yield during long summaries
     auto chunk_end = [&](int pos) {
         const int boundary = pos < branch.prompt_anchor ? branch.prompt_anchor : length;
         int end = std::min(pos + step, boundary);
@@ -235,14 +257,14 @@ StepResult Qwen4Engine::prefill_cached(const std::vector<int>& tokens, int& reus
         }
         return end;
     };
-    while (x.cur_pos < length) {
+    if (x.cur_pos < length) {
         const int prev_pos = x.cur_pos;
         const int end = chunk_end(prev_pos);
         const auto chunk = std::span(tokens).subspan(prev_pos, end - prev_pos);
         StepResult r;
         try {
             r = forward_chunks(chunk, nullptr, true, want_logits && end == length,
-                               prepared.features ? &prepared : nullptr);
+                               cursor.vision.get());
         } catch (...) {
             if (!branch.points.empty()) {
                 auto& pt = branch.points.back();
@@ -269,15 +291,9 @@ StepResult Qwen4Engine::prefill_cached(const std::vector<int>& tokens, int& reus
         const bool save_tail = end < length && chunk_end(end) - end < 2047;
         const bool checkpoint = save_tail || end == branch.prompt_anchor || end == length || end % slot::prefix_interval == 0;
         if (checkpoint) x.checkpoint_capture();
-        if (!cancelled() && x.can_write_ssd(branch, length) && x.store.stride > 1 &&
+        if (x.can_write_ssd(branch, length) && x.store.stride > 1 &&
             end < length && end % PageStore::group == 0)
             x.save_ssd_checkpoint(branch, 0, end);
-        if (cancelled()) {
-            if (!checkpoint) x.checkpoint_capture();
-            if (!branch.prefix.empty() || !branch.points.empty())
-                branch.last_used_sec = Impl::monotonic_seconds();
-            return result;
-        }
     }
     if (!branch.prefix.empty() || !branch.points.empty())
         branch.last_used_sec = Impl::monotonic_seconds();

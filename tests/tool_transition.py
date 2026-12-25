@@ -6,7 +6,6 @@ The transcript and tools are synthetic. No tool implementation is executed.
 import json
 import os
 from pathlib import Path
-import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -37,31 +36,27 @@ def run():
         ids = enc.encode(prior + [dict(role="user", content=prompt)], tools, "off")
         anchor = tool_boundary(ids, False)
         assert anchor and 248058 in ids
-        requests.append(f"ANCHOR {anchor} 96 1 " + " ".join(map(str, ids)) + "\n")
-    # Resume immediately after the opening tool token. Only BASE can tell
-    # lookup that the token belongs to this generation despite the anchor.
-    requests.append(f"BASE {len(ids)} ANCHOR {anchor} 95 1 " +
-                    " ".join(map(str, ids + [248058])) + "\n")
+        requests.append((ids, anchor))
+    from native_session import Engine, GREEDY
+    results = []
+    with Engine(dict(os.environ, Q4_PERF_STATS="1", Q4_PERSIST="0"), 8192) as client:
+        for ids, anchor in requests:
+            results.append(client.generate(ids, 96, eos=True, anchor=anchor))
+        h = client.open(ids, 96, GREEDY, anchor=anchor)
+        ended, output = client.step(h)
+        assert output == [248058]
+        client.generate([33, 42])
+        while not ended:
+            ended, block = client.step(h)
+            output.extend(block)
+        results.append((output, client.close(h, True)))
+        assert results[-1][0] == results[-2][0]
     cases.append(cases[-1])
-    env = os.environ.copy()
-    env.pop("Q4_CACHE_DIR", None)
-    result = subprocess.run([ROOT / "qwen4_turbo", "--agent", "--trace", "--max-seq", "8192"],
-                            input="".join(requests), capture_output=True, text=True,
-                            env=env, check=True, timeout=90)
-    turns = result.stdout.split("DONE ")
-    assert len(turns) == len(cases) + 1
-    for i, (turn, (name, key, value)) in enumerate(zip(turns, cases)):
+    for (output, info), (name, key, value) in zip(results, cases, strict=True):
         decoder = Decoder(enc.tok, schemas, False)
-        if i == len(cases) - 1:
-            decoder.push(248058)
-        proposals = []
-        for line in turn.splitlines():
-            if line.startswith("TOK "):
-                decoder.push(int(line.split()[1]))
-            if line.startswith("times "):
-                proposals.append(line.endswith(" 0.000" * 7))
-        # A budgeted neural draft follows the rejected lookup prefix.
-        assert proposals[0] and not all(proposals)
+        for token in output:
+            decoder.push(token)
+        assert info["perf"]["lookup_proposed"] and info["perf"]["draft_proposed"]
         assert not decoder.invalid and len(decoder.calls) == 1
         fn = decoder.calls[0]["function"]
         assert fn["name"] == name and json.loads(fn["arguments"]) == {key: value}

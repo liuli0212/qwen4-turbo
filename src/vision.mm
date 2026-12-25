@@ -359,7 +359,7 @@ const std::vector<float>& VisionEncoder::encode_image(const VisionImageInput& im
         const uint32_t gt = img.grid_t, gh = img.grid_h, gw = img.grid_w;
         const uint32_t n_p = gt * gh * gw;
         if (img.patches_u8.empty())
-            throw std::runtime_error("MISSING_IMAGE_DATA");
+            throw std::invalid_argument("MISSING_IMAGE_DATA");
         if (img.patches_u8.size() != size_t(n_p) * kVisionPatchBytes)
             throw std::invalid_argument("Invalid vision patch buffer size");
 

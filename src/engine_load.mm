@@ -325,7 +325,7 @@ void Qwen4Engine::load(const std::string& model_dir, const std::string& shader_p
 
         reset_cache();
         const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        printf("[qwen4-turbo] Loaded Qwen4-35B-A3B-oQ6e into Metal in %.2fs (max_seq=%d)\n", sec, max_seq_len);
+        fprintf(stderr, "[qwen4-turbo] Loaded Qwen4-35B-A3B-oQ6e into Metal in %.2fs (max_seq=%d)\n", sec, max_seq_len);
     }
 }
 

@@ -3,10 +3,8 @@
 Run in the Hermes Python environment on a Mac with local weights. No SSD
 checkpoints or external actions. Allow a minute for prefill.
 """
-import json
 import os
 from pathlib import Path
-import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
 source = (ROOT / "bench/prompts/code_python_16384.txt").read_text().split()
@@ -23,26 +21,17 @@ fork = a[:18673] + [str(int(a[18673]) + 1)]
 requests = [a, b, title] * 2 + [third, third] + turns + [fork, ids(44, 32)]
 env = dict(os.environ, Q4_SLOT_METRICS="1", Q4_CHUNK="4096")
 env.pop("Q4_CACHE_DIR", None)
-proc = subprocess.run(
-    [ROOT / "qwen4_turbo", "--agent", "--max-seq", "524288"], env=env,
-    input="".join("4 0 " + " ".join(p) + "\n" for p in requests),
-    text=True, capture_output=True, check=True, timeout=450,
-)
-hits, outputs, current, slots, timing = [], [], [], [], []
-memory = []
-for line in proc.stdout.splitlines():
-    if line.startswith("MEMORY "):
-        payload = json.loads(line[7:])
-        slots.append(payload["active_slot"])
-        memory.append(payload["slots"])
-    if line.startswith("TOK "):
-        current.append(int(line.split()[1]))
-    if line.startswith("DONE "):
-        info = json.loads(line[5:])
+from native_session import Engine
+hits, outputs, slots, timing, memory = [], [], [], [], []
+env["Q4_PERSIST"] = "0"
+with Engine(env, 524288) as client:
+    for prompt in requests:
+        output, info = client.generate(list(map(int, prompt)), 4)
+        slots.append(info["memory"]["active_slot"])
+        memory.append(info["memory"]["slots"])
         hits.append(info["cached_tokens"])
         timing.append(info["prefill_ms"])
-        outputs.append(current)
-        current = []
+        outputs.append(output)
 print("slots", slots, "hits", hits, "prefill ms", timing)
 assert slots[:6] == [0, 1, 2] * 2
 assert hits[:6] == [0, 0, 0, len(a), len(b), len(title)]

@@ -163,7 +163,7 @@ bool Qwen4Engine::Impl::load_ssd_checkpoint(const std::vector<int>& tokens,
     store.flush();
     PageStore::ReadSession session(store);
     const auto candidates = session.candidates(min_pos, int(tokens.size()));
-    if (!min_pos && std::getenv("Q4_PERF_STATS")) printf("CANDIDATES %zu\n", candidates.size());
+    if (!min_pos) ssd_candidates = int(candidates.size());
     struct RestoreGuard {
         Impl& impl;
         bool dirty = false;

@@ -1,4 +1,4 @@
-// Pure routing, multimodal prefix, JOB/HOLD and reclaim candidate tests. No Metal device or model required.
+// Pure routing, multimodal prefix, slot occupancy and reclaim candidate tests. No Metal device or model required.
 #include "../src/slot_policy.hpp"
 #include <cassert>
 #include <cstdio>
@@ -12,7 +12,7 @@ struct Branch {
     std::vector<Point> points;
     bool transient = false;
     uint64_t last_used = 0;
-    uint64_t owner_id = 0;
+    bool occupied = false;
     double last_used_sec = -1.0;
     double reclaim_retry_sec = 0.0;
 
@@ -65,8 +65,8 @@ static void test_multimodal_prefix() {
 static void test_routing() {
     std::array<Branch, slot::count> branches;
     const std::vector<int> input{1, 2, 3, 4};
-    auto select = [&](CacheRequest request = {}) {
-        return slot::plan(branches, input, {}, request);
+    auto select = [&]() {
+        return slot::plan(branches, input, {});
     };
     assert(select().index == 0);
     branches[0].prefix.resize(30000, 5);
@@ -85,48 +85,25 @@ static void test_routing() {
     assert(select().index == 1); // oldest of three long conversations
 
     // Compare checkpoint depths, not just raw prefix lengths.
-    branches[0] = {input, {}, {{1}}, false, 0, 10};
-    branches[1] = {{1, 2, 3, 9}, {}, {{2}, {4}}, false, 0, 20};
-    branches[2] = {input, {}, {{3}}, false, 0, 30};
-    const std::array<uint64_t, slot::count> ids{10, 20, 30};
+    branches[0] = {input, {}, {{1}}, false, 0, false};
+    branches[1] = {{1, 2, 3, 9}, {}, {{2}, {4}}, false, 0, false};
+    branches[2] = {input, {}, {{3}}, false, 0, false};
     for (uint32_t mask = 0; mask < 7; ++mask) {
-        std::vector<uint64_t> holds;
-        for (int i = 0; i < slot::count; ++i)
-            if (mask & (1u << i)) holds.push_back(ids[i]);
-        auto sel = select({.held_job_ids = holds});
+        for (int i = 0; i < slot::count; ++i) branches[i].occupied = (mask & (1u << i)) != 0;
+        auto sel = select();
         int expected = !(mask & 4) ? 2 : !(mask & 2) ? 1 : 0;
         assert(sel.index == expected && sel.mem_pos == expected + 1);
         for (int i = 0; i < slot::count; ++i) branches[i].prefix[0] = 8;
-        auto miss = select({.held_job_ids = holds});
+        auto miss = select();
         assert(!(mask & (1u << miss.index)) && !miss.mem_pos);
         for (auto& b : branches) b.prefix[0] = 1;
     }
 
-    // Resume an existing job in place, ignoring deeper matches in other slots.
-    for (int i = 0; i < slot::count; ++i) {
-        auto res = select({.job_id = ids[i]});
-        assert(res.index == i && res.mem_pos == i + 1);
-    }
-    // After a process restart (all owner_id == 0), a known job_id falls back cleanly.
-    for (auto& b : branches) b.owner_id = 0;
-    auto restarted = select({.job_id = 20});
-    assert(restarted.index == 2 && restarted.mem_pos == 3);
-
-    branches[0].owner_id = 10;
-    branches[1].owner_id = 20;
-    branches[2].owner_id = 30;
-    for (auto req : {
-             CacheRequest{.held_job_ids = {10, 20, 30}},
-             CacheRequest{.held_job_ids = {0}},
-             CacheRequest{.held_job_ids = {10, 10}},
-             CacheRequest{.held_job_ids = {10, 20, 30, 40}},
-             CacheRequest{.job_id = 10, .held_job_ids = {10}},
-         }) {
-        try {
-            select(req);
-            assert(false);
-        } catch (const std::invalid_argument&) {}
-    }
+    for (auto& b : branches) b.occupied = true;
+    try {
+        select();
+        assert(false);
+    } catch (const std::invalid_argument&) {}
 }
 
 static void test_reclaim_candidate() {
@@ -158,27 +135,27 @@ static void test_reclaim_candidate() {
 }
 
 int main() {
-    std::vector<int> resumed(2060, 42);
+    std::vector<int> resumed(2048, 42);
     resumed[2046] = 248068;
     resumed[2047] = 248069;
-    CacheRequest request{.original_length = 2048, .boundary = 1200};
+    CacheRequest request{.boundary = 1200};
     assert(request.prompt_anchor(resumed) == 2047);
     resumed[1199] = 248045;
     assert(request.prompt_anchor(resumed) == 1200);
-    assert(CacheRequest{}.prompt_anchor(resumed) == 2060);
+    assert(CacheRequest{}.prompt_anchor(resumed) == 2047);
 
     // A changed image can only reuse a checkpoint before its vision marker.
     const std::vector<int> prompt{1, 2, tok::vision_start, tok::image_pad, tok::vision_end};
     const ImageSpan image{1, 3, 2, 2, 0}, changed{2, 3, 2, 2, 0};
     std::array<Branch, slot::count> branches;
-    branches[2] = {prompt, {image}, {{2}, {5}}, false, 0, 77};
-    const auto partial = slot::plan(branches, prompt, {changed}, {});
+    branches[2] = {prompt, {image}, {{2}, {5}}, false, 0, false};
+    const auto partial = slot::plan(branches, prompt, {changed});
     assert(partial.index == 2 && partial.mem_pos == 2);
-    const auto resumed_hit = slot::plan(branches, prompt, {image}, {.job_id = 77});
+    const auto resumed_hit = slot::plan(branches, prompt, {image});
     assert(resumed_hit.mem_pos == 5);
 
     test_multimodal_prefix();
     test_routing();
     test_reclaim_candidate();
-    std::puts("Slot routing, multimodal prefix, eviction, JOB/HOLD matrix, reclaim and prompt anchors passed");
+    std::puts("Slot routing, multimodal prefix, eviction, slot occupancy matrix, reclaim and prompt anchors passed");
 }

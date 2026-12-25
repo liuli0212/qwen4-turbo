@@ -13,7 +13,6 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from config import WorkerConfig
 import inference_log as il
-from native_client import NativeClient, parse_done_frame, parse_idle_frame, parse_store_frame
 import perf_report as pr
 from runtime import Job, Worker
 
@@ -21,15 +20,11 @@ from runtime import Job, Worker
 def stub_worker():
     worker = Worker.__new__(Worker)
     worker.config = WorkerConfig.from_env()
-    worker.client = NativeClient()
-    worker.client.proc = Mock(stdin=BytesIO())
-    worker.client.proc.poll.return_value = None
-    worker.start = Mock()
+    worker.client = Mock()
     worker.stop = Mock()
-    worker.interrupt = Mock()
     worker.memory = {}
     worker.store = {}
-    worker.queue = Mock(cv=Condition())
+    worker.queue = Mock(cv=Condition(), waiting=[])
     worker.completed = worker.stops = worker.cancels = worker.errors = 0
     worker.recent = []
     return worker
@@ -91,70 +86,35 @@ def test_multislice_resume_store_deltas_and_vision():
         with patch.dict(os.environ, {"Q4_PERF_DIR": tmp}, clear=False):
             il._cleaned = None
             ids = [10, 20, 30, 40]
-            job = Job(ids, 6, False)
+            job = Job(ids, 6)
             trace = il.Trace("Qwen4-test")
             trace.row.update(context_tokens=len(ids), images=1, stream=True)
             job.trace = trace
             trace.jobs.append(job)
 
-            worker = stub_worker()
-            worker.client.proc.poll.side_effect = [1, None]  # Cold on slice 1, warm on slice 2
-            worker.queue.yield_to_waiter.side_effect = [True, False]
-            worker.store = dict(enabled=True, written_bytes=1000, restored_tokens=200, errors=0)
-
-            slice_idx = 0
-
-            def lines(heartbeat, check):
-                nonlocal slice_idx
-                slice_idx += 1
-                if slice_idx == 1:
-                    yield 'STORE {"enabled":true,"written_bytes":5000,"restored_tokens":202,"errors":0}'
-                    yield "STARTED"
-                    yield "TOK 1"
-                    yield "TOK 2"
-                    yield "TOK 3"
-                    check()
-                    yield (
-                        'PERF {"prefill_tokens":2,"steps":1,"draft_proposed":5,"draft_accepted":2,'
-                        '"lookup_proposed":0,"lookup_accepted":0,"prefill_gpu_ms":18.0,'
-                        '"draft_gpu_ms":2.0,"verify_gpu_ms":10.0,"rollback_gpu_ms":0.5,"vision_ms":42.5}'
-                    )
-                    yield 'DONE {"cached_tokens":2,"prefill_ms":25.0,"decode_ms":30.0,"avg_accept_len":2.0,"footprint_gib":33.40}'
-                else:
-                    yield 'STORE {"enabled":true,"written_bytes":5500,"restored_tokens":202,"errors":1}'
-                    yield "STARTED"
-                    yield "TOK 4"
-                    yield "TOK 5"
-                    yield "TOK 6"
-                    yield (
-                        'PERF {"prefill_tokens":1,"steps":1,"draft_proposed":5,"draft_accepted":2,'
-                        '"lookup_proposed":0,"lookup_accepted":0,"prefill_gpu_ms":4.0,'
-                        '"draft_gpu_ms":2.0,"verify_gpu_ms":11.0,"rollback_gpu_ms":0.4,'
-                        '"vision_ms":0.0}'
-                    )
-                    yield 'DONE {"cached_tokens":6,"prefill_ms":12.0,"decode_ms":20.0,"avg_accept_len":2.0,"footprint_gib":32.80}'
-
-            worker.lines = lines
-            ticks = iter([10.0, 11.5, 11.55, 11.6, 11.7, 11.75, 11.8, 11.9, 12.0, 12.1])
-            with patch("runtime.CLOCK", side_effect=lambda: next(ticks)):
-                trace.start = 9.9
-                out = list(worker.generate(job, ids, 6, lambda: None))
-            assert out == [1, 2, 3, 4, 5, 6]
+            job.slices = 3
+            job.generated = job.emitted = 6
+            trace.add_load_ms(1500)
+            job.first = trace.start + 1.6
+            trace.first_token(job)
+            perf = dict(prefill_tokens=2, steps=2, draft_proposed=5, draft_accepted=3,
+                        lookup_proposed=0, lookup_accepted=0, prefill_gpu_ms=10,
+                        draft_gpu_ms=12, verify_gpu_ms=14, rollback_gpu_ms=1, vision_ms=42.5)
+            job.record(dict(cached_tokens=2, prefill_ms=25, decode_ms=50, footprint_gib=32.8,
+                            perf=perf, restored_tokens=2, store=dict(written_bytes=5500, restored_tokens=202, errors=1)),
+                       dict(written_bytes=1000, restored_tokens=200, errors=0))
             trace.row.update(status=200, finish_reason="length")
             trace.finish()
 
             row = read_rows(tmp)[0]
-            # Slice 1 prefill is separated from slice 2 resume re-feed
+            # Three time slices still have exactly one prefill bonus.
             assert row["prefill_tokens"] == 2
             assert row["prefill_ms"] == 25.0
-            assert row["resume_tokens"] == 1
-            assert row["resume_ms"] == 12.0
-            assert row["decode_tokens"] == 4
+            assert row["resume_tokens"] == row["resume_ms"] == 0
+            assert row["decode_tokens"] == 5
             assert row["decode_ms"] == 50.0
             assert row["vision_ms"] == 42.5
-            # Peak memory preserves slice 1's 33.40 even though slice 2 dropped to 32.80
-            assert row["memory_gib"] == 32.8
-            assert row["peak_memory_gib"] == 33.4
+            assert row["memory_gib"] == row["peak_memory_gib"] == 32.8
             # Store deltas are per-request, not cumulative
             assert row["ssd_written_bytes"] == 4500
             assert row["ssd_restored_tokens"] == 2
@@ -390,7 +350,7 @@ def test_request_clocks_and_speculation():
         t.start = 100
         t.row.update(context_tokens=400, status=200, finish_reason="tool_calls")
         t.add_load_ms(1000)
-        job = Job(range(400), 32, False)
+        job = Job(range(400), 32)
         t.jobs.append(job)
         job.start, job.first, job.wait, job.cached = 100.1, 101.5, 0.2, 400
         t.first_token(job)
@@ -400,7 +360,7 @@ def test_request_clocks_and_speculation():
         job.slices = 2
         t.segment("0 1 4 2 0 0 0 3 8 1".split(), 100, 20, 4, 30)
         t.segment("1 1 0 0 7 2 1 0 9 0".split(), 10, 30, 4, 31, is_resume=True)
-        retry = Job(range(410), 24, False)
+        retry = Job(range(410), 24)
         t.jobs.append(retry)
         retry.generated, retry.slices, retry.cached = 3, 1, 400
         t.segment("10 1 6 2 0 0 15 3 9 0".split(), 20, 10, 4, 31)
@@ -419,16 +379,15 @@ def test_request_clocks_and_speculation():
 
 def test_corrupt_perf_does_not_interrupt_generation():
     worker = stub_worker()
-    job = Job([1], 2, False)
+    job = Job([1], 2)
     worker.queue.active = job
     job.trace = il.Trace("test")
     job.trace.jobs.append(job)
-    worker.lines = lambda heartbeat, check: iter([
-        "TOK 7", "TOK 8",
-        'PERF {"steps":',
-        'DONE {"cached_tokens":0,"prefill_ms":5,"decode_ms":25,"avg_accept_len":1,"footprint_gib":31.5}',
-    ])
-    assert list(worker.generate(job, [1], 2, lambda: None)) == [7, 8]
+    job.emitted = job.generated = 2
+    worker.client.close.return_value = dict(cached_tokens=0, prefill_ms=5, decode_ms=25,
+        footprint_gib=31.5, store=dict(written_bytes=0, restored_tokens=0, errors=0), perf={})
+    job.handle = 1
+    worker._finish(job)
     worker.stop.assert_not_called()
     assert worker.errors == 0 and worker.completed == 1 and worker.mem == 31.5
     with patch.object(il, "append") as append:
@@ -578,16 +537,6 @@ def test_vision_perf1_counters():
 
 
 def test_json_control_frames_and_worker_config():
-    assert parse_store_frame('{"enabled":true,"written_bytes":128,"restored_tokens":64,"errors":0}') == {
-        "enabled": True,
-        "written_bytes": 128,
-        "restored_tokens": 64,
-        "errors": 0,
-    }
-    assert parse_idle_frame('{"footprint_gib":31.25,"ok":false}') == (31.25, False)
-    done = parse_done_frame('{"cached_tokens":10,"prefill_ms":12.5,"decode_ms":20.0,"avg_accept_len":2.5,"footprint_gib":31.2}')
-    assert done["cached_tokens"] == 10 and done["footprint_gib"] == 31.2
-
     with tempfile.TemporaryDirectory() as tmp:
         with patch.dict(
             os.environ,
@@ -662,22 +611,18 @@ def test_json_control_frames_and_worker_config():
             assert rows[0]["perf_complete"] is True and rows[0]["prefill_tps"] == 2000.0
             assert rows[1]["perf_complete"] is False and rows[1]["prefill_gpu_ms"] == 0.0
 
-            # Explicit MEMORY/STORE handling in _run_slice updates memory and trace without lines() side effects.
+            # CLOSE updates memory metrics and trace together.
             w = stub_worker()
             tr = il.Trace("Qwen4-test")
-            job = Job([1, 2, 3], 4, False)
+            job = Job([1, 2, 3], 4)
             job.trace = tr
             tr.jobs.append(job)
             mem_json = '{"active_slot":0,"kv_bytes":64,"snapshot_bytes":16,"score_bytes":1024,"pool_bytes":0,"reclaimed":0,"deferred":0,"released_bytes":0,"slots":[{"slot":0,"tokens":3,"capacity_tokens":16,"kv_bytes":64,"packed_bytes":0,"snapshots":1,"snapshot_bytes":16,"transient":false,"idle_seconds":0}]}'
-            w.lines = lambda heartbeat, check: iter([
-                "STARTED",
-                "TOK 7",
-                "MEMORY " + mem_json,
-                'STORE {"enabled":true,"written_bytes":2048,"restored_tokens":0,"errors":0}',
-                'PERF {"prefill_tokens":3,"steps":1,"draft_proposed":2,"draft_accepted":1,"lookup_proposed":0,"lookup_accepted":0,"prefill_gpu_ms":4.0,"draft_gpu_ms":1.0,"verify_gpu_ms":2.0,"rollback_gpu_ms":0.2,"vision_ms":0.0,"ssd_restore_ms":0.0,"images_total":0,"images_skipped_by_kv":0,"vision_encoder_calls":0,"vision_lru_hits":0,"vision_gpu_encodes":0}',
-                'DONE {"cached_tokens":0,"prefill_ms":5.0,"decode_ms":2.0,"avg_accept_len":1.0,"footprint_gib":31.50}',
-            ])
-            assert list(w.generate(job, [1, 2, 3], 4, lambda: None)) == [7]
+            w.client.close.return_value = dict(cached_tokens=0, prefill_ms=5, decode_ms=2,
+                footprint_gib=31.5, memory=json.loads(mem_json),
+                store=dict(enabled=True, written_bytes=2048, restored_tokens=0, errors=0))
+            job.handle = 1
+            w._finish(job)
             assert w.store["written_bytes"] == 2048
             assert w.mem == 31.50
             assert w.memory["active_slot"] == 0

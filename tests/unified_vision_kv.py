@@ -4,9 +4,7 @@ import base64
 import io
 import json
 import os
-import select
 import socket
-import struct
 import subprocess
 import sys
 import tempfile
@@ -140,86 +138,33 @@ class ApiServer:
         self.close()
 
 
-def make_vision_bundle(img_hash, gh, gw, fill_u8=160, meta_only=False):
-    gt = 1
-    flags = 0 if meta_only else 1
-    header = struct.pack("<IIQIIII", 0x56345132, 1, img_hash, gt, gh, gw, flags)
-    if meta_only:
-        return header
-    payload = bytes([fill_u8]) * (gt * gh * gw * 768)
-    return header + payload
-
-
 def test_direct_worker_protocol_and_vision_lru():
-    """Verify invalid JOB/HOLD errors do not disturb cached slots, and vision LRU keys on full grid."""
+    import numpy as np
+    from native_session import Engine, AgentRequestError
     with tempfile.TemporaryDirectory() as cache_dir:
-        proc = subprocess.Popen(
-            [str(ROOT / "qwen4_turbo"), "--agent", "--max-seq", "4096"],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            env=dict(os.environ, Q4_CACHE_DIR=cache_dir, Q4_PERSIST="0", Q4_PERF_STATS="1"),
-        )
-        try:
-            deadline = time.monotonic() + 120
-            startup = bytearray(b"\n")
-            while b"\nREADY\n" not in startup:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0 or not select.select([proc.stdout], [], [], remaining)[0]:
-                    proc.kill()
-                    raise TimeoutError("Metal worker did not report READY within 120 seconds")
-                chunk = proc.stdout.read1(4096)
-                if not chunk:
-                    raise RuntimeError("Metal worker exited before READY")
-                startup.extend(chunk)
+        env = dict(os.environ, Q4_CACHE_DIR=cache_dir, Q4_PERSIST="0", Q4_PERF_STATS="1")
+        with Engine(env, 4096) as proc:
+            prompt = [100] * 1200
+            proc.generate(prompt)
+            for bad in ("STEP 0", "CLOSE 77 abort", "STEP invalid"):
+                try:
+                    proc.command(bad, b"OK")
+                    raise AssertionError(bad)
+                except AgentRequestError:
+                    pass
+            assert proc.generate(prompt + [101])[1]["cached_tokens"] >= 1200
 
-            def cmd(s, binary_payload=b""):
-                proc.stdin.write((s + "\n").encode() + binary_payload)
-                proc.stdin.flush()
-                lines = []
-                while True:
-                    raw = proc.stdout.readline()
-                    if not raw:
-                        raise RuntimeError("worker exited")
-                    line = raw.decode().strip()
-                    lines.append(line)
-                    if line.startswith(("DONE ", "ERR ", "IDLE ")):
-                        return lines
-
-            # Seed the first free slot
-            prompt = " ".join(["100"] * 1200)
-            out1 = cmd(f"S 1 0 0 1 0 -1 {prompt}")
-            assert any(l == "STARTED" for l in out1), out1
-
-            # Invalid JOB/HOLD headers and legacy R/PIN must error cleanly
-            for bad in (
-                "HOLD 1,2,3,4 S 1 0 0 1 0 -1 1 2 3",
-                "JOB 5 HOLD 5 S 1 0 0 1 0 -1 1 2 3",
-                "PIN 1 R 0 S 1 0 0 1 0 -1 1 2 3",
-                "R 3 S 1 0 0 1 0 -1 1 2 3",
-            ):
-                out_err = cmd(bad)
-                assert any(l.startswith("ERR ") for l in out_err), (bad, out_err)
-
-            # Cached prefix must remain completely intact and reusable
-            out2 = cmd(f"S 1 0 0 1 0 -1 {prompt} 101")
-            assert any(l == "STARTED" for l in out2), out2
-            done2 = next(l for l in out2 if l.startswith("DONE "))
-            cached2 = json.loads(done2[5:])["cached_tokens"]
-            assert cached2 >= 1200, (cached2, out2)
-
-            # Vision LRU grid-key checks + 0-byte metadata-only skip & MISSING_IMAGE_DATA isolation
             def run_synth_img(img_hash, gh, gw, marker_tok, meta_only=False, expect_err=None):
-                bundle = make_vision_bundle(img_hash, gh, gw, meta_only=meta_only)
                 n_pads = (gh // 2) * (gw // 2)
                 toks = [marker_tok, 248053] + [248056] * n_pads + [248054, 42]
-                tok_bytes = struct.pack(f"<{len(toks)}i", *toks)
-                hdr = f"S 1 1 0 1 0 -1 @{len(toks)}"
-                out = cmd(hdr, tok_bytes + bundle)
-                if expect_err:
-                    assert any(expect_err in l for l in out), (expect_err, out)
-                    return None
-                assert not any(l.startswith("ERR ") for l in out), out
-                perf = json.loads(next(l for l in out if l.startswith("PERF "))[5:])
+                image = None if meta_only else np.full(gh * gw * 768, 160, dtype=np.uint8)
+                try:
+                    _, info = proc.generate(toks, images=[(img_hash, gh, gw, image)])
+                except AgentRequestError as exc:
+                    assert expect_err == f"ERR {exc}", exc
+                    return
+                assert not expect_err
+                perf = info["perf"]
                 return {
                     "images_total": perf["images_total"],
                     "images_skipped": perf["images_skipped_by_kv"],
@@ -245,10 +190,7 @@ def test_direct_worker_protocol_and_vision_lru():
             assert (m4["calls"], m4["lru_hits"], m4["gpu_encodes"]) == (1, 1, 0), m4
             m5 = run_synth_img(h, 8, 32, 505, meta_only=True)
             assert (m5["calls"], m5["lru_hits"], m5["gpu_encodes"]) == (1, 1, 0), m5
-        finally:
-            proc.stdin.close()
-            proc.wait(timeout=15)
-    print("Direct worker JOB/HOLD error isolation & vision LRU grid keys passed")
+    print("Direct worker session error isolation & vision LRU grid keys passed")
 
 
 def main():

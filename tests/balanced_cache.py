@@ -2,26 +2,18 @@
 import hashlib
 import os
 from pathlib import Path
-import subprocess
 import tempfile
 from array import array
-from page_store import root, call, tokens
+from page_store import call, tokens
 from ssd_guard import require_ssd, ssd_env
 
 
 def worker(d):
-    p = subprocess.Popen(
-        [root / "qwen4_turbo", "--agent", "--max-seq", "65536", "--persist"],
-        text=True, stdin=-1, stdout=-1,
+    from native_session import Engine
+    return Engine(
         env=ssd_env(os.environ, d, Q4_CACHE_MIN="16384",
                     Q4_CACHE_STRIDE="16384", Q4_IDLE_STRIDE="4096", Q4_WRITE_LEDGER=str(d)),
     )
-    for line in p.stdout:
-        if line.strip() == "READY":
-            return p
-    raise RuntimeError(p.wait())
-
-
 def counters(d):
     entries = [list(map(int, row.split())) for f in d.glob("writes-*.log")
                for row in f.read_text().splitlines()]
@@ -66,7 +58,6 @@ with tempfile.TemporaryDirectory() as tmp:
         _, c, _ = call(p, data[:37000])
         assert c == 37000
         assert written() == manual
-        p.stdin.close()
     # Remove the newest tail's validity. The previous 36K point should survive.
     last_index = next(d.rglob("37000-*.idx"))
     tail = last_index.read_bytes()[-64:-32].hex()
@@ -80,9 +71,7 @@ with tempfile.TemporaryDirectory() as tmp:
         assert c == 36864 and stats[3] and stats[1] == 0
         call(p, "SAVE")
         assert counters(d)[1] == 5
-        p.stdin.close()
     with worker(d) as p:
         _, c, stats = call(p, data[:37000])
         assert c == 37000 and stats[1] == 0 and counters(d)[1] == 5
-        p.stdin.close()
     print("Active/idle thresholds, title isolation, failure retry, dedup, accounting and fallback passed")

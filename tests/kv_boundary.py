@@ -1,38 +1,27 @@
 """Real Metal replay across 128 Ki tokens, using an isolated ~3 GiB SSD cache."""
-import json
 import os
-import subprocess
 import tempfile
 
-from page_store import call, root, tokens
+from page_store import call, tokens
 from ssd_guard import require_ssd, ssd_env
 
 
+from native_session import Engine
+
+
 def generate(proc, ids):
-    print("S 16 0 0 1 0 -1", *ids, file=proc.stdin, flush=True)
-    output = []
-    for line in proc.stdout:
-        if line.startswith("ERR "):
-            raise RuntimeError(line)
-        if line.startswith("TOK "):
-            output.append(int(line.split()[1]))
-        if line.startswith("DONE "):
-            assert len(output) == 16
-            info = json.loads(line[5:])
-            print("prompt", len(ids), "DONE", info, flush=True)
-            return output, info["cached_tokens"]
-    raise RuntimeError("worker exited")
+    output, info = proc.generate(ids, 16)
+    assert len(output) == 16
+    return output, info["cached_tokens"]
 
 
 def main():
     require_ssd("128K KV boundary SSD test (~3 GiB writes)")
     prompt = (tokens * 8)[:131071]
     assert len(prompt) == 131071
-    with tempfile.TemporaryDirectory() as tmp, subprocess.Popen(
-        [root / "qwen4_turbo", "--agent", "--max-seq", "524288", "--persist"],
+    with tempfile.TemporaryDirectory() as tmp, Engine(limit=524288,
         env=ssd_env(os.environ, tmp, Q4_CACHE_MIN="16384",
                     Q4_CACHE_STRIDE="16384", Q4_CACHE_MAX_GB="6"),
-        text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
     ) as proc:
         try:
             # The first decode crosses the boundary. Replay without a resize.
@@ -52,7 +41,7 @@ def main():
             assert stats[2] == len(prompt) and stats[3] == 0
             print("128 Ki decode, RAM rewind and SSD replay passed")
         finally:
-            proc.stdin.close()
+            proc.stop()
 
 
 if __name__ == "__main__":

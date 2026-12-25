@@ -4,10 +4,9 @@
 #include "dflash2.hpp"
 #include "diagnostics.hpp"
 
-#include <atomic>
+#include <map>
 #include <charconv>
 #include <cmath>
-#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -17,14 +16,6 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
-
-static std::atomic<bool> g_cancel{false};
-// A stop string completes the prompt normally. A yield may resume it.
-static std::atomic<int> g_reason{0};
-static void interrupt_generation(int sig) {
-    g_reason.store(sig,std::memory_order_relaxed);
-    g_cancel.store(true, std::memory_order_release);
-}
 
 using namespace q4t;
 
@@ -59,39 +50,37 @@ static bool parse_nonneg_int(const std::string& s, int& out) noexcept {
 
 static bool handle_maintenance(Qwen4Engine& eng, const std::string& command, std::istream& input) {
     bool ok;
-    if (command == "RECLAIM") {
-        std::string arg;
-        int min_idle_seconds = -1;
-        if (!(input >> arg) || !(input >> std::ws).eof() || !parse_nonneg_int(arg, min_idle_seconds))
-            throw std::invalid_argument("Invalid reclaim timeout");
-        @autoreleasepool {
+    @autoreleasepool {
+        if (command == "RECLAIM") {
+            std::string arg;
+            int min_idle_seconds = -1;
+            if (!(input >> arg) || !(input >> std::ws).eof() || !parse_nonneg_int(arg, min_idle_seconds))
+                throw std::invalid_argument("Invalid reclaim timeout");
             ok = eng.reclaim_idle(min_idle_seconds);
+        } else if (command == "FLUSH" || command == "DROP") {
+            // Urgent pressure can drop memory without starting new SSD writes.
+            ok = eng.maintenance(command == "DROP", 0);
+        } else if (command == "PACK" || command == "TRIM" || command == "IDLESAVE" || command == "SAVE") {
+            ok = eng.maintenance(command == "TRIM", command == "SAVE" ? 1 : -1);
+            if (ok && command == "PACK") eng.pack_idle();
+        } else {
+            return false;
         }
-        eng.report_store();
-    } else if (command == "FLUSH" || command == "DROP") {
-        // Urgent pressure can drop memory without starting new SSD writes.
-        ok = eng.maintenance(command == "DROP", 0);
-    } else if (command == "PACK" || command == "TRIM" || command == "IDLESAVE" || command == "SAVE") {
-        ok = eng.maintenance(command == "TRIM", command == "SAVE" ? 1 : -1);
-        if (ok && command == "PACK") eng.pack_idle();
-    } else {
-        return false;
     }
     json_num_field("IDLE {\"footprint_gib\":", phys_footprint_gb(), 2);
+    eng.report_store();
     printf(",\"ok\":%s}\n", ok ? "true" : "false");
     fflush(stdout);
     return true;
 }
 
 static void finish_request(Qwen4Engine& eng, const SpeculativeStats& st) {
-    // A stop string completes the turn. A pause keeps staged pages for resume.
-    const int reason = g_cancel.load() ? g_reason.load() : 0;
-    if (!reason || reason == SIGURG) eng.persist_cache();
-    else if (reason != SIGUSR2) eng.discard_staging();
-    eng.complete_request(reason == SIGUSR2);
+    printf("CLOSED {\"cached_tokens\":%d", st.cached_tokens);
+    printf(",\"restored_tokens\":%d", st.ssd_restore_ms > 0 ? st.cached_tokens : 0);
+    if (st.ssd_candidates >= 0) printf(",\"ssd_candidates\":%d", st.ssd_candidates);
     eng.report_store();
     if (std::getenv("Q4_PERF_STATS")) {
-        printf("PERF {\"prefill_tokens\":%d,\"steps\":%d,\"draft_proposed\":%d,"
+        printf(",\"perf\":{\"prefill_tokens\":%d,\"steps\":%d,\"draft_proposed\":%d,"
                "\"draft_accepted\":%d,\"lookup_proposed\":%d,\"lookup_accepted\":%d",
                st.prefill_tokens, st.total_steps, st.draft_proposed, st.draft_accepted,
                st.lookup_proposed, st.lookup_accepted);
@@ -102,11 +91,10 @@ static void finish_request(Qwen4Engine& eng, const SpeculativeStats& st) {
         json_num_field(",\"vision_ms\":", st.vision.ms);
         json_num_field(",\"ssd_restore_ms\":", st.ssd_restore_ms);
         printf(",\"images_total\":%d,\"images_skipped_by_kv\":%d,"
-               "\"vision_encoder_calls\":%d,\"vision_lru_hits\":%d,\"vision_gpu_encodes\":%d}\n",
+               "\"vision_encoder_calls\":%d,\"vision_lru_hits\":%d,\"vision_gpu_encodes\":%d}",
                st.vision.images_total, st.vision.skipped_by_kv, st.vision.encoder_calls(),
                st.vision.lru_hits, st.vision.gpu_encodes);
     }
-    printf("DONE {\"cached_tokens\":%d", st.cached_tokens);
     json_num_field(",\"prefill_ms\":", st.prefill_wall_ms);
     json_num_field(",\"decode_ms\":", st.total_wall_ms);
     json_num_field(",\"avg_accept_len\":", st.avg_accept_len);
@@ -139,20 +127,25 @@ static void generate_greedy(Qwen4Engine& eng, const std::vector<int>& pids, int 
             gen, dec_wall, dec_wall ? dec_n * 1000.0 / dec_wall : 0., dec_gpu ? dec_n * 1000.0 / dec_gpu : 0., phys_footprint_gb());
 }
 
-static void generate(Qwen4Engine& eng, DFlash2Engine* draft, const GenerationRequest& req, bool agent) {
+static void generate(Qwen4Engine& eng, DFlash2Engine* draft, const GenerationRequest& req) {
     const auto& pids = req.tokens;
     const int limit = eng.config().max_seq_len;
     if (req.max_tokens > limit || pids.empty() || pids.size() > size_t(limit - req.max_tokens))
         throw std::invalid_argument("Empty prompt or generation exceeds --max-seq");
     if (!draft) return generate_greedy(eng, pids, req.max_tokens, req.stop_on_eos);
 
-    std::vector<int> out;
-    auto st = draft->generate(eng, pids, req.max_tokens, out, req.sampling, req.stop_on_eos,
-                              false, emit_token, agent, &g_cancel, req.cache, req.images);
-    if (agent) return finish_request(eng, st);
+    auto session = draft->open(eng, req, false);
+    int count = 0;
+    for (;;) {
+        auto result = draft->step(eng, *session);
+        for (int token : result.tokens) emit_token(token);
+        count += int(result.tokens.size());
+        if (result.ended) break;
+    }
+    auto st = draft->close(eng, *session, true);
     fprintf(stderr, "[qwen4-turbo] prompt=%zu toks (TTFT=%.1f ms, %.1f tok/s) | gen=%d toks in %.1f ms -> %.1f tok/s (DFlash2 AL=%.2f, block=%.2f, draft=%.2fms, verify=%.2fms, rb=%.2fms) | mem=%.2f GB\n",
             pids.size(), st.prefill_wall_ms, pids.size() * 1000.0 / st.prefill_wall_ms,
-            (int)out.size(), st.total_wall_ms, st.tok_per_sec, st.avg_accept_len,
+            count, st.total_wall_ms, st.tok_per_sec, st.avg_accept_len,
             st.total_steps ? double(st.total_verified) / st.total_steps : 0.0,
             st.total_steps ? st.total_draft_gpu_ms / st.total_steps : 0.0,
             st.total_steps ? st.total_verify_gpu_ms / st.total_steps : 0.0,
@@ -162,40 +155,67 @@ static void generate(Qwen4Engine& eng, DFlash2Engine* draft, const GenerationReq
 
 static void run_stream(Qwen4Engine& eng, DFlash2Engine* draft, const GenerationRequest& defaults,
                        bool agent) {
+    using Session = DFlash2Engine::Session;
+    std::map<uint64_t, std::shared_ptr<Session>> sessions;
+    std::unique_ptr<InferenceActivity> busy;
+    uint64_t next = 0;
     if (agent) {
         if (!draft) throw std::invalid_argument("--agent requires DFlash2");
-        std::signal(SIGUSR1, interrupt_generation);
-        std::signal(SIGUSR2, interrupt_generation);
-        std::signal(SIGURG, interrupt_generation);
-        puts("READY");
+        printf("READY 1 %d %d\n", slot::count, eng.config().max_seq_len);
     }
     std::string line;
     while (std::getline(std::cin, line)) @autoreleasepool {
-        g_cancel.store(false, std::memory_order_relaxed);
         std::istringstream input(line);
+        if (!agent) {
+            auto request = defaults;
+            request.tokens = read_token_list(input);
+            InferenceActivity activity;
+            generate(eng, draft, request);
+            puts("DONE");
+            continue;
+        }
+
         try {
-            if (!agent) {
-                auto request = defaults;
-                request.tokens = read_token_list(input);
-                InferenceActivity busy;
-                generate(eng, draft, request, false);
-                puts("DONE");
+            std::string command;
+            input >> command;
+            if (command == "OPEN") {
+                auto req = read_agent_request(input, std::cin, eng.config().max_seq_len);
+                if (sessions.size() >= slot::count) throw std::invalid_argument("No free session");
+                auto session = draft->open(eng, std::move(req));
+                if (sessions.empty()) busy = std::make_unique<InferenceActivity>();
+                sessions.emplace(++next, std::move(session));
+                printf("OK %llu\n", (unsigned long long)next);
                 continue;
             }
-
-            std::string first;
-            if (!(input >> first) || handle_maintenance(eng, first, input)) continue;
-            auto req = read_agent_request(first, input, std::cin, eng.config().max_seq_len);
-            InferenceActivity busy;
-            generate(eng, draft, req, true);
+            if (command != "STEP" && command != "CLOSE") {
+                if (!sessions.empty() || !handle_maintenance(eng, command, input))
+                    throw std::invalid_argument("Unknown command or busy");
+                continue;
+            }
+            uint64_t handle;
+            if (!(input >> handle) || !sessions.contains(handle))
+                throw std::invalid_argument("Invalid session");
+            auto& session = *sessions.at(handle);
+            if (command == "STEP") {
+                auto result = draft->step(eng, session);
+                printf("%s", result.ended ? "END" : "MORE");
+                for (int token : result.tokens) printf(" %d", token);
+                putchar('\n');
+            } else {
+                std::string mode;
+                if (!(input >> mode) || (mode != "finish" && mode != "abort"))
+                    throw std::invalid_argument("Invalid close mode");
+                auto st = draft->close(eng, session, mode == "finish");
+                sessions.erase(handle);
+                if (sessions.empty()) busy.reset();
+                finish_request(eng, st);
+            }
         } catch (const FrameError&) {
-            throw; // Cannot realign the stream after a truncated binary frame.
-        } catch (const std::exception& e) {
-            if (!agent) throw;
+            throw;
+        } catch (const std::invalid_argument& e) {
             std::string message = e.what();
             for (char& c : message) if (c == '\n' || c == '\r') c = ' ';
             printf("ERR %s\n", message.c_str());
-            fflush(stdout);
         }
     }
 }
@@ -284,7 +304,7 @@ int main(int argc, char** argv) try {
             run_stream(eng, use_dflash ? &draft : nullptr, request, mode == "agent");
         } else {
             request.tokens = tokens_file.empty() ? default_prompt_ids() : load_token_ids(tokens_file);
-            generate(eng, use_dflash ? &draft : nullptr, request, false);
+            generate(eng, use_dflash ? &draft : nullptr, request);
         }
     }
     return 0;

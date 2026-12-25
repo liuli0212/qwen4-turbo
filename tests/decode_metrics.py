@@ -1,79 +1,90 @@
-"""Check binary resume payloads and decode clocks without loading weights."""
-from array import array
-from io import BytesIO
-from itertools import count
+"""Session accounting, stop boundaries and failure isolation without Metal."""
 from pathlib import Path
-import struct
 import sys
-from threading import Condition
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
+from threading import Event, Thread
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from native_client import NativeClient
 from runtime import Job, Worker
-from config import Sampling
 
 
-def test_slices(repeats=70000, anchor=0, transient=False, sampling=Sampling()):
-    ids = [8, 12, 45] * repeats
-    job = Job(ids, 8, False, sampling)
-    job.anchor = anchor
-    job.transient = transient
-    pipe = BytesIO()
-    worker = object.__new__(Worker)
-    worker.client = NativeClient()
-    worker.client.proc = Mock(stdin=pipe)
-    worker.store = {}
-    worker.start = Mock()
-    worker.interrupt = Mock()
-    worker.queue = Mock(cv=Condition())
-    worker.queue.yield_to_waiter.side_effect = [True, True]
-    worker.completed = worker.stops = worker.cancels = worker.errors = 0
-    worker.recent = []
+def decoder():
+    d = Mock(stopped=False)
+    d.push.side_effect = lambda t: t
+    d.flush.return_value = None
+    return d
 
-    segments = [([1, 2, 3], 10), ([4], 0), ([5, 6, 7, 8], 40)]
-    before = []
 
-    def lines(heartbeat, check):
-        chunk, elapsed = segments[len(before)]
-        pipe.seek(0)
-        reserve = f"ANCHOR {anchor} " if anchor else ""
-        if before:
-            reserve = f"BASE {len(ids)} {reserve}"
-        if transient:
-            reserve = "TRANSIENT " + reserve
-        reserve = f"{reserve}JOB {job.id} "
-        prefix = ids + [t for previous in before for t in previous]
-        n = job.need - len(prefix)
-        params = "0 1 0" if sampling.temperature == 0 else "0.6 0.95 20"
-        assert pipe.readline() == f"{reserve}S {n} 1 {params} -1 @{len(prefix)}\n".encode()
-        assert pipe.read(4 * len(prefix)) == array("i", prefix).tobytes()
-        assert pipe.read() == struct.pack("<II", 0x56345132, 0)
-        pipe.seek(0)
-        pipe.truncate()
-        before.append(chunk)
-        yield "STARTED"
-        for t in chunk:
-            yield f"TOK {t}"
-        if len(before) < len(segments):
-            check()
-        yield f'DONE {{"cached_tokens":0,"prefill_ms":100,"decode_ms":{elapsed},"avg_accept_len":2.0,"footprint_gib":33.0}}'
+def fake_worker():
+    w = Worker(Mock())
+    w.client = Mock(capacity=3)
+    w.client.open.side_effect = range(1, 10)
+    w.client.close.return_value = dict(
+        cached_tokens=10, decode_ms=50, prefill_ms=100, footprint_gib=33, store={})
+    return w
 
-    worker.lines = lines
-    with patch("runtime.CLOCK", side_effect=count()):
-        assert list(worker.generate(job, ids, 8, lambda: None)) == list(range(1, 9))
-    r = worker.recent[-1]
-    assert worker.interrupt.call_count == 2
-    assert r["generated"] == 8 and r["decode_tokens"] == 5
-    assert r["decode_ms"] == 50 and r["decode_tps"] == 100
 
-    worker.lines = lambda *args: iter(["STARTED", "TOK 9", 'DONE {"cached_tokens":0,"prefill_ms":100,"decode_ms":0,"avg_accept_len":0,"footprint_gib":33.0}'])
-    assert list(worker.generate(Job(ids, 1, False), ids, 1, lambda: None)) == [9]
-    assert worker.recent[-1]["decode_tps"] is None
+def test_stop():
+    w = fake_worker()
+    job = Job(range(70000), 8)
+    w.client.step.side_effect = [(False, []), (False, [1]), (True, [2, 3, 4])]
+    d = decoder()
+
+    def push(token):
+        d.stopped = token == 3
+        return token if token < 3 else None
+
+    d.push.side_effect = push
+    output = []
+    assert w.generate(job, d, (), lambda: None, lambda x: output.append(x) if x else None) == "stop"
+    assert output == [1, 2] and job.generated == 3 and job.emitted == 4
+    assert job.decode_tokens == 3 and job.summary()["decode_tps"] == 60
+    w.client.open.assert_called_once()
+    w.client.close.assert_called_once_with(1, True)
+
+
+def test_worker_loss():
+    w = fake_worker()
+    started, release = Event(), Event()
+    fail = RuntimeError("truncated reply")
+
+    def step(handle):
+        if handle == 1:
+            started.set()
+            assert release.wait(5)
+            return False, [42]
+        if handle == 2:
+            raise fail
+        return True, [7]
+
+    w.client.step.side_effect = step
+    a, b = Job([1], 5), Job([2], 5)
+    b.priority = "foreground"
+    errors = []
+
+    def consume(job):
+        try:
+            w.generate(job, decoder(), (), lambda: None, lambda _: None)
+        except RuntimeError as exc:
+            errors.append(str(exc))
+
+    threads = [Thread(target=consume, args=(job,)) for job in (a, b)]
+    threads[0].start()
+    assert started.wait(5)
+    threads[1].start()
+    with w.queue.cv:
+        assert w.queue.cv.wait_for(lambda: b in w.queue.waiting, 5)
+    release.set()
+    for t in threads:
+        t.join(5)
+    assert errors == ["Metal process lost"] * 2
+    assert w.client.open.call_count == 2
+    assert w.client.close.call_count == 0
+    consume(Job([3], 1))
+    assert w.completed == 1 and w.errors == 2
 
 
 if __name__ == "__main__":
-    test_slices()
-    test_slices(100, 280, transient=True)
-    test_slices(20, sampling=Sampling(0, 1, 0))
-    print("Long prompt, binary resume, weighted decode speed and single-token reply passed")
+    test_stop()
+    test_worker_loss()
+    print("Stop truncation, accounting and process failure isolation passed")

@@ -55,7 +55,8 @@ def test_worker_config_defaults_off():
 
 def test_native_client_persist_flag():
     client = NativeClient(binary="/fake/qwen4_turbo")
-    with patch("native_client.subprocess.Popen") as popen:
+    with (patch("native_client.subprocess.Popen") as popen, patch("native_client.select.poll"),
+          patch.object(NativeClient, "_receive", return_value=b"1 3 65536")):
         client.spawn(65536, {"Q4_PERSIST": "0"}, persist=False)
         assert popen.call_args[0][0] == ["/fake/qwen4_turbo", "--agent", "--max-seq", "65536"]
 

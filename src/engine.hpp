@@ -95,6 +95,7 @@ struct StepResult {
     float max_logit = 0.0f;
     double gpu_ms = 0.0;
     double wall_ms = 0.0;
+    int ssd_candidates = -1;
     double ssd_restore_ms = 0.0;
     VisionStats vision;
 };
@@ -112,17 +113,23 @@ public:
     void load(const std::string& model_dir, const std::string& shader_path,
               int max_seq_len = 20480, const std::string& vision_shader_path = {});
     void reset_cache();
-    StepResult prefill_cached(const std::vector<int>& tokens, int& reused, int budget,
-                              bool want_logits = false, const std::atomic<bool>* cancel = nullptr,
-                              const CacheRequest& request = {},
-                              const std::vector<VisionImageInput>& images = {});
+    struct PreparedVision;
+    struct Cursor {
+        int slot = -1;
+        int input_end = 0, limit = 0;
+        std::vector<ImageSpan> spans;
+        std::shared_ptr<PreparedVision> vision;
+    };
+    StepResult prefill_step(Cursor& cursor, const std::vector<int>& tokens, int& reused,
+                            int budget, bool want_logits, const CacheRequest& request,
+                            const std::vector<VisionImageInput>& images);
+    bool activate(const Cursor& cursor);
+    void close_slot(int index, bool finish);
     void persist_cache();
-    void discard_staging();
     bool maintenance(bool trim, int spacing);
     void pack_idle();
     void report_store();
     bool reclaim_idle(int min_idle_seconds);
-    void complete_request(bool suspended);
     void record_commit(const std::vector<int>& tokens, int count, int next_token);
     void checkpoint();
 
@@ -164,7 +171,6 @@ public:
     const Qwen4Config& config() const { return cfg_; }
 
 private:
-    struct PreparedVision;
     StepResult forward_chunks(std::span<const int> tokens, const VerifyCallback& verify_cb,
                               bool capture_dflash, bool want_logits, const PreparedVision* images);
     void validate_tokens(std::span<const int> tokens) const;

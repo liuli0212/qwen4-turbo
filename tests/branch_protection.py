@@ -1,5 +1,4 @@
 """Private Metal test for read-only SSD restore and in-RAM rewind."""
-import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -8,18 +7,9 @@ from ssd_guard import require_ssd
 
 
 def generate(p, ids, n, temporary=False):
-    flag = "TRANSIENT " if temporary else ""
-    print(f"{flag}S {n} 0 0 1 0 -1", *ids, file=p.stdin, flush=True)
-    output = []
-    for line in p.stdout:
-        if line.startswith("ERR "):
-            raise RuntimeError(line)
-        if line.startswith("TOK "):
-            output.append(int(line.split()[1]))
-        if line.startswith("DONE "):
-            assert len(output) == n
-            return output, json.loads(line[5:])["cached_tokens"]
-    raise RuntimeError("worker exited")
+    output, info = p.generate(ids, n, transient=temporary)
+    assert len(output) == n
+    return output, info["cached_tokens"]
 
 
 def files(d):
@@ -80,4 +70,4 @@ with TemporaryDirectory() as tmp, worker(tmp) as p:
         assert cached == len(follow)
         print("RAM parent retained across 5200/2600 tokens, read-only SSD replay verified")
     finally:
-        p.stdin.close()
+        p.stop()
