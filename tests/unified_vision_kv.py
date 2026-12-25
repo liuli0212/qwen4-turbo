@@ -248,7 +248,7 @@ def test_direct_worker_protocol_and_vision_lru():
         finally:
             proc.stdin.close()
             proc.wait(timeout=15)
-    print("Direct worker PIN/R/slot error isolation & vision LRU grid keys passed")
+    print("Direct worker JOB/HOLD error isolation & vision LRU grid keys passed")
 
 
 def main():

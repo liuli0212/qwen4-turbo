@@ -63,7 +63,7 @@ struct PageStore {
     Path dir;
     int lock_fd=-1;
     uint64_t cap=32ULL<<30;
-    uint32_t minimum=256, stride=1;
+    uint32_t stride=1;
     bool enabled=false;
     std::atomic<uint64_t> written{0}, restored{0}, faults{0};
     // Writer-thread-only accounting. Keep only daily byte increments and
@@ -180,7 +180,6 @@ struct PageStore {
             return;
         }
         flock(guard.fd,LOCK_UN);
-        if (auto v=getenv("Q4_CACHE_MIN")) minimum=std::clamp(atoi(v),256,524288);
         if (auto v=getenv("Q4_CACHE_STRIDE")) stride=std::clamp(atoi(v),1,65536);
         if (auto v=getenv("Q4_IDLE_STRIDE")) idle_stride=std::clamp(atoi(v),1,65536);
         if (auto v=getenv("Q4_CACHE_TOUCH_SECONDS")) touch_debounce_sec=uint32_t(std::clamp(atoi(v),0,86400));

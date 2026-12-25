@@ -28,8 +28,13 @@ def test_worker_config_defaults_off():
             assert not cache.exists()
             env = cfg.subprocess_env(ledger)
             assert env["Q4_PERSIST"] == "0"
+            assert env["Q4_CACHE_MIN"] == "16384"
             assert "Q4_CACHE_DIR" not in env
             assert "Q4_WRITE_LEDGER" not in env
+
+        with patch.dict(os.environ, {"Q4_CACHE_MIN": "2048"}, clear=True):
+            cfg = WorkerConfig.from_env()
+        assert cfg.subprocess_env(ledger)["Q4_CACHE_MIN"] == "2048"
 
         # Non-"1" values must not accidentally enable SSD writes.
         for val in ("", "0", "true", "yes", "2"):

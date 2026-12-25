@@ -44,9 +44,11 @@ void Qwen4Engine::Impl::ensure_kv_pages(int needed_tokens, PageUse use) {
 void Qwen4Engine::Impl::invalidate_current_branch() {
     auto& branch = current();
     // A failed restore can fall back to prefill within this same request.
+    const auto owner_id = branch.owner_id;
     const bool transient = branch.transient;
     const int anchor = branch.prompt_anchor;
     discard(branch);
+    branch.owner_id = owner_id;
     branch.transient = transient;
     branch.prompt_anchor = anchor;
     branch.kv.resize(qsa_count());
@@ -246,7 +248,7 @@ bool Qwen4Engine::Impl::prepare_reclaim(int index) {
         return true;
     }
     if (points.empty()) return branch.prefix.empty();
-    if (points.back().pos < int(store.minimum)) return true;
+    if (points.back().pos < cache_min_tokens) return true;
 
     const int target = branch.save_position(store);
     if (!can_write_ssd(branch, target) || target > int(branch.prefix.size())) return false;

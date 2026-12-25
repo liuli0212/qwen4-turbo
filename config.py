@@ -141,11 +141,11 @@ class WorkerConfig:
             self.cache_dir.chmod(0o700)
 
     def subprocess_env(self, ledger_dir):
-        env = dict(os.environ, Q4_PERF_STATS="1", Q4_SLOT_METRICS="1")
+        env = dict(os.environ, Q4_PERF_STATS="1", Q4_SLOT_METRICS="1",
+                   Q4_CACHE_MIN=str(self.cache_min))
         if self.persist:
             env["Q4_PERSIST"] = "1"
             env["Q4_CACHE_DIR"] = str(self.cache_dir)
-            env["Q4_CACHE_MIN"] = str(self.cache_min)
             env["Q4_CACHE_STRIDE"] = str(self.cache_stride)
             env["Q4_IDLE_STRIDE"] = str(self.idle_stride)
             env["Q4_WRITE_LEDGER"] = str(ledger_dir)

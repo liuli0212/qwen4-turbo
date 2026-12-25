@@ -59,7 +59,8 @@ def metal():
     from ssd_guard import ssd_allowed, ssd_env
     src = list(map(int,(ROOT/'bench/prompts/code_python_4096.txt').read_text().split()))
     with tempfile.TemporaryDirectory() as td:
-        env_no_ssd = dict(os.environ, Q4_CACHE_DIR=str(Path(td)/'disabled_file'))
+        env_no_ssd = dict(os.environ, Q4_CACHE_DIR=str(Path(td)/'disabled_file'),
+                          Q4_PERSIST='0', Q4_CACHE_MIN='2048')
         Path(env_no_ssd['Q4_CACHE_DIR']).write_text('x')
         with subprocess.Popen([ROOT/'qwen4_turbo','--agent','--max-seq','65536'],text=True,stdin=-1,stdout=-1,env=env_no_ssd) as proc:
             def ask(ids,n,expected):
@@ -90,6 +91,24 @@ def metal():
             # Reconstructed thinking changes only the last control token.
             ask(branch[:-1]+[7,5],6,len(branch)-1)
             assert ask(src,1,len(src))==a[:1]
+
+            def idle(command):
+                print(command, flush=True, file=proc.stdin)
+                for line in proc.stdout:
+                    if line.startswith('ERR '):
+                        raise RuntimeError(line)
+                    if line.startswith('IDLE '):
+                        return json.loads(line[5:])['ok']
+                raise RuntimeError(proc.wait())
+
+            # RAM-only still honors the configured short-session threshold.
+            assert idle('DROP')
+            ask(src[:1025], 1, 0)
+            ask(branch[:2048], 1, 0)
+            assert idle('RECLAIM 0')
+            ask(src[:1025], 1, 0)
+            assert not idle('RECLAIM 0')
+            ask(branch[:2048], 1, 2048)
             proc.stdin.close()
 
         if not ssd_allowed():

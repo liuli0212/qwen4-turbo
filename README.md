@@ -229,7 +229,9 @@ Cross-process v7 SSD checkpoint persistence (`524,224` tokens, synthetic transcr
 
 ### 5. Vision Encoding & Multimodal TTFT (`1179×2556` Phone Screenshot, Fresh Uncached Image)
 
-| `image_url.detail` | Pixel Cap | Visual Tokens | ViT Encode | LLM Prefill | End-to-End Client TTFT |
+The current grid fits whole 32×32 tiles within the pixel cap. With default settings this screenshot uses 987 visual tokens at high detail, 253 at medium and 84 at low. The timings below were measured before strict grid rounding.
+
+| `image_url.detail` | Target Pixels | Visual Tokens | ViT Encode | LLM Prefill | End-to-End Client TTFT |
 |---|---:|---:|---:|---:|---:|
 | `high` / `auto` (default) | `1,048,576` | `1,034` (`1,081` total) | `468.6 ms` | `550.4 ms` | `1,113.2 ms` |
 | `medium` | `262,144` | `264` (`311` total) | `92.6 ms` | `207.3 ms` | `320.4 ms` |
@@ -253,6 +255,7 @@ Cross-process v7 SSD checkpoint persistence (`524,224` tokens, synthetic transcr
 | `Q4_TOP_K` | `20` | Candidate count, 0–248320 / 候选数，0 关闭 |
 | `Q4_AUTO_EFFORT` | `0` | Enable automatic reasoning effort (`1` to enable) / 自动思考档位 |
 | `Q4_PERSIST` | `0` | Enable v8 SSD KV persistence (`1` or `--persist` to enable) / 磁盘缓存开关（默认关闭，需显式开启） |
+| `Q4_CACHE_MIN` | `16384` | API checkpoint threshold in tokens. Shorter idle sessions can be reclaimed even in RAM-only mode. Standalone native `--persist` retains its 256-token default. / 服务落盘门槛，关闭磁盘缓存时仍用于回收短会话 |
 | `Q4_SLOT_IDLE_SECONDS` | `1800` | Check parked slots for eviction after this many idle seconds, 0 disables / 单会话闲置回收秒数，0 关闭 |
 | `Q4_CACHE_DIR` | `~/.cache/qwen4-turbo/pages` | SSD KV page store directory / 磁盘缓存目录 |
 | `Q4_CACHE_MAX_GB` | `32` | Shared SSD cache budget across versions (1–512 GiB) / 各版本共用的磁盘缓存预算 |
@@ -308,7 +311,7 @@ Additional prerequisites for integration tests
 
 Engine, Metal, and live API tests (requires local weights / running server):
 
-- **SSD write protection**: Tests skip or disable SSD KV writes by default. Pass `--ssd` (or `--allow-ssd`, or set `Q4_TEST_SSD=1`) to run SSD persistence tests (`tests/page_store.py`, `tests/balanced_cache.py`, `tests/kv_boundary.py`, `tests/prefix_checkpoint.py`, `tests/idle_api.py`, `tests/slot_memory.py`, `tests/slot_idle_api.py`, `tests/review_cache.py`, `tests/review_policy_live.py`, `tests/policy_live.py`, `tests/stable_resume.py`, `tests/branch_protection.py`, `tests/unified_vision_kv.py`, and the SSD restart check in `tests/test_agent.py --metal --ssd`).
+- **SSD write protection**: Tests skip or disable SSD KV writes by default. Pass `--ssd` (or `--allow-ssd`, or set `Q4_TEST_SSD=1`) to run SSD persistence tests (`tests/page_store.py`, `tests/ik_tail.py`, `tests/balanced_cache.py`, `tests/kv_boundary.py`, `tests/prefix_checkpoint.py`, `tests/idle_api.py`, `tests/slot_memory.py`, `tests/slot_idle_api.py`, `tests/review_cache.py`, `tests/review_policy_live.py`, `tests/policy_live.py`, `tests/stable_resume.py`, `tests/branch_protection.py`, `tests/unified_vision_kv.py`, and the SSD restart check in `tests/test_agent.py --metal --ssd`).
 - `tests/slot_memory.py --ssd` and `tests/slot_idle_api.py --ssd` use temporary SSD caches. The latter starts a private HTTP server and uses a five-second slot timeout.
 - `tests/metal_smoke.py`, `tests/test_agent.py --metal`, `tests/page_store.py`, `tests/balanced_cache.py`, `tests/review_cache.py`, `tests/secondary_320k.py`
 - `tests/api_regression.py`, `tests/policy_live.py`, `tests/review_api.py`, `tests/retry_api.py`, `tests/scheduler.py`

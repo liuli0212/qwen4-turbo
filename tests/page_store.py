@@ -1,7 +1,7 @@
 """Real Metal worker, isolated cache. Exercise idle trim, restart and bit rot."""
 
 from pathlib import Path
-import json, os, subprocess, tempfile, time
+import json, os, signal, subprocess, tempfile, time
 
 from ssd_guard import require_ssd, ssd_env
 
@@ -31,7 +31,7 @@ def worker(d, *, minimum=256, stride=1024):
     raise RuntimeError(proc.wait())
 
 
-def call(p, ids, *, transient=False):
+def call(p, ids, *, transient=False, pause=False):
     t = time.monotonic()
     if isinstance(ids, str):
         print(ids, file=p.stdin, flush=True)
@@ -41,10 +41,14 @@ def call(p, ids, *, transient=False):
         print(1, 1, *ids, file=p.stdin, flush=True)
     token = None
     for line in p.stdout:
+        if line.startswith("ERR "):
+            raise RuntimeError(line)
         if line.startswith("STORE "):
             s = json.loads(line[6:])
             stats = [int(s["enabled"]), s["written_bytes"], s["restored_tokens"], s["errors"]]
         elif line.startswith("TOK "):
+            if pause and token is None:
+                p.send_signal(signal.SIGUSR2)
             token = int(line[4:])
         elif line.startswith(("DONE ", "IDLE ")):
             tag, payload = line.split(" ", 1)
@@ -94,8 +98,15 @@ def main():
         with worker(d) as p:
             # Both restore candidates fail after copying some pages. A read-only
             # retry must not stage new groups or repair the corrupted page.
-            _, c, failed = call(p, tokens[:12289], transient=True)
+            # Pause after fallback prefill. A second job with the same prompt
+            # must not reuse the suspended job's slot, even on an exact match.
+            prompt = " ".join(map(str, tokens[:12289]))
+            _, c, failed = call(p, f"TRANSIENT JOB 7 S 256 0 0 1 0 -1 {prompt}", pause=True)
             assert c == 0 and failed[3] >= 2, failed
+            _, c, _ = call(p, f"TRANSIENT JOB 8 HOLD 7 S 1 0 0 1 0 -1 {prompt}")
+            assert c == 0, c
+            _, c, _ = call(p, f"TRANSIENT JOB 7 S 1 0 0 1 0 -1 {prompt}")
+            assert c == 12289, c
             _, written, _ = call(p, "TRIM")
             assert written == 0, written
 

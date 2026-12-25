@@ -269,7 +269,7 @@ def test_uint8_bundle_meta_cache_and_retry():
 
 def test_vision_detail_modes():
     import numpy as np
-    from vision import materialize_missing_images
+    from vision import MAX_VISION_PATCHES, _image_grid, materialize_missing_images
 
     with api._IMAGE_META_LOCK:
         api._IMAGE_META_CACHE.clear()
@@ -287,7 +287,17 @@ def test_vision_detail_modes():
     _, gh_h, gw_h, p_h = b_high[0]
     assert isinstance(p_l, np.ndarray) and isinstance(p_m, np.ndarray) and isinstance(p_h, np.ndarray)
     assert gh_l * gw_l < gh_m * gw_m < gh_h * gw_h
-    assert gh_l * gw_l <= 600 and gh_m * gw_m <= 1200 and gh_h * gw_h >= 4000
+    for gh, gw, cap in ((gh_l, gw_l, 98304), (gh_m, gw_m, 262144), (gh_h, gw_h, 1048576)):
+        assert 0.8 * cap <= gh * gw * 256 <= cap
+    for width, height in ((1024, 1024), (4000, 100), (100, 10000), (1, 1)):
+        for cap in (1024, 1900, 98304, 262144, 1048576, 4194304):
+            gh, gw = _image_grid(width, height, cap)
+            assert gh * gw * 256 <= cap
+            assert all(2 <= d <= 512 and d % 2 == 0 for d in (gh, gw))
+            assert _image_grid(height, width, cap) == (gw, gh)
+    # Rounding each phone screenshot up used to exceed the aggregate budget.
+    batch = image_bundle([{"role": "user", "content": msg_high[0]["content"] * 8}])
+    assert len(batch) == 8 and sum(h * w for _, h, w, _ in batch) <= MAX_VISION_PATCHES
 
     # Cache hit on detail="low" returns raw bytes; materialization preserves the low-res grid!
     b_low_hit = image_bundle(msg_low)
@@ -295,6 +305,10 @@ def test_vision_detail_modes():
     mat = materialize_missing_images(b_low_hit)
     assert (mat[0][1], mat[0][2]) == (gh_l, gw_l)
     assert isinstance(mat[0][3], np.ndarray) and mat[0][3].nbytes == gh_l * gw_l * 768
+    assert np.array_equal(mat[0][3], p_l)
+    with patch.dict("os.environ", Q4_VISION_DEFAULT_PIXELS="98304"):
+        auto = [{"role": "user", "content": [{"type": "input_image", "image_url": tall_url}]}]
+        assert image_bundle(auto)[0][1:3] == (gh_l, gw_l)
 
     # Invalid detail raises ValueError
     bad = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": tall_url, "detail": "ultra"}}]}]

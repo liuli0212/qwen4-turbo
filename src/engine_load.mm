@@ -299,6 +299,10 @@ void Qwen4Engine::load(const std::string& model_dir, const std::string& shader_p
         signature.append(std::istreambuf_iterator<char>(vision_file), std::istreambuf_iterator<char>());
         impl_->cache_namespace = "v8-" + PageStore::hex(PageStore::hash(signature.data(), signature.size()));
         impl_->store.open(impl_->ssd_cache_dir());
+        if (const char* min_tokens = std::getenv("Q4_CACHE_MIN"))
+            impl_->cache_min_tokens = std::clamp(std::atoi(min_tokens), 256, 524288);
+        else if (impl_->store.enabled)
+            impl_->cache_min_tokens = 256; // Legacy standalone --persist default.
         const char* env = std::getenv("Q4_CHUNK");
         cfg_.max_batch_tokens = std::clamp(env ? std::atoi(env) : 4096, 2048, 8192);
         const auto t0 = std::chrono::steady_clock::now();

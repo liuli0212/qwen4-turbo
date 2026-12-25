@@ -3,6 +3,7 @@
 import base64
 from collections import OrderedDict
 import hashlib
+import math
 import os
 import threading
 
@@ -54,10 +55,30 @@ def _image_detail(part):
     return val
 
 
+def _image_grid(width, height, max_pixels):
+    """Size in 32px merged tiles, then return the 16px patch grid (h, w)."""
+    budget = max_pixels // (32 * 32)
+    if budget < 1:
+        raise ValueError("Image patch budget exceeded")
+    area = width * height
+    target = min(max_pixels, max(MIN_VISION_PIXELS, area))
+    scale = min(math.sqrt(target / area) / 32, 256 / max(width, height))
+    rows, cols = (max(1, round(d * scale)) for d in (height, width))
+    # Reduce the dimension that would round down first under a uniform
+    # downscale. Keep square images square and at least one tile per axis.
+    while rows * cols > budget:
+        row_cut = (rows - 0.5) / height if rows > 1 else 0
+        col_cut = (cols - 0.5) / width if cols > 1 else 0
+        if row_cut >= col_cut:
+            rows -= 1
+        if col_cut >= row_cut:
+            cols -= 1
+    return 2 * rows, 2 * cols
+
+
 def decode_image_u8(raw, max_pixels=None, target_grid=None):
     """Validate and decode inline PNG/JPEG/WebP bytes to single-frame uint8 patches."""
     import io
-    import math
     import numpy as np
     from PIL import Image, ImageOps
 
@@ -72,9 +93,7 @@ def decode_image_u8(raw, max_pixels=None, target_grid=None):
                 gh, gw = int(target_grid[0]), int(target_grid[1])
             else:
                 cap = _max_pixels_for_detail("auto") if max_pixels is None else int(max_pixels)
-                floor = min(MIN_VISION_PIXELS, cap)
-                scale = math.sqrt(min(cap, max(floor, ew * eh)) / (ew * eh))
-                gw, gh = [2 * max(1, round(d * scale / 32)) for d in (ew, eh)]
+                gh, gw = _image_grid(ew, eh, cap)
             if max(gw, gh) > 512 or gw <= 0 or gh <= 0 or (gw & 1) or (gh & 1):
                 raise ValueError("Image patch budget exceeded")
             tw, th = gw * 16, gh * 16

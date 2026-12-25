@@ -394,6 +394,8 @@ struct Qwen4Engine::Impl {
         }
     };
 
+    // Short inactive sessions can be reclaimed even without a backing store.
+    int cache_min_tokens = 16384;
     PageStore store;
     std::array<Branch, slot::count> branches;
     int active = 0;
@@ -477,7 +479,7 @@ struct Qwen4Engine::Impl {
         return {}; // Require explicit opt-in (--persist / Q4_PERSIST=1) and a private directory.
     }
 
-    bool can_read_ssd(int n) const { return store.enabled && n >= int(store.minimum); }
+    bool can_read_ssd(int n) const { return store.enabled && n >= cache_min_tokens; }
     bool can_write_ssd(const Branch& branch, int n) const { return !branch.transient && can_read_ssd(n); }
 
     void reset_positions(int capacity) {
