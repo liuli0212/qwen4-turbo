@@ -48,30 +48,24 @@ static bool parse_nonneg_int(const std::string& s, int& out) noexcept {
     return res.ec == std::errc{} && res.ptr == end && out >= 0;
 }
 
-static bool handle_maintenance(Qwen4Engine& eng, const std::string& command, std::istream& input) {
-    bool ok;
+static void handle_maintenance(Qwen4Engine& eng, std::istream& input) {
+    std::string action, arg;
+    int timeout = -1;
+    if (!(input >> action) ||
+        (action == "RECLAIM" && (!(input >> arg) || !parse_nonneg_int(arg, timeout))) ||
+        !(input >> std::ws).eof())
+        throw std::invalid_argument("Invalid MAINTAIN arguments");
+
+    Qwen4Engine::MaintenanceResult result;
     @autoreleasepool {
-        if (command == "RECLAIM") {
-            std::string arg;
-            int min_idle_seconds = -1;
-            if (!(input >> arg) || !(input >> std::ws).eof() || !parse_nonneg_int(arg, min_idle_seconds))
-                throw std::invalid_argument("Invalid reclaim timeout");
-            ok = eng.reclaim_idle(min_idle_seconds);
-        } else if (command == "FLUSH" || command == "DROP") {
-            // Urgent pressure can drop memory without starting new SSD writes.
-            ok = eng.maintenance(command == "DROP", 0);
-        } else if (command == "PACK" || command == "TRIM" || command == "IDLESAVE" || command == "SAVE") {
-            ok = eng.maintenance(command == "TRIM", command == "SAVE" ? 1 : -1);
-            if (ok && command == "PACK") eng.pack_idle();
-        } else {
-            return false;
-        }
+        result = eng.maintain(action, timeout);
     }
+    // Measure only after Metal has released temporary objects.
     json_num_field("IDLE {\"footprint_gib\":", phys_footprint_gb(), 2);
     eng.report_store();
-    printf(",\"ok\":%s}\n", ok ? "true" : "false");
-    fflush(stdout);
-    return true;
+    printf(",\"action\":\"%s\",\"ok\":%s,\"trimmed\":%s,\"unload\":%s}\n",
+           result.action.c_str(), result.ok ? "true" : "false",
+           result.trimmed ? "true" : "false", result.unload ? "true" : "false");
 }
 
 static void finish_request(Qwen4Engine& eng, const SpeculativeStats& st) {
@@ -161,7 +155,7 @@ static void run_stream(Qwen4Engine& eng, DFlash2Engine* draft, const GenerationR
     uint64_t next = 0;
     if (agent) {
         if (!draft) throw std::invalid_argument("--agent requires DFlash2");
-        printf("READY 1 %d %d\n", slot::count, eng.config().max_seq_len);
+        printf("READY 2 %d %d\n", slot::count, eng.config().max_seq_len);
     }
     std::string line;
     while (std::getline(std::cin, line)) @autoreleasepool {
@@ -188,8 +182,9 @@ static void run_stream(Qwen4Engine& eng, DFlash2Engine* draft, const GenerationR
                 continue;
             }
             if (command != "STEP" && command != "CLOSE") {
-                if (!sessions.empty() || !handle_maintenance(eng, command, input))
+                if (!sessions.empty() || command != "MAINTAIN")
                     throw std::invalid_argument("Unknown command or busy");
+                handle_maintenance(eng, input);
                 continue;
             }
             uint64_t handle;

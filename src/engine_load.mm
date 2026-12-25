@@ -303,6 +303,18 @@ void Qwen4Engine::load(const std::string& model_dir, const std::string& shader_p
             impl_->cache_min_tokens = std::clamp(std::atoi(min_tokens), 256, 524288);
         else if (impl_->store.enabled)
             impl_->cache_min_tokens = 256; // Legacy standalone --persist default.
+        auto seconds = [](const char* name, int fallback) {
+            const char* value = std::getenv(name);
+            return value ? std::max(0, std::atoi(value)) : fallback;
+        };
+        const char* gib = std::getenv("Q4_TRIM_GIB");
+        const int trim = std::max(5, seconds("Q4_TRIM_SECONDS", 1800));
+        impl_->idle = IdlePolicy{
+            std::max(5, seconds("Q4_SAVE_SECONDS", 300)), trim,
+            std::max(trim + 1, seconds("Q4_UNLOAD_SECONDS", 7200)),
+            seconds("Q4_SLOT_IDLE_SECONDS", 1800), gib ? std::max(1.0, std::atof(gib)) : 64.0,
+            seconds("Q4_IDLE_INT8", 0) == 1, Impl::monotonic_seconds()
+        };
         const char* env = std::getenv("Q4_CHUNK");
         cfg_.max_batch_tokens = std::clamp(env ? std::atoi(env) : 4096, 2048, 8192);
         const auto t0 = std::chrono::steady_clock::now();

@@ -550,7 +550,7 @@ if __name__ == "__main__":
             raise ValueError("Missing local key")
         server.bearer = ("Bearer " + key).encode()
         server.worker = Worker(Encoder())
-        threading.Thread(target=server.worker.unload_idle, daemon=True).start()
+        threading.Thread(target=server.worker.cache_gc, daemon=True).start()
         threading.Thread(target=server.worker.monitor.poll, daemon=True).start()
         signal.signal(signal.SIGTERM, lambda *_: threading.Thread(
             target=server.shutdown, daemon=True).start())

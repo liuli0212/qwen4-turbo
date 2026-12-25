@@ -44,10 +44,18 @@ def run(groups):
                         del live[i]
         a, b = [c.open([i], 5, cases[1][1], eos=False) for i in (42, 53)]
         c.step(a)
+        for command in ("AUTO", "TRIM", "UNLOAD"):
+            try:
+                c.maintain(command)
+                raise AssertionError("maintenance accepted with live sessions")
+            except AgentRequestError:
+                pass
         c.step(b)
         c.close(a, False)
         assert c.step(b)[1]
         c.close(b, False)
+        result = c.maintain("AUTO")
+        assert result["ok"] and result["action"] == "NONE" and not result["unload"]
         return answers
     finally:
         c.stop()

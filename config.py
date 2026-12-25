@@ -142,7 +142,10 @@ class WorkerConfig:
 
     def subprocess_env(self, ledger_dir):
         env = dict(os.environ, Q4_PERF_STATS="1", Q4_SLOT_METRICS="1",
-                   Q4_CACHE_MIN=str(self.cache_min))
+                   Q4_CACHE_MIN=str(self.cache_min), Q4_IDLE_INT8=str(int(self.cold_int8)),
+                   Q4_SAVE_SECONDS=str(self.save_seconds), Q4_SLOT_IDLE_SECONDS=str(self.slot_idle_seconds),
+                   Q4_TRIM_GIB=str(self.trim_gib), Q4_TRIM_SECONDS=str(self.trim_seconds),
+                   Q4_UNLOAD_SECONDS=str(self.unload_seconds))
         if self.persist:
             env["Q4_PERSIST"] = "1"
             env["Q4_CACHE_DIR"] = str(self.cache_dir)

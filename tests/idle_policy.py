@@ -1,138 +1,85 @@
-"""Test one watchdog cycle at a time without waiting or using Metal."""
-
+"""Exercise native policy decisions and the service's single maintenance owner."""
 from pathlib import Path
-import os
+import subprocess
 import sys
+import tempfile
 import threading
 from unittest.mock import Mock, patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
 import runtime
-from native_client import NativeClient
-from config import WorkerConfig
-from maintenance import IdlePolicy
 
 
-def run(elapsed, gib, level=1, cold=False, trimmed=False, busy=False, saved=False,
-        slot_idle="1800", waiting=False):
-    worker = runtime.Worker.__new__(runtime.Worker)
-    worker.client = NativeClient()
-    worker.client.proc = object()
-    worker.memory = {}
-    worker.mem = gib
-    worker.used = 1000
-    env = {"Q4_IDLE_INT8": str(int(cold)), "Q4_SLOT_IDLE_SECONDS": str(slot_idle)}
-    with patch.dict(os.environ, env, clear=True):
-        cfg = WorkerConfig.from_env()
-    worker.config = cfg
-    worker.idle = IdlePolicy(cfg, last_trim=1010 if trimmed else 0, last_save=1010 if saved else 0)
-    worker.store = {"enabled": True}
-    worker.queue = runtime.Queue()
-    if waiting:
-        worker.queue.waiting.append(object())
+def worker():
+    w = runtime.Worker(Mock())
+    w.client = Mock()
+    w.client.is_running.return_value = True
+    return w
+
+
+def reply(**changes):
+    return dict(ok=True, trimmed=False, unload=False, footprint_gib=31, store={}) | changes
+
+
+def test_native_policy():
+    with tempfile.TemporaryDirectory() as tmp:
+        binary = Path(tmp) / "idle_policy"
+        subprocess.run(["clang++", "-std=c++20", ROOT / "tests/idle_policy.cpp", "-o", binary], check=True)
+        subprocess.run([binary], check=True)
+
+
+def test_idle_scheduler():
+    w = worker()
+    entered, release, unloaded = threading.Event(), threading.Event(), threading.Event()
     calls = []
-    if busy:
-        worker.queue.active = object()
 
-    def execute(cmd):
-        assert worker.queue.active == "maintenance"
-        calls.append(cmd)
-        return True
-
-    worker._perform_maintenance = execute
-    with (
-        patch.object(runtime, "CLOCK", return_value=worker.used + elapsed),
-        patch.object(runtime, "pressure", return_value=level),
-    ):
-        assert worker.maintenance() == bool(calls)
-    assert bool(worker.queue.active) == busy
-    return calls
-
-
-def test_policy():
-    assert run(4, 45) == []
-    assert run(5, 45) == ["RECLAIM"]
-    assert run(5, 45, slot_idle="0") == []
-    assert run(299, 45, slot_idle="0") == []
-    assert run(300, 34) == ["IDLESAVE"]
-    assert run(301, 45, saved=True, slot_idle="0") == []
-    assert run(301, 45, saved=True) == ["RECLAIM"]
-    assert run(1801, 64, saved=True, slot_idle="0") == []
-    assert run(1801, 65, saved=True) == ["TRIM"]
-    assert run(1801, 65, cold=True) == ["PACK"]
-    assert run(1801, 65, trimmed=True, saved=True, slot_idle="0") == []
-    assert run(7200, 31, trimmed=True) == ["UNLOAD"]
-    assert run(11, 31, level=2, cold=True) == ["DROP"]
-    assert run(16, 31, level=4) == ["EVICT"]
-    assert run(1801, 48, level=4, busy=True) == []
-    assert run(301, 45, busy=True) == []
-    assert run(5, 45, waiting=True) == []
-    print("Idle save, trim, compression, pressure, unload, reclaim and busy guard passed")
-
-
-def test_reclaim_and_stop():
-    with patch.dict(os.environ, {"Q4_SLOT_IDLE_SECONDS": "1800"}, clear=True):
-        cfg = WorkerConfig.from_env()
-    worker = runtime.Worker.__new__(runtime.Worker)
-    worker.config = cfg
-    worker.queue = runtime.Queue()
-    worker.idle = IdlePolicy(cfg)
-    worker.encoding = threading.Lock()
-    worker.encoder = Mock()
-    worker.memory = {"active_slot": 1, "reclaimed": 0, "released_bytes": 0}
-    worker.mem = 33
-    worker.used = 1000
-    worker.client = NativeClient()
-    worker.client.proc = Mock(poll=lambda: None)
-    sent = []
     def maintain(cmd):
-        sent.append(cmd)
-        return dict(ok=len(sent) > 1, footprint_gib=31, store={}, memory=dict(
-            active_slot=1, reclaimed=1, released_bytes=144, slots=[]))
+        calls.append(cmd)
+        assert threading.current_thread() is w.queue.thread
+        if cmd == "AUTO":
+            entered.set()
+            assert release.wait(3)
+            return reply(unload=True)
+        return reply(trimmed=True)
 
-    with patch.object(NativeClient, "maintain", side_effect=maintain):
-        assert not worker.maintenance("RECLAIM")
-        assert sent == ["RECLAIM 1800"]
-        assert worker.idle.retry_save == 0
-        assert worker.maintenance("RECLAIM")
-        assert sent == ["RECLAIM 1800", "RECLAIM 1800"]
-        assert worker.mem == 31
-        assert worker.memory["reclaimed"] == 1 and worker.memory["released_bytes"] == 144
+    def stop():
+        w.client.proc = None
+        unloaded.set()
 
-    with patch.object(NativeClient, "stop"):
-        worker.stop()
-    assert worker.mem == 0 and worker.memory == {}
-    print("Native RECLAIM delegation, non-polluting failure and stop() state reset passed")
+    w.client.maintain.side_effect = maintain
+    w.client.stop.side_effect = stop
+    w.queue.active = object()
+    assert not w.maintenance("SAVE")
+    w.queue.active = None
+    w.queue.waiting.append(object())
+    assert not w.maintenance("TRIM")
+    w.queue.waiting.clear()
+    with patch.object(runtime, "IDLE_POLL_SECONDS", 0.02):
+        assert w.maintenance("TRIM")
+        assert w.mem == 31 and w.trims == 1
+        assert entered.wait(3)
+        assert not w.maintenance("SAVE")
+        release.set()
+        assert unloaded.wait(3)
+        with w.queue.cv:
+            assert w.queue.cv.wait_for(lambda: not w.queue.maintenance, 1)
+    assert calls == ["TRIM", "AUTO"]
+    assert w.encoder.clear.call_count == 2 and w.mem == 0
 
 
-def test_maintenance_failure():
-    with patch.dict(os.environ, clear=True):
-        idle = IdlePolicy(WorkerConfig.from_env())
-    idle.record("IDLESAVE", False, 1500)
-    assert idle.choose(1559, 1000, 1, 10, True) != "IDLESAVE"
-    assert idle.choose(1560, 1000, 1, 10, True) == "IDLESAVE"
-
-    worker = runtime.Worker.__new__(runtime.Worker)
-    worker.queue = runtime.Queue()
-    worker.client = NativeClient()
-    worker.client.proc = Mock(poll=lambda: None)
-    worker.idle = idle
-    worker.stop = Mock()
-    worker.client = Mock()
-    worker.client.proc.poll.return_value = None
-    worker.client.maintain.side_effect = [
-        runtime.AgentRequestError("rejected"), dict(ok=True, footprint_gib=10, store={}), RuntimeError(),
-    ]
-    worker.errors = 0
-    assert not worker.maintenance("FLUSH")
-    assert worker.queue.active is None and not worker.stop.called
-    assert worker.maintenance("FLUSH") and worker.mem == 10
-    assert not worker.maintenance("FLUSH")
-    assert worker.errors == 1 and worker.queue.active is None
-    worker.stop.assert_called_once()
+def test_failure():
+    w = worker()
+    w.client.maintain.side_effect = [runtime.AgentRequestError("rejected"), reply(), RuntimeError()]
+    assert not w.maintenance("FLUSH")
+    assert not w.client.stop.called
+    assert w.maintenance("FLUSH") and w.mem == 31
+    assert not w.maintenance("FLUSH") and w.errors == 1
+    w.client.stop.assert_called_once()
 
 
 if __name__ == "__main__":
-    test_policy()
-    test_reclaim_and_stop()
-    test_maintenance_failure()
+    test_native_policy()
+    test_idle_scheduler()
+    test_failure()
+    print("Idle policy, retry, pressure, scheduler ownership, unload and failure isolation passed")

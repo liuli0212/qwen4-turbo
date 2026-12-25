@@ -26,7 +26,7 @@ def cycle(cache, **overrides):
 
             clock.sleep.side_effect = tick
             try:
-                worker.unload_idle()
+                worker.cache_gc()
             except EndTick:
                 pass
         assert worker.client.proc is None

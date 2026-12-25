@@ -63,7 +63,7 @@ class NativeClient:
         self.poller = select.poll()
         self.poller.register(self.proc.stdout, select.POLLIN)
         version, capacity, limit = self._receive(b"READY").split()
-        if version != b"1" or int(limit) != max_seq or int(capacity) < 1:
+        if version != b"2" or int(limit) != max_seq or int(capacity) < 1:
             raise RuntimeError("Incompatible native engine")
         self.capacity = int(capacity)
 
@@ -113,4 +113,4 @@ class NativeClient:
         return json.loads(self.command(f"CLOSE {handle} {mode}", b"CLOSED"))
 
     def maintain(self, instruction):
-        return json.loads(self.command(instruction, b"IDLE"))
+        return json.loads(self.command(f"MAINTAIN {instruction}", b"IDLE"))

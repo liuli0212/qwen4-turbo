@@ -5,6 +5,7 @@
 #include "cold_kv.hpp"
 #include "engine.hpp"
 #include "kv_growth.hpp"
+#include "idle_policy.hpp"
 #include "metal_utils.hpp"
 #include "model_constants.hpp"
 #include "mrope_positions.hpp"
@@ -397,6 +398,7 @@ struct Qwen4Engine::Impl {
     // Short inactive sessions can be reclaimed even without a backing store.
     int cache_min_tokens = 16384;
     PageStore store;
+    IdlePolicy idle;
     std::array<Branch, slot::count> branches;
     int active = 0;
     int slot_limit = 0;

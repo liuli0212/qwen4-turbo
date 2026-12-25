@@ -1,4 +1,6 @@
 #include "engine_impl.hpp"
+#include "diagnostics.hpp"
+#include <sys/sysctl.h>
 
 namespace q4t {
 
@@ -370,16 +372,47 @@ void Qwen4Engine::persist_cache() {
     if (x.store.enabled) x.save_ssd_checkpoint(branch);
 }
 
-void Qwen4Engine::pack_idle() {
-    auto& x = *impl_;
-    x.wait_pending_rollback();
-    for (int i = 0; i < slot::count; ++i) x.pack_idle(x.branches[i]);
+static int memory_pressure() {
+    int level = 1;
+    size_t size = sizeof(level);
+    return sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &size, nullptr, 0) ? 1 : level;
 }
 
-bool Qwen4Engine::maintenance(bool trim, int spacing) {
+Qwen4Engine::MaintenanceResult Qwen4Engine::maintain(std::string action, int reclaim_seconds) {
+    auto& x = *impl_;
+    auto& idle = x.idle;
+    const bool automatic = action == "AUTO";
+    if (automatic)
+        action = idle.choose(Impl::monotonic_seconds(), memory_pressure(), phys_footprint_gb(), x.store.enabled);
+    MaintenanceResult result{action};
+    if (action == "NONE" && automatic) return result;
+    if (action == "RECLAIM") {
+        result.ok = reclaim_idle(automatic ? idle.slot_seconds : reclaim_seconds);
+        if (automatic && !result.ok) return {"NONE"};
+        return result;
+    }
+
+    result.unload = action == "UNLOAD" || action == "EVICT";
+    result.trimmed = action == "TRIM" || action == "DROP" || action == "PACK";
+    if (action == "SAVE") {
+        result.ok = x.store.enabled && save_and_trim(false, 1);
+    } else if (action == "FLUSH" || action == "DROP" || action == "EVICT") {
+        // Under pressure drain outstanding writes without starting new ones.
+        result.ok = save_and_trim(action == "DROP", 0);
+    } else if (action == "IDLESAVE" || action == "UNLOAD" || action == "TRIM" || action == "PACK") {
+        result.ok = save_and_trim(action == "TRIM", x.store.idle_stride);
+        if (action == "PACK" && result.ok)
+            for (auto& branch : x.branches) x.pack_idle(branch);
+    } else {
+        throw std::invalid_argument("Unknown maintenance action");
+    }
+    idle.record(action, result.ok, Impl::monotonic_seconds());
+    return result;
+}
+
+bool Qwen4Engine::save_and_trim(bool trim, int spacing) {
     auto& x = *impl_;
     x.wait_pending_rollback();
-    if (spacing < 0) spacing = x.store.idle_stride;
     bool ok = true;
     if (x.store.enabled && spacing > 0) {
         // Prioritize the active conversation under a tight SSD quota.
@@ -420,6 +453,7 @@ void Qwen4Engine::close_slot(int index, bool finish) {
         branch.reclaim_retry_sec = 0.0;
     }
     branch.occupied = false;
+    x.idle.used(Impl::monotonic_seconds());
 }
 
 bool Qwen4Engine::reclaim_idle(int min_idle_seconds) {

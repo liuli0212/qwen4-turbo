@@ -126,10 +126,12 @@ public:
     bool activate(const Cursor& cursor);
     void close_slot(int index, bool finish);
     void persist_cache();
-    bool maintenance(bool trim, int spacing);
-    void pack_idle();
+    struct MaintenanceResult {
+        std::string action;
+        bool ok = true, trimmed = false, unload = false;
+    };
+    MaintenanceResult maintain(std::string action, int reclaim_seconds = -1);
     void report_store();
-    bool reclaim_idle(int min_idle_seconds);
     void record_commit(const std::vector<int>& tokens, int count, int next_token);
     void checkpoint();
 
@@ -171,6 +173,8 @@ public:
     const Qwen4Config& config() const { return cfg_; }
 
 private:
+    bool reclaim_idle(int min_idle_seconds);
+    bool save_and_trim(bool trim, int spacing);
     StepResult forward_chunks(std::span<const int> tokens, const VerifyCallback& verify_cb,
                               bool capture_dflash, bool want_logits, const PreparedVision* images);
     void validate_tokens(std::span<const int> tokens) const;

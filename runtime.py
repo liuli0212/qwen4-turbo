@@ -9,7 +9,6 @@ import threading
 import time
 
 from config import DEFAULT_SAMPLING, LIMIT, WorkerConfig
-from maintenance import IdlePolicy, TRIMMING, pressure
 from native_client import AgentRequestError, NativeClient
 from tokens import END_TOKENS
 from vision import materialize_missing_images
@@ -17,6 +16,7 @@ from write_monitor import WriteMonitor
 
 
 CLOCK = time.monotonic
+IDLE_POLL_SECONDS = 10
 
 
 class Job:
@@ -120,7 +120,6 @@ class Job:
 class Queue:
     """Only the scheduler chooses the next job, at native step boundaries."""
 
-    MAINTENANCE = "maintenance"
     PRIORITY = {"foreground": 0, "normal": 1, "background": 2}
 
     def __init__(self):
@@ -194,9 +193,8 @@ class Worker:
         self.queue = Queue()
         self.admit = threading.BoundedSemaphore(16)
         self.background = threading.BoundedSemaphore(14)
-        self.used = CLOCK()
         self.memory = {}
-        self.idle = IdlePolicy(self.config)
+        self.trims = 0
         self.mem = 0
         self.store = {}
         self.recent = deque(maxlen=40)
@@ -226,7 +224,7 @@ class Worker:
                 except OSError:
                     continue
         with self.queue.cv:
-            running = self.queue.active if isinstance(self.queue.active, Job) else None
+            running = self.queue.active
             return dict(
                 loaded=self.client.is_running(),
                 active=running is not None,
@@ -245,7 +243,7 @@ class Worker:
                 cancelled=self.cancels,
                 errors=self.errors,
                 invalid_calls=self.invalid_calls,
-                trims=self.idle.trims,
+                trims=self.trims,
                 footprint_gib=self.mem,
                 memory=dict(self.memory),
                 store=dict(self.store),
@@ -293,7 +291,11 @@ class Worker:
         q = self.queue
         while True:
             with q.cv:
-                q.cv.wait_for(lambda: q.active or q.waiting)
+                # Reserve the idle window under the same lock as incoming jobs.
+                if not q.active and not q.waiting and not q.maintenance:
+                    timeout = IDLE_POLL_SECONDS if self.client.proc else None
+                    if not q.cv.wait_for(lambda: q.waiting or q.maintenance, timeout):
+                        q.maintenance = ("AUTO", None)
                 maintenance = q.maintenance
                 if not maintenance:
                     # Closing a parked job does not switch away from the active one.
@@ -302,8 +304,9 @@ class Worker:
                 cmd, result = maintenance
                 ok = self._run_maintenance(cmd)
                 with q.cv:
-                    q.active = q.maintenance = None
-                result.set_result(ok)
+                    q.maintenance = None
+                if result is not None:
+                    result.set_result(ok)
                 continue
             try:
                 self._advance(job)
@@ -371,9 +374,10 @@ class Worker:
             self.store = result["store"]
             self.mem = result["footprint_gib"] or 0.0
             self.memory = result.get("memory", {})
+            if result.get("trimmed"):
+                self.trims += 1
 
     def _complete(self, job, error):
-        self.used = CLOCK()
         self.recent.append(job.summary())
         if job.cancelled:
             self.cancels += 1
@@ -391,28 +395,31 @@ class Worker:
         job.finished.set()
         job.outputs.put_nowait(None)
 
-    def maintenance(self, cmd=None):
-        # Decide and reserve under the same lock. An incoming job can neither
-        # invalidate the idle decision nor take the stream before we claim it.
-        with self.queue.cv:
-            if self.queue.active or self.queue.waiting:
+    def maintenance(self, cmd):
+        """Manual requests only. A busy scheduler never interrupts a session for maintenance."""
+        q = self.queue
+        with q.cv:
+            if q.active or q.waiting or q.maintenance:
                 return False
-            now = CLOCK()
-            if cmd is None:
-                if not self.client.proc:
-                    return False
-                cmd = self.idle.choose(now, self.used, pressure(), self.mem, self.store.get("enabled"))
-                if cmd is None:
-                    return False
             result = Future()
-            self.queue.active = Queue.MAINTENANCE
-            self.queue.maintenance = cmd, result
+            q.maintenance = cmd, result
             self._wake()
         return result.result()
 
     def _run_maintenance(self, cmd):
         try:
-            return self._perform_maintenance(cmd)
+            if not self.client.is_running():
+                if self.client.proc:
+                    self.stop()
+                return cmd != "SAVE"
+            result = self.client.maintain(cmd)
+            self._metrics(result)
+            if result["unload"]:
+                self.stop()
+            elif result["trimmed"]:
+                with self.encoding:
+                    self.encoder.clear()
+            return result["ok"]
         except AgentRequestError:
             return False
         except Exception as exc:
@@ -422,58 +429,17 @@ class Worker:
             self.stop()
             return False
 
-    def _perform_maintenance(self, cmd):
-        if not self.client.proc:
-            return cmd != "SAVE"
-        if self.client.proc.poll() is not None:
-            self.stop()
-            return cmd != "SAVE"
-        if cmd == "SAVE" and not self.store.get("enabled"):
-            return False
-
-        if cmd == "RECLAIM":
-            timeout = self.config.slot_idle_seconds
-            if timeout <= 0:
-                return False
-            before = self.memory.get("released_bytes", 0)
-            ok = self._maintenance_step(f"RECLAIM {timeout}")
-            if ok:
-                released = max(0, self.memory.get("released_bytes", 0) - before)
-                print(f"reclaim=True released_bytes={released}", flush=True)
-            return ok
-
-        first = {"UNLOAD": "IDLESAVE", "EVICT": "FLUSH"}.get(cmd, cmd)
-        trimming = cmd in TRIMMING
-        ok = self._maintenance_step(first)
-        with self.queue.cv:
-            self.idle.record(first, ok, CLOCK())
-        if trimming:
-            with self.encoding:
-                self.encoder.clear()
-        if cmd in ("UNLOAD", "EVICT"):
-            self.stop()
-        return ok
-
-    def _maintenance_step(self, instruction):
-        result = self.client.maintain(instruction)
-        self._metrics(result)
-        return result["ok"]
-
-    def unload_idle(self):
-        # This timer must also run when the Metal process has been unloaded.
-        # A short-lived scanner takes namespace locks, never the request queue.
-        period = self.config.cache_gc_seconds if self.config.persist else 0
-        next_scan = CLOCK() + period
+    def cache_gc(self):
+        """Scan the SSD independently of the model process and scheduler."""
+        if not self.config.persist or not self.config.cache_gc_seconds:
+            return
         while True:
-            time.sleep(10)
-            self.maintenance()
-            if period and CLOCK() >= next_scan:
-                try:
-                    subprocess.run(
-                        [self.client.binary, "--cache-gc"],
-                        env=self.config.subprocess_env(self.monitor.root),
-                        check=True, timeout=120,
-                    )
-                except (OSError, subprocess.SubprocessError) as exc:
-                    print(f"SSD GC maintenance failed ({type(exc).__name__})", file=sys.stderr)
-                next_scan = CLOCK() + period
+            time.sleep(self.config.cache_gc_seconds)
+            try:
+                subprocess.run(
+                    [self.client.binary, "--cache-gc"],
+                    env=self.config.subprocess_env(self.monitor.root),
+                    check=True, timeout=120,
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                print(f"SSD GC maintenance failed ({type(exc).__name__})", file=sys.stderr)
