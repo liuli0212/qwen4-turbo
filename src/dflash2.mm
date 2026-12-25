@@ -121,8 +121,10 @@ struct DraftPipelines {
     mtl::Pipeline rms = shader.make("df_rms_norm_2048");
     mtl::Pipeline bf16_m8 = shader.make("df_bf16_gemm_m8_n16");
     mtl::Pipeline bf16_m8_sk = shader.make("df_bf16_gemm_m8_n16_sk");
+    mtl::Pipeline bf16_m8_sk_bf16x = shader.make("df_bf16_gemm_bf16x_m8_n16_sk");
     mtl::Pipeline sk_reduce = shader.make("df_splitk_reduce");
     mtl::Pipeline bf16_m64 = shader.make("df_bf16_gemm_m64_n64");
+    mtl::Pipeline bf16_m64_bf16x = shader.make("df_bf16_gemm_bf16x_m64_n64");
     mtl::Pipeline mlp_gu_m8 = shader.make("df_mlp_gu_swiglu_m8");
     mtl::Pipeline gdc_prep = shader.make("df_gdc_prepare");
     mtl::Pipeline gdc_fin = shader.make("df_gdc_finish_add");
@@ -297,9 +299,10 @@ struct DFlash2Engine::Impl {
 
     inline void encode_bf16_gemm(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> W,
                                  id<MTLBuffer> X, size_t x_off, id<MTLBuffer> Y,
-                                 uint32_t N, uint32_t K, uint32_t T, uint32_t k_splits = 1u) {
+                                 uint32_t N, uint32_t K, uint32_t T,
+                                 uint32_t k_splits = 1u, bool x_bf16 = false) {
         if (T <= 16u && k_splits > 1u) {
-            [enc setComputePipelineState:pipe.bf16_m8_sk];
+            [enc setComputePipelineState:x_bf16 ? pipe.bf16_m8_sk_bf16x : pipe.bf16_m8_sk];
             [enc setBuffer:W offset:0 atIndex:0]; [enc setBuffer:X offset:x_off atIndex:1]; [enc setBuffer:sk_part_buf offset:0 atIndex:2];
             mtl::set_const(enc, N, 3); mtl::set_const(enc, K, 4);
             mtl::set_const(enc, T, 5); mtl::set_const(enc, k_splits, 6);
@@ -310,12 +313,13 @@ struct DFlash2Engine::Impl {
             mtl::set_const(enc, N, 2); mtl::set_const(enc, k_splits, 3);
             [enc dispatchThreads:MTLSizeMake(N, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         } else if (T <= 16u) {
+            if (x_bf16) throw std::logic_error("BF16 X input requires k_splits > 1 for T <= 16");
             [enc setComputePipelineState:pipe.bf16_m8];
             [enc setBuffer:W offset:0 atIndex:0]; [enc setBuffer:X offset:x_off atIndex:1]; [enc setBuffer:Y offset:0 atIndex:2];
             mtl::set_const(enc, N, 3); mtl::set_const(enc, K, 4); mtl::set_const(enc, T, 5);
             [enc dispatchThreadgroups:MTLSizeMake((N + 15u) / 16u, (T + 7u) / 8u, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
         } else {
-            [enc setComputePipelineState:pipe.bf16_m64];
+            [enc setComputePipelineState:x_bf16 ? pipe.bf16_m64_bf16x : pipe.bf16_m64];
             [enc setBuffer:W offset:0 atIndex:0]; [enc setBuffer:X offset:x_off atIndex:1]; [enc setBuffer:Y offset:0 atIndex:2];
             mtl::set_const(enc, N, 3); mtl::set_const(enc, K, 4); mtl::set_const(enc, T, 5);
             [enc dispatchThreadgroups:MTLSizeMake((N + 63u) / 64u, (T + 63u) / 64u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -496,7 +500,7 @@ struct DFlash2Engine::Impl {
             [e setBuffer:embed_b offset:0 atIndex:2]; [e setBuffer:tok_ids offset:0 atIndex:3];
             [e setBuffer:x_buf offset:0 atIndex:4]; mtl::set_const(e, block, 5);
             [e dispatchThreads:MTLSizeMake(arch::hidden_size, block, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            if (count) encode_bf16_gemm(e, fc_w, target_cap_buf, byte_offset, ctx_raw, arch::hidden_size, arch::df_tap_dim, count, 4);
+            if (count) encode_bf16_gemm(e, fc_w, target_cap_buf, byte_offset, ctx_raw, arch::hidden_size, arch::df_tap_dim, count, 4, true);
         });
         if (count) stage(times.misc, [&](Encoder e) {
             rms(e, ctx_raw, hidden_norm_w, ctx_norm, count);
@@ -562,7 +566,7 @@ double DFlash2Engine::draft_step(int anchor_token, int num_new_ctx, std::vector<
         const int skip = std::max(0, num_new_ctx - DraftWindow::history);
         const int start = window.position() + skip;
         const int count = num_new_ctx - skip;
-        const size_t offset = size_t(cap_row_offset + skip) * arch::df_tap_dim * sizeof(float);
+        const size_t offset = size_t(cap_row_offset + skip) * arch::df_tap_dim * sizeof(uint16_t);
         static const bool profile = std::getenv("Q4_DF_PROF") != nullptr;
         const double elapsed = profile && ++impl_->draft_calls == 5
             ? impl_->encode_step<true>(anchor_token, start, count, offset, is_causal)

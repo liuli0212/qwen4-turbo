@@ -53,22 +53,23 @@ inline void parallel_copy(void* dst, const void* src, size_t bytes) {
     });
 }
 
-inline void parallel_memcpy_floats(float* dst, const float* src, size_t n_floats) {
-    parallel_copy(dst, src, n_floats * sizeof(float));
+inline void parallel_memcpy_bf16(uint16_t* dst, const uint16_t* src, size_t n_bf16) {
+    parallel_copy(dst, src, n_bf16 * sizeof(uint16_t));
 }
 
-struct RawFloatBuf {
-    float* ptr = nullptr;
+template <typename T>
+struct RawBuf {
+    T* ptr = nullptr;
     size_t len = 0;
     size_t cap = 0;
-    RawFloatBuf() = default;
-    ~RawFloatBuf() { std::free(ptr); }
-    RawFloatBuf(const RawFloatBuf&) = delete;
-    RawFloatBuf& operator=(const RawFloatBuf&) = delete;
-    RawFloatBuf(RawFloatBuf&& o) noexcept : ptr(o.ptr), len(o.len), cap(o.cap) {
+    RawBuf() = default;
+    ~RawBuf() { std::free(ptr); }
+    RawBuf(const RawBuf&) = delete;
+    RawBuf& operator=(const RawBuf&) = delete;
+    RawBuf(RawBuf&& o) noexcept : ptr(o.ptr), len(o.len), cap(o.cap) {
         o.ptr = nullptr; o.len = 0; o.cap = 0;
     }
-    RawFloatBuf& operator=(RawFloatBuf&& o) noexcept {
+    RawBuf& operator=(RawBuf&& o) noexcept {
         if (this != &o) {
             std::free(ptr);
             ptr = o.ptr; len = o.len; cap = o.cap;
@@ -78,7 +79,7 @@ struct RawFloatBuf {
     }
     void reserve_uninit(size_t n) {
         if (n > cap) {
-            float* p = static_cast<float*>(std::malloc(n * sizeof(float)));
+            T* p = static_cast<T*>(std::malloc(n * sizeof(T)));
             if (!p) throw std::bad_alloc();
             std::free(ptr);
             ptr = p;
@@ -90,12 +91,17 @@ struct RawFloatBuf {
         len = n;
     }
     void clear() noexcept { len = 0; }
-    float* data() noexcept { return ptr; }
-    const float* data() const noexcept { return ptr; }
+    T* data() noexcept { return ptr; }
+    const T* data() const noexcept { return ptr; }
     size_t size() const noexcept { return len; }
     size_t capacity() const noexcept { return cap; }
+    size_t nbytes() const noexcept { return len * sizeof(T); }
+    size_t capacity_bytes() const noexcept { return cap * sizeof(T); }
     bool empty() const noexcept { return len == 0; }
 };
+
+using RawFloatBuf = RawBuf<float>;
+using RawBf16Buf  = RawBuf<uint16_t>;
 
 struct QLinearBuf {
     id<MTLBuffer> w = nil;
@@ -337,7 +343,8 @@ struct Qwen4Engine::Impl {
         // simply by decoding more than one rolling window.
         bool turn_boundary = false;
         int64_t hist[2] = {0, 0};
-        RawFloatBuf states, tail;
+        RawFloatBuf states;
+        RawBf16Buf tail;
         // Packed by layer. Only ik_tail_bytes(pos) bytes are live.
         std::array<uint8_t, 3 * ik_row_bytes * arch::num_qsa_layers> ik_tail{};
         // Last committed normalized hidden state: 8 KiB instead of a full
@@ -415,7 +422,7 @@ struct Qwen4Engine::Impl {
 
     // Only the current frame can have uncommitted output or a live GPU capture.
     std::vector<Snapshot> snap_pool;
-    std::vector<float> pending;
+    std::vector<uint16_t> pending;
     int ssd_candidates = -1;
     int input_end = -1;
     int next_id = 0;
@@ -541,7 +548,7 @@ struct Qwen4Engine::Impl {
     void transfer(Snapshot& point, bool save);
     std::deque<Snapshot>::iterator eviction_candidate();
     void checkpoint_capture();
-    void checkpoint_from(const float* recent_data, size_t recent_total_floats);
+    void checkpoint_from(const uint16_t* recent_data, size_t recent_total);
     bool recovery_available(const Branch& branch, int target);
     bool prepare_reclaim(int index);
     void report_memory() const;

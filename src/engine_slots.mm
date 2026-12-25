@@ -178,17 +178,17 @@ std::deque<Qwen4Engine::Impl::Snapshot>::iterator Qwen4Engine::Impl::eviction_ca
 }
 
 void Qwen4Engine::Impl::checkpoint_capture() {
-    const auto* data = static_cast<const float*>(scratch.dflash_cap.contents);
+    const auto* data = static_cast<const uint16_t*>(scratch.dflash_cap.contents);
     const int keep = std::min(2047, last_dflash_cap_len);
     checkpoint_from(data + size_t(last_dflash_cap_len - keep) * row, size_t(keep) * row);
 }
 
-void Qwen4Engine::Impl::checkpoint_from(const float* recent_data, size_t recent_total_floats) {
+void Qwen4Engine::Impl::checkpoint_from(const uint16_t* recent_data, size_t recent_total) {
     wait_pending_rollback();
     auto& points = current().points;
     if (cur_pos != int(current().prefix.size())) throw std::logic_error("Prefix state mismatch");
     const size_t wanted = size_t(std::min(2047, cur_pos)) * row;
-    const size_t recent = std::min(wanted, recent_total_floats);
+    const size_t recent = std::min(wanted, recent_total);
     // Recycle the victim immediately unless we still need its draft tail.
     auto drop = points.size() >= slot::snapshot_limit ? eviction_candidate() : points.end();
     Snapshot s;
@@ -209,10 +209,10 @@ void Qwen4Engine::Impl::checkpoint_from(const float* recent_data, size_t recent_
     const size_t old_n = wanted - recent;
     if (old_n > 0) {
         const auto& old = points.back().tail;
-        parallel_memcpy_floats(s.tail.data(), old.data() + (old.size() - old_n), old_n);
+        parallel_memcpy_bf16(s.tail.data(), old.data() + (old.size() - old_n), old_n);
     }
     if (recent > 0) {
-        parallel_memcpy_floats(s.tail.data() + old_n, recent_data + (recent_total_floats - recent), recent);
+        parallel_memcpy_bf16(s.tail.data() + old_n, recent_data + (recent_total - recent), recent);
     }
     transfer(s, true);
 
@@ -265,7 +265,7 @@ bool Qwen4Engine::Impl::prepare_reclaim(int index) {
 static size_t snapshot_bytes(const auto& snapshots) {
     size_t bytes = 0;
     for (const auto& s : snapshots)
-        bytes += sizeof(s) + (s.states.capacity() + s.tail.capacity()) * sizeof(float);
+        bytes += sizeof(s) + s.states.capacity_bytes() + s.tail.capacity_bytes();
     return bytes;
 }
 
@@ -503,7 +503,7 @@ void Qwen4Engine::record_commit(const std::vector<int>& tokens, int count, int n
     prefix.insert(prefix.end(), tokens.begin(), tokens.begin() + count);
     x.next_id = next_token;
     x.hidden_index = uint32_t(count - 1);
-    const auto* data = static_cast<const float*>(x.scratch.dflash_cap.contents);
+    const auto* data = static_cast<const uint16_t*>(x.scratch.dflash_cap.contents);
     x.pending.insert(x.pending.end(), data, data + size_t(count) * Impl::row);
     if (x.pending.size() >= 384 * Impl::row) checkpoint();
 }
@@ -528,12 +528,12 @@ int Qwen4Engine::load_dflash_tail(int max_rows, int& out_row_offset) {
         out_row_offset = x.last_dflash_cap_len - want;
         return want;
     }
-    const size_t n_floats = size_t(want) * Impl::row;
-    const size_t recent = std::min(n_floats, x.pending.size());
-    const size_t prior = n_floats - recent;
-    float* dst = static_cast<float*>(x.scratch.dflash_cap.contents);
-    if (prior)  parallel_memcpy_floats(dst, tail.data() + (tail.size() - prior), prior);
-    if (recent) parallel_memcpy_floats(dst + prior, x.pending.data() + (x.pending.size() - recent), recent);
+    const size_t n_elems = size_t(want) * Impl::row;
+    const size_t recent = std::min(n_elems, x.pending.size());
+    const size_t prior = n_elems - recent;
+    uint16_t* dst = static_cast<uint16_t*>(x.scratch.dflash_cap.contents);
+    if (prior)  parallel_memcpy_bf16(dst, tail.data() + (tail.size() - prior), prior);
+    if (recent) parallel_memcpy_bf16(dst + prior, x.pending.data() + (x.pending.size() - recent), recent);
     x.last_dflash_cap_len = want;
     x.dflash_cap_end_pos = x.cur_pos;
     return want;

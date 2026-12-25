@@ -2070,27 +2070,27 @@ kernel void lm_head_argmax_stage2(
     if (tid == 0) { out_tok[t] = si[0]; out_val[t] = sv[0]; }
 }
 
-// Capture next_hc mixed_buf[T, 2048] into dflash_cap_buf[T, 5, 2048] (float32, 0.000 ms overlapped!)
+// Capture next_hc mixed_buf[T, 2048] into dflash_cap_buf[T, 5, 2048] (BF16, 0.000 ms overlapped!)
 kernel void copy_mixed_to_dflash_cap(
     device const float4* mixed [[buffer(0)]], // [T, 512] float4
-    device float4* cap_out [[buffer(1)]],     // [T, 5, 512] float4
+    device bfloat4* cap_out [[buffer(1)]],    // [T, 5, 512] bfloat4
     constant uint& tap_slot [[buffer(2)]],    // 0..4 (layers 20, 24, 28, 32, 36!)
     constant uint& T [[buffer(3)]],
     uint2 gid [[thread_position_in_grid]]     // x: 0..511, y: 0..T-1
 ) {
     if (gid.x >= 512u || gid.y >= T) return;
-    cap_out[(gid.y * 5u + tap_slot) * 512u + gid.x] = mixed[gid.y * 512u + gid.x];
+    cap_out[(gid.y * 5u + tap_slot) * 512u + gid.x] = bfloat4(mixed[gid.y * 512u + gid.x]);
 }
 
 kernel void copy_mixed_f16_to_dflash_cap(
     device const half4* mixed [[buffer(0)]],  // [T, 512] half4
-    device float4* cap_out [[buffer(1)]],     // [T, 5, 512] float4
+    device bfloat4* cap_out [[buffer(1)]],    // [T, 5, 512] bfloat4
     constant uint& tap_slot [[buffer(2)]],
     constant uint& T [[buffer(3)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
     if (gid.x >= 512u || gid.y >= T) return;
-    cap_out[(gid.y * 5u + tap_slot) * 512u + gid.x] = float4(mixed[gid.y * 512u + gid.x]);
+    cap_out[(gid.y * 5u + tap_slot) * 512u + gid.x] = bfloat4(float4(mixed[gid.y * 512u + gid.x]));
 }
 
 // ============================================================================

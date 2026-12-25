@@ -267,7 +267,7 @@ void Qwen4Engine::Impl::alloc_scratch(const Qwen4Config& cfg) {
     scratch.exp_offset   = alloc_buf(arch::num_experts * sizeof(uint32_t));
     scratch.exp_count    = alloc_buf(arch::num_experts * sizeof(uint32_t));
     scratch.sorted_ts    = alloc_buf(Tmax * arch::top_k * sizeof(uint32_t));
-    scratch.dflash_cap   = alloc_buf(Tmax * arch::df_tap_dim * sizeof(float));
+    scratch.dflash_cap   = alloc_buf(Tmax * arch::df_tap_dim * sizeof(uint16_t));
 }
 
 void Qwen4Engine::load(const std::string& model_dir, const std::string& shader_path,
@@ -291,7 +291,7 @@ void Qwen4Engine::load(const std::string& model_dir, const std::string& shader_p
         // preprocessing or KV layouts change. Hash both target and vision shaders.
         std::ifstream shader_file(shader_path, std::ios::binary);
         if (!shader_file) throw std::runtime_error("Missing target shader");
-        signature += "|qsa-bf16-state-f32-v8-ik-tail1|";
+        signature += "|qsa-bf16-state-f32-tail-bf16-v8-ik-tail1|";
         signature.append(std::istreambuf_iterator<char>(shader_file), std::istreambuf_iterator<char>());
         std::ifstream vision_file(impl_->vision_shader_path, std::ios::binary);
         if (!vision_file) throw std::runtime_error("Missing vision shader");

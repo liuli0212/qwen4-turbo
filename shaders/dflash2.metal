@@ -126,17 +126,16 @@ kernel void df_bf16_gemm_m8_n16(
 // Split-K BF16 Hardware MMA GEMM for M<=16 (saturates all 40 M4 Max cores on small N!)
 // Grid: ((N+15)/16, K_splits, (T+7)/8), TG: (64, 1, 1)
 // Writes part[((t * K_splits) + k_sp) * N + col]
-kernel void df_bf16_gemm_m8_n16_sk(
-    device const uint4* W [[buffer(0)]],  // [N, K/8] uint4 (BF16)
-    device const float* X [[buffer(1)]],  // [T, K]
-    device float* part [[buffer(2)]],     // [T, K_splits, N]
-    constant uint& N [[buffer(3)]],
-    constant uint& K [[buffer(4)]],
-    constant uint& T [[buffer(5)]],
-    constant uint& K_splits [[buffer(6)]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint3 tg [[threadgroup_position_in_grid]]
+template <bool XIsBf16>
+inline void df_bf16_gemm_m8_n16_sk_impl(
+    device const uint4* W,
+    device const void* X,
+    device float* part,
+    uint N, uint K, uint T, uint K_splits,
+    uint tid, uint sg, uint3 tg,
+    threadgroup bfloat (&As)[8][64],
+    threadgroup bfloat (&Bs)[16][64],
+    threadgroup float (&Cs)[8][16]
 ) {
     uint n0 = tg.x * 16u, k_sp = tg.y, m0 = tg.z * 8u;
     if (n0 >= N || m0 >= T) return;
@@ -145,8 +144,6 @@ kernel void df_bf16_gemm_m8_n16_sk(
     uint k_start = k_sp * k_per;
     uint k_end   = k_start + k_per;
 
-    threadgroup bfloat As[8][64];
-    threadgroup bfloat Bs[16][64];
     simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
     uint row_u4 = K >> 3;
@@ -156,9 +153,15 @@ kernel void df_bf16_gemm_m8_n16_sk(
 
     for (uint k0 = k_start; k0 < k_end; k0 += 64u) {
         if (gm < T) {
-            device const float4* xp = (device const float4*)(X + gm * K + k0 + a_c);
-            *(threadgroup bfloat4*)(&As[a_r][a_c + 0]) = bfloat4(xp[0]);
-            *(threadgroup bfloat4*)(&As[a_r][a_c + 4]) = bfloat4(xp[1]);
+            if constexpr (XIsBf16) {
+                uint4 x0 = ((device const uint4*)X)[gm * row_u4 + ((k0 + a_c) >> 3)];
+                *(threadgroup bfloat4*)(&As[a_r][a_c + 0]) = as_type<bfloat4>(x0.xy);
+                *(threadgroup bfloat4*)(&As[a_r][a_c + 4]) = as_type<bfloat4>(x0.zw);
+            } else {
+                device const float4* xp = (device const float4*)((device const float*)X + gm * K + k0 + a_c);
+                *(threadgroup bfloat4*)(&As[a_r][a_c + 0]) = bfloat4(xp[0]);
+                *(threadgroup bfloat4*)(&As[a_r][a_c + 4]) = bfloat4(xp[1]);
+            }
         } else {
             *(threadgroup bfloat4*)(&As[a_r][a_c + 0]) = bfloat4(bfloat(0.0f));
             *(threadgroup bfloat4*)(&As[a_r][a_c + 4]) = bfloat4(bfloat(0.0f));
@@ -185,13 +188,46 @@ kernel void df_bf16_gemm_m8_n16_sk(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    threadgroup float Cs[8][16];
     simdgroup_store(acc, &Cs[0][sg * 8u], 16);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint i = tid; i < 128u; i += 64u) {
         uint r = i >> 4, c = i & 15u;
         if (m0 + r < T && n0 + c < N) part[((m0 + r) * K_splits + k_sp) * N + (n0 + c)] = Cs[r][c];
     }
+}
+
+kernel void df_bf16_gemm_m8_n16_sk(
+    device const uint4* W [[buffer(0)]],  // [N, K/8] uint4 (BF16)
+    device const float* X [[buffer(1)]],  // [T, K]
+    device float* part [[buffer(2)]],     // [T, K_splits, N]
+    constant uint& N [[buffer(3)]],
+    constant uint& K [[buffer(4)]],
+    constant uint& T [[buffer(5)]],
+    constant uint& K_splits [[buffer(6)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]
+) {
+    threadgroup bfloat As[8][64], Bs[16][64];
+    threadgroup float Cs[8][16];
+    df_bf16_gemm_m8_n16_sk_impl<false>(W, X, part, N, K, T, K_splits, tid, sg, tg, As, Bs, Cs);
+}
+
+kernel void df_bf16_gemm_bf16x_m8_n16_sk(
+    device const uint4* W [[buffer(0)]],   // [N, K/8] uint4 (BF16)
+    device const bfloat* X [[buffer(1)]],  // [T, K] BF16
+    device float* part [[buffer(2)]],      // [T, K_splits, N]
+    constant uint& N [[buffer(3)]],
+    constant uint& K [[buffer(4)]],
+    constant uint& T [[buffer(5)]],
+    constant uint& K_splits [[buffer(6)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]
+) {
+    threadgroup bfloat As[8][64], Bs[16][64];
+    threadgroup float Cs[8][16];
+    df_bf16_gemm_m8_n16_sk_impl<true>(W, X, part, N, K, T, K_splits, tid, sg, tg, As, Bs, Cs);
 }
 
 // Fast deterministic Split-K reduction: Grid ((N+255)/256, T, 1), TG (256, 1, 1) (~0.002 ms!)
@@ -210,22 +246,20 @@ kernel void df_splitk_reduce(
     Y[t * N + c] = s;
 }
 
-kernel void df_bf16_gemm_m64_n64(
-    device const uint4* W [[buffer(0)]],
-    device const float* X [[buffer(1)]],
-    device float* Y [[buffer(2)]],
-    constant uint& N [[buffer(3)]],
-    constant uint& K [[buffer(4)]],
-    constant uint& T [[buffer(5)]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint2 tg [[threadgroup_position_in_grid]]
+template <bool XIsBf16>
+inline void df_bf16_gemm_m64_n64_impl(
+    device const uint4* W,
+    device const void* X,
+    device float* Y,
+    uint N, uint K, uint T,
+    uint tid, uint sg, uint2 tg,
+    threadgroup bfloat (&As)[64][32],
+    threadgroup bfloat (&Bs)[64][32],
+    threadgroup float (&Cs)[32][64]
 ) {
     uint n0 = tg.x * 64u, m0 = tg.y * 64u;
     if (n0 >= N || m0 >= T) return;
 
-    threadgroup bfloat As[64][32];
-    threadgroup bfloat Bs[64][32];
     uint sg_m = sg >> 1, sg_n = sg & 1u;
     simdgroup_float8x8 acc[4][4];
     for (uint i = 0; i < 4u; ++i)
@@ -239,11 +273,21 @@ kernel void df_bf16_gemm_m64_n64(
 
     for (uint k0 = 0; k0 < K; k0 += 32u) {
         if (gm < T) {
-            device const float4* xp = (device const float4*)(X + gm * K + k0 + a_c);
-            *(threadgroup bfloat4*)(&As[a_r][a_c + 0])  = bfloat4(xp[0]);
-            *(threadgroup bfloat4*)(&As[a_r][a_c + 4])  = bfloat4(xp[1]);
-            *(threadgroup bfloat4*)(&As[a_r][a_c + 8])  = bfloat4(xp[2]);
-            *(threadgroup bfloat4*)(&As[a_r][a_c + 12]) = bfloat4(xp[3]);
+            if constexpr (XIsBf16) {
+                uint u4_i = gm * row_u4 + ((k0 + a_c) >> 3);
+                uint4 x0 = ((device const uint4*)X)[u4_i];
+                uint4 x1 = ((device const uint4*)X)[u4_i + 1u];
+                *(threadgroup bfloat4*)(&As[a_r][a_c + 0])  = as_type<bfloat4>(x0.xy);
+                *(threadgroup bfloat4*)(&As[a_r][a_c + 4])  = as_type<bfloat4>(x0.zw);
+                *(threadgroup bfloat4*)(&As[a_r][a_c + 8])  = as_type<bfloat4>(x1.xy);
+                *(threadgroup bfloat4*)(&As[a_r][a_c + 12]) = as_type<bfloat4>(x1.zw);
+            } else {
+                device const float4* xp = (device const float4*)((device const float*)X + gm * K + k0 + a_c);
+                *(threadgroup bfloat4*)(&As[a_r][a_c + 0])  = bfloat4(xp[0]);
+                *(threadgroup bfloat4*)(&As[a_r][a_c + 4])  = bfloat4(xp[1]);
+                *(threadgroup bfloat4*)(&As[a_r][a_c + 8])  = bfloat4(xp[2]);
+                *(threadgroup bfloat4*)(&As[a_r][a_c + 12]) = bfloat4(xp[3]);
+            }
         } else {
             *(threadgroup bfloat4*)(&As[a_r][a_c + 0])  = bfloat4(bfloat(0.0f));
             *(threadgroup bfloat4*)(&As[a_r][a_c + 4])  = bfloat4(bfloat(0.0f));
@@ -274,7 +318,6 @@ kernel void df_bf16_gemm_m64_n64(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    threadgroup float Cs[32][64];
     for (uint hm = 0; hm < 2u; ++hm) {
         if (sg_m == hm) {
             for (uint i = 0; i < 4u; ++i)
@@ -288,6 +331,38 @@ kernel void df_bf16_gemm_m64_n64(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+}
+
+kernel void df_bf16_gemm_m64_n64(
+    device const uint4* W [[buffer(0)]],
+    device const float* X [[buffer(1)]],
+    device float* Y [[buffer(2)]],
+    constant uint& N [[buffer(3)]],
+    constant uint& K [[buffer(4)]],
+    constant uint& T [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint2 tg [[threadgroup_position_in_grid]]
+) {
+    threadgroup bfloat As[64][32], Bs[64][32];
+    threadgroup float Cs[32][64];
+    df_bf16_gemm_m64_n64_impl<false>(W, X, Y, N, K, T, tid, sg, tg, As, Bs, Cs);
+}
+
+kernel void df_bf16_gemm_bf16x_m64_n64(
+    device const uint4* W [[buffer(0)]],
+    device const bfloat* X [[buffer(1)]],
+    device float* Y [[buffer(2)]],
+    constant uint& N [[buffer(3)]],
+    constant uint& K [[buffer(4)]],
+    constant uint& T [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint2 tg [[threadgroup_position_in_grid]]
+) {
+    threadgroup bfloat As[64][32], Bs[64][32];
+    threadgroup float Cs[32][64];
+    df_bf16_gemm_m64_n64_impl<true>(W, X, Y, N, K, T, tid, sg, tg, As, Bs, Cs);
 }
 
 // Fused BF16 Gate+Up+SwiGLU for L<=8 (W_gu interleaved [6144, 2, 2048] -> 12288 rows!)

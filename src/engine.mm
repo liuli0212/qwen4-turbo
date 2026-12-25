@@ -417,7 +417,7 @@ StepResult Qwen4Engine::forward_chunks(std::span<const int> tokens, const Verify
             const bool is_last_chunk = (chunk == remaining);
             const auto sub = tokens.subspan(processed, chunk);
             impl_->capture_dflash_active = capture_dflash && (small || is_last_chunk);
-            impl_->capture_offset = small ? size_t(processed) * Impl::row * sizeof(float) : 0;
+            impl_->capture_offset = small ? size_t(processed) * Impl::row * sizeof(uint16_t) : 0;
             if (impl_->capture_dflash_active) impl_->last_dflash_cap_len += chunk;
 
             const uint32_t T = uint32_t(chunk);
